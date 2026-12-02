@@ -1,0 +1,90 @@
+#!/bin/zsh
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_BUNDLE="$SCRIPT_DIR/Ippoko.app"
+CONTENTS="$APP_BUNDLE/Contents"
+
+echo "Building IppokoApp (release, arm64)..."
+cd "$SCRIPT_DIR"
+swift build -c release
+rm -rf "$APP_BUNDLE"
+mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
+cp "$(swift build -c release --show-bin-path)/IppokoApp" "$CONTENTS/MacOS/IppokoApp"
+[[ -f Resources/AppIcon.icns ]] || swift make_icon.swift
+cp Resources/AppIcon.icns "$CONTENTS/Resources/AppIcon.icns"
+
+cat > "$CONTENTS/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Ippoko</string>
+    <key>CFBundleDisplayName</key><string>Ippoko</string>
+    <key>CFBundleIdentifier</key><string>com.ippoko.assistant.app</string>
+    <key>CFBundleVersion</key><string>0.3.0</string>
+    <key>CFBundleShortVersionString</key><string>0.3.0</string>
+    <key>CFBundleExecutable</key><string>IppokoApp</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Ippoko uses the microphone with Apple hardware echo cancellation for natural always-on voice conversations.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Ippoko checks what is playing in Spotify and Apple Music so it ignores song lyrics while you listen to music.</string>
+</dict>
+</plist>
+PLIST
+
+# Sign with a stable self-signed identity. Ad-hoc signatures are identified by binary hash, so every rebuild
+# looked like a new app to macOS privacy (TCC) and re-prompted for the microphone. A fixed certificate keeps
+# the designated requirement stable, so one approval survives rebuilds.
+SIGN_DIR="$HOME/Library/Application Support/Ippoko/signing"
+SIGN_KC="$SIGN_DIR/ippoko-signing.keychain-db"
+SIGN_NAME="Ippoko Local Code Signing"
+ensure_signing_identity() {
+    mkdir -p "$SIGN_DIR"
+    chmod 700 "$SIGN_DIR"
+    if [[ ! -f "$SIGN_DIR/keychain.pass" ]]; then
+        LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 > "$SIGN_DIR/keychain.pass"
+        chmod 600 "$SIGN_DIR/keychain.pass"
+    fi
+    local kcpass; kcpass="$(cat "$SIGN_DIR/keychain.pass")"
+    if [[ ! -f "$SIGN_KC" ]]; then
+        echo "Creating local code-signing identity ($SIGN_NAME)..."
+        local tmp; tmp="$(mktemp -d)"
+        cat > "$tmp/cert.cnf" <<CNF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $SIGN_NAME
+[ext]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+CNF
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$tmp/cert.cnf" \
+            -keyout "$tmp/key.pem" -out "$tmp/cert.pem" >/dev/null 2>&1
+        openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$SIGN_NAME" \
+            -passout pass:"$kcpass" -out "$tmp/id.p12" >/dev/null 2>&1
+        security create-keychain -p "$kcpass" "$SIGN_KC"
+        security set-keychain-settings "$SIGN_KC"
+        security import "$tmp/id.p12" -k "$SIGN_KC" -P "$kcpass" -T /usr/bin/codesign >/dev/null
+        security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$SIGN_KC" >/dev/null
+        rm -rf "$tmp"
+    fi
+    security unlock-keychain -p "$kcpass" "$SIGN_KC"
+}
+
+if ensure_signing_identity && codesign --force --deep --keychain "$SIGN_KC" --sign "$SIGN_NAME" \
+        --identifier com.ippoko.assistant.app "$APP_BUNDLE" 2>/dev/null; then
+    echo "Signed with stable identity: $SIGN_NAME"
+else
+    echo "WARNING: stable signing failed; falling back to ad-hoc (macOS will re-ask for mic after each rebuild)"
+    codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
+
+echo "Built native macOS app bundle: $APP_BUNDLE"

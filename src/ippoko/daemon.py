@@ -1,0 +1,1278 @@
+from __future__ import annotations
+
+import contextlib
+import logging
+import queue
+import re
+import subprocess
+import threading
+import time
+from collections import deque
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+import numpy as np
+import sounddevice as sd
+
+from ippoko.activity import asks_about_day
+from ippoko.audio import (
+    AmbientNoiseFloor,
+    adjust_macos_volume,
+    f32_to_i16,
+    is_headphone_name,
+    is_headphone_output,
+    play_sound,
+    resample_audio,
+    rms,
+    select_input_device,
+    select_output_device,
+    send_macos_notification,
+)
+from ippoko.bridge import NativeBridge
+from ippoko.config import IppokoConfig, ensure_macos, on_setting_change, set_setting, sync_from_disk
+from ippoko.file_watch import FileWatcher
+from ippoko.local_llm import LocalBrain, is_local_model_cached
+from ippoko.memory import MemoryStore
+from ippoko.models import LocalModelChoice, current_local_model, is_quota_error, set_local_model
+from ippoko.models import current as current_model
+from ippoko.music import MusicMonitor, get_now_playing, looks_like_music_noise
+from ippoko.promises import describe_proactive_schedule, honor_reply_promises
+from ippoko.registry import ThreadRegistry
+from ippoko.router import route_utterance
+from ippoko.scheduler import STANDBY_MODE_NOTE, ProactiveScheduler, restore_wake_volume
+from ippoko.stt import (
+    WhisperEngine,
+    contains_wake_word,
+    has_resume_listening_evidence,
+    is_cancel_phrase,
+    is_goodbye_phrase,
+    is_stray_filler,
+    resume_listening_request,
+    split_at_stop_phrase,
+    standby_request_kind,
+    strip_leading_wake_word,
+)
+from ippoko.t3_client import ListenControl, T3CodeClient
+from ippoko.tts import SpeechSynthesizer
+from ippoko.voice_settings import MODES, SettingCommand, apply_setting, parse_settings, switch_model
+from ippoko.wake import FRAME_SAMPLES, FRAME_SECONDS, PREROLL_FRAMES, SAMPLE_RATE, HybridWakeDetector, WakeLog, wake_prompt
+from ippoko.wake_schedule import wake_active
+from ippoko.watcher import ThreadWatcher, _is_sleep_hours
+
+log = logging.getLogger("ippoko.daemon")
+
+LIVE_LISTEN_KEYS = (
+    "muted", "off", "conversation", "extended_think", "confirm", "always_on", "session", "wake_word",
+)
+_SESSION_LABELS = {
+    "conversation": "In conversation — just talk",
+    "extended_think": "Take your time — still listening",
+    "confirm": "Waiting for your yes / no",
+}
+_EMPTY = np.zeros(0, dtype=np.float32)
+
+
+def _echoes_reply(transcript: str, reply: str) -> bool:
+    heard = re.findall(r"[a-z']+", transcript.lower())
+    said = set(re.findall(r"[a-z']+", reply.lower()))
+    if len(heard) < 5 or not said:
+        return False
+    return sum(w in said for w in heard) / len(heard) >= 0.9
+
+
+def describe_listening(
+    *, mode: str, in_session: bool, session_mode: str, muted: bool, listening_enabled: bool, name: str
+) -> tuple[str, str, bool]:
+    if muted:
+        return "muted", "Muted", False
+    if not listening_enabled:
+        return "off", "Listening off — hold push-to-talk", False
+    if in_session:
+        key = session_mode if session_mode in _SESSION_LABELS else "conversation"
+        label = _SESSION_LABELS[key]
+        return key, f"{label} (then back to standby)" if mode == "wake_word" else label, True
+    if mode == "always_on":
+        return "always_on", "Always-on — just talk", True
+    if mode == "session":
+        return "session", f"Session — say '{name}' to start talking", False
+    return "wake_word", f"Standby — say '{name}' to talk", False
+
+
+def _join(*parts: np.ndarray | None) -> np.ndarray | None:
+    present = [p for p in parts if p is not None]
+    return np.concatenate(present) if present else None
+
+
+def _safe_call(callback: Callable[..., object] | None, *args: object) -> None:
+    if callback is not None:
+        try:
+            callback(*args)
+        except Exception as exc:
+            log.debug("Callback %r failed: %s", callback, exc)
+
+
+class DaemonState(str, Enum):
+    DOWNLOADING = "downloading"
+    STARTING = "starting"
+    IDLE = "listening"
+    SESSION = "in_conversation"
+    RECORDING = "hearing_you"
+    TRANSCRIBING = "transcribing"
+    THINKING = "thinking"
+    SPEAKING = "speaking"
+    MUTED = "muted"
+    LISTENING_OFF = "listening_off"
+    STOPPED = "stopped"
+
+
+_BOOTING = frozenset({DaemonState.STARTING, DaemonState.DOWNLOADING})
+_RESTING = frozenset({DaemonState.IDLE, DaemonState.SESSION, DaemonState.LISTENING_OFF, *_BOOTING})
+
+
+class IppokoDaemon:
+    def __init__(
+        self,
+        config: IppokoConfig,
+        *,
+        on_state: Callable[[DaemonState, str], None] | None = None,
+        on_transcript: Callable[[str], None] | None = None,
+        on_reply: Callable[[str, str], None] | None = None,
+        on_changed: Callable[[], None] | None = None,
+        on_spoken: Callable[[str], None] | None = None,
+        bridge: NativeBridge | None = None,
+    ) -> None:
+        ensure_macos()
+        self.config, self.bridge = config, bridge
+        self.memory = MemoryStore(config)
+        self.registry = ThreadRegistry(config)
+        self.local_brain = LocalBrain(config)
+        self.t3 = T3CodeClient(config, self.memory, self.registry, local_brain=self.local_brain)
+        self.whisper = WhisperEngine(config.stt)
+        self._noise_floor = AmbientNoiseFloor()
+        self.wake = self._wake_detector(config.assistant.name)
+        self.music = MusicMonitor(settings=config.music)
+        self.music.on_change(self._on_music_changed)
+        self._input_idx, self._input_name, self._input_native_sr = select_input_device(config.audio.input_device)
+        self._output_idx = select_output_device(config.audio.output_device)
+        self.tts = SpeechSynthesizer(config, output_device=self._output_idx)
+        self._on_state, self._on_transcript, self._on_reply = on_state, on_transcript, on_reply
+        self._on_changed, self._on_spoken = on_changed, on_spoken
+
+        self._state = DaemonState.STARTING
+        self._muted = False
+        self._listening_enabled = True
+        self._ptt_held, self._ptt_requested, self._stop_event = threading.Event(), threading.Event(), threading.Event()
+        self._manual_listen_event = threading.Event()
+        self._music_changed = threading.Event()
+        self._busy_lock = threading.Lock()
+        self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
+        self._turn_end_request: str | None = None
+        self._proactive_queue: queue.Queue[tuple[str, bool, str | None]] = queue.Queue()
+        self._in_session = self._session_checkin_sent = False
+        self._session_last_activity = 0.0
+        self._listen_ctrl = self._default_ctrl()
+        self._last_assistant_line = ""
+        self._file_watch: FileWatcher | None = None
+        self._prefix_overlapped_tts = False
+        self._caffeinate_proc: subprocess.Popen[bytes] | None = None
+
+        def is_busy() -> bool:
+            return self._state not in (DaemonState.IDLE, DaemonState.SESSION)
+
+        def enqueue(text: str, listen_after: bool, chime: str | None) -> None:
+            self._proactive_queue.put((text, listen_after, chime))
+
+        self.scheduler = ProactiveScheduler(
+            config, self.memory, self.t3, registry=self.registry, on_speak_proactive=enqueue, is_busy=is_busy,
+            is_engaged=lambda: self._in_session or self._muted, local_brain=self.local_brain,
+        )
+        on_setting_change(config, self._on_setting_changed)
+        self.watcher = ThreadWatcher(config, self.registry, self.t3, on_announce=enqueue, is_busy=is_busy)
+        if bridge is not None:
+            self.music.update(get_now_playing())
+
+    @property
+    def assistant_name(self) -> str:
+        return self.config.assistant.name.strip() or "Dopa"
+
+    @property
+    def input_device_name(self) -> str:
+        if self.bridge is not None and self.bridge.mic_name:
+            return self.bridge.mic_name
+        return self._input_name
+
+    @property
+    def state(self) -> DaemonState:
+        return self._state
+
+    @property
+    def listening_enabled(self) -> bool:
+        return self._listening_enabled
+
+    @property
+    def muted(self) -> bool:
+        return self._muted
+
+    @property
+    def live_listen(self) -> dict[str, object]:
+        key, label, open_mic = describe_listening(
+            mode=self.config.conversation.mode, in_session=self._in_session, session_mode=self._listen_ctrl.listen_mode,
+            muted=self._muted, listening_enabled=self._listening_enabled, name=self.assistant_name,
+        )
+        return {"live_mode": key, "live_label": label, "open_mic": open_mic}
+
+    def set_mode(self, mode: str, *, source: str) -> bool:
+        if mode not in MODES:
+            raise ValueError(f"Unknown listening mode {mode!r}")
+        return set_setting(self.config, "conversation", "mode", mode, source=source)
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = muted
+        if muted:
+            self.tts.stop()
+            self._in_session = False
+            self._set_state(DaemonState.MUTED, "Microphone muted")
+        else:
+            self._reset_mic()
+            self._set_idle_state()
+
+    def set_listening(self, enabled: bool) -> None:
+        self._listening_enabled = bool(enabled)
+        if not enabled:
+            self._in_session = self._session_checkin_sent = False
+        self._reset_mic()
+        if self._state in _RESTING:
+            self._set_idle_state()
+        else:
+            self._notify_changed()
+
+    def trigger_manual_listen(self) -> None:
+        if self._state == DaemonState.RECORDING:
+            self._turn_end_request = "send"
+        elif self._state in (DaemonState.IDLE, DaemonState.SESSION, DaemonState.LISTENING_OFF):
+            self._manual_listen_event.set()
+
+    def interrupt(self) -> None:
+        """Stop talking and listen instead."""
+        if self._state == DaemonState.SPEAKING:
+            self._manual_listen_event.set()
+        else:
+            self.trigger_manual_listen()
+        self.tts.stop()
+
+    def cancel_listening(self) -> None:
+        if self._state == DaemonState.RECORDING:
+            self._turn_end_request = "cancel"
+
+    def ptt_start(self) -> None:
+        if not self._muted:
+            self._ptt_held.set()
+            self._ptt_requested.set()
+            self.tts.stop()
+
+    def ptt_end(self) -> None:
+        self._ptt_held.clear()
+
+    def switch_model(self, choice: Any) -> bool:
+        return switch_model(self.config, choice, self.t3.reset_thread)
+
+    def switch_local_model(self, choice: LocalModelChoice) -> bool:
+        return set_local_model(self.config, choice, source="app")
+
+    def _local_model_phase(self, choice: LocalModelChoice) -> Callable[[str], None]:
+        short = choice.label.split(" (", 1)[0]
+
+        def report(phase: str) -> None:
+            if phase == "downloading":
+                self._set_state(DaemonState.DOWNLOADING, f"Downloading {short}...")
+            else:
+                self._set_state(DaemonState.STARTING, f"Warming up {short}...")
+
+        return report
+
+    def _reload_local_brain(self) -> None:
+        choice = current_local_model(self.config)
+        self.t3.reset_thread()
+        report_phase = self._local_model_phase(choice)
+        report_phase("warming" if is_local_model_cached(choice) else "downloading")
+
+        def run() -> None:
+            self.t3.invalidate_local_hub_cache()
+            if self.local_brain.reload(on_phase=report_phase):
+                log.info("Local model switched to %s", choice.label)
+                self.t3.prewarm_local_hub(background=True)
+            elif self.config.local_llm.enabled:
+                send_macos_notification(
+                    f"{self.assistant_name} — Local Model Error",
+                    f"Couldn't load {choice.label}. See logs/llama-server.log or ippoko.log.",
+                )
+            if self._state in _BOOTING:
+                self._set_idle_state()
+
+        threading.Thread(target=run, name="local-model-reload", daemon=True).start()
+
+    def set_music_comments(self, enabled: bool, *, source: str = "app") -> None:
+        set_setting(self.config, "music", "occasional_comments", bool(enabled), source=source)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._file_watch is not None:
+            self._file_watch.stop()
+            self._file_watch = None
+        self.tts.stop()
+        self.scheduler.stop()
+        self.watcher.stop()
+        self.local_brain.close()
+        proc, self._caffeinate_proc = self._caffeinate_proc, None
+        if proc and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+        self._set_state(DaemonState.STOPPED, "Stopped")
+
+    def _on_setting_changed(self, changes: list[tuple[str, str, object, object]], source: str) -> None:
+        for section, key, old, new in changes:
+            if (section, key) == ("conversation", "mode"):
+                if new == "wake_word":
+                    self._in_session = self._session_checkin_sent = False
+                elif old == "wake_word" and getattr(self, "scheduler", None) is not None:
+                    with contextlib.suppress(Exception):
+                        self.scheduler.clear_standby_quiet()
+                if self._state in _RESTING:
+                    self._set_idle_state()
+            elif (section, key) == ("assistant", "name") and str(new).strip():
+                self.config.assistant.name = str(new).strip()
+                self.wake = self._wake_detector(self.config.assistant.name)
+                if self._state in _RESTING - _BOOTING:
+                    self._set_idle_state()
+            elif (section, key) == ("local_llm", "model"):
+                self._reload_local_brain()
+            elif (section, key) in (("assistant", "personality"), ("assistant", "custom_persona")):
+                self.t3.reset_thread()
+                self.t3.invalidate_local_hub_cache()
+                self.t3.prewarm_local_hub(background=True)
+        self._notify_changed()
+
+    def _set_state(self, state: DaemonState, detail: str = "") -> None:
+        self._state = state
+        _safe_call(self._on_state, state, detail)
+
+    def _set_idle_state(self) -> None:
+        live = self.live_listen
+        key, label = live["live_mode"], str(live["live_label"])
+        if key == "muted":
+            self._set_state(DaemonState.MUTED, "Microphone muted")
+        elif key == "off":
+            self._set_state(DaemonState.LISTENING_OFF, "Listening off — hold your push-to-talk key")
+        elif self._in_session:
+            self._set_state(DaemonState.SESSION, label)
+        else:
+            self._set_state(DaemonState.IDLE, f"{label} · {self.input_device_name}")
+
+    def _notify_changed(self) -> None:
+        _safe_call(self._on_changed)
+
+    def _on_music_changed(self, _info: object) -> None:
+        self._music_changed.set()
+        self._notify_changed()
+
+    def _start_file_watch(self) -> None:
+        cf = self.config.config_file
+        files = [self.config.state_path, self.config.threads_path, self.config.usage_path] + ([cf] if cf else [])
+        for f in files:
+            f.parent.mkdir(parents=True, exist_ok=True)
+
+        def changed(path: Path) -> None:
+            if cf is not None and path == cf.resolve():
+                sync_from_disk(self.config)
+            else:
+                self._notify_changed()
+
+        try:
+            self._file_watch = FileWatcher(files, changed).start()
+        except Exception as exc:
+            log.warning("File watching unavailable (%s); outside edits apply after a restart", exc)
+
+    def _wake_detector(self, name: str) -> HybridWakeDetector:
+        tracker = getattr(self, "_noise_floor", None)
+        wake_log = WakeLog(self.config.data_dir / "wake_log.jsonl", context=lambda: {
+            "listen_mode": self.config.conversation.mode,
+            "followup_window": self._in_session,
+            "ambient_rms": round(tracker.floor, 4) if tracker is not None else 0.0,
+        })
+        return HybridWakeDetector(self.config.wake, self.whisper, assistant_name=name, wake_log=wake_log, noise_floor=tracker)
+
+    def _restore_wake_volume(self) -> None:
+        try:
+            restore_wake_volume(self.memory)
+        except Exception as exc:
+            log.warning("Could not restore system volume after the wake alarm: %s", exc)
+
+    def _clear_saved_wake_volume(self) -> None:
+        self.memory.clear_saved_wake_volume()
+
+    def _apply_hub_volume(self, spec: str) -> bool:
+        changed = adjust_macos_volume(spec)
+        if changed is None:
+            log.warning("Hub asked for Mac volume %r, but macOS volume control is unavailable.", spec)
+            return False
+        log.info("Mac volume (hub, %s): %d -> %d", spec, *changed)
+        self._clear_saved_wake_volume()
+        return True
+
+    def _play(self, sound: str, *, blocking: bool = False) -> None:
+        play_sound(sound, output_device=self._output_idx, blocking=blocking)
+
+    @contextlib.contextmanager
+    def _thinking_feedback(self, *, pulse_after: float = 3.0, pulse_every: float = 3.5, max_pulses: int = 4) -> Iterator[None]:
+        """Play the thinking sound, then a quiet pulse now and then until the block ends."""
+        sound = self.config.audio.thinking_sound
+        if not sound or sound == "none":
+            yield
+            return
+        done = threading.Event()
+
+        def pulse() -> None:
+            wait = pulse_after
+            for _ in range(max_pulses):
+                if done.wait(wait) or self._stop_event.is_set() or self._state != DaemonState.THINKING:
+                    return
+                self._play("thinking_pulse")
+                wait = pulse_every
+
+        self._play(sound)
+        threading.Thread(target=pulse, name="thinking-pulse", daemon=True).start()
+        try:
+            yield
+        finally:
+            done.set()
+
+    def _ask_local(self, judge: str, text: str) -> bool | None:
+        try:
+            return getattr(self.local_brain, judge)(text)
+        except Exception as exc:
+            log.debug("Local %s failed: %s", judge, exc)
+            return None
+
+
+    def _enqueue_frame(self, frame: np.ndarray) -> None:
+        try:
+            self._audio_queue.put_nowait(frame)
+        except queue.Full:
+            with contextlib.suppress(queue.Empty, queue.Full):
+                self._audio_queue.get_nowait()
+                self._audio_queue.put_nowait(frame)
+
+    def _next_frame(self, timeout: float) -> np.ndarray | None:
+        try:
+            return self._audio_queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _frames_for(self, seconds: float) -> list[np.ndarray]:
+        until, frames = time.monotonic() + seconds, []
+        while time.monotonic() < until:
+            if (frame := self._next_frame(0.05)) is not None:
+                frames.append(frame)
+        return frames
+
+    def _drain_audio(self) -> list[np.ndarray]:
+        frames: list[np.ndarray] = []
+        while True:
+            try:
+                frames.append(self._audio_queue.get_nowait())
+            except queue.Empty:
+                return frames
+
+    def _reset_mic(self) -> None:
+        self._drain_audio()
+        self.wake.reset()
+
+    def _open_mic(self) -> tuple[contextlib.AbstractContextManager, int]:
+        if self.bridge is not None:
+            self.bridge.on_audio_frame = self._enqueue_frame
+            return contextlib.nullcontext(), SAMPLE_RATE
+        stream_sr = SAMPLE_RATE
+        try:
+            sd.check_input_settings(device=self._input_idx, samplerate=SAMPLE_RATE, channels=1)
+        except Exception:
+            stream_sr = int(self._input_native_sr)
+            log.info("Using native mic rate %d Hz (resampling to 16kHz)", stream_sr)
+        residual = _EMPTY
+
+        def callback(indata: np.ndarray, _frames: int, _time_info: Any, status: Any) -> None:
+            nonlocal residual
+            if status:
+                log.debug("Audio status: %s", status)
+            mono = indata[:, 0].astype(np.float32, copy=True)
+            if stream_sr != SAMPLE_RATE:
+                mono = resample_audio(mono, stream_sr, SAMPLE_RATE)
+            mono = np.concatenate([residual, mono])
+            whole = mono.size - mono.size % FRAME_SAMPLES
+            for pos in range(0, whole, FRAME_SAMPLES):
+                self._enqueue_frame(mono[pos : pos + FRAME_SAMPLES])
+            residual = mono[whole:]
+
+        blocksize = int(round(stream_sr * FRAME_SECONDS))
+        stream = sd.InputStream(
+            device=self._input_idx, channels=1, samplerate=stream_sr, blocksize=blocksize, dtype="float32", callback=callback
+        )
+        return stream, stream_sr
+
+    def _observe_ambient(self, frame: np.ndarray) -> float:
+        level = rms(frame)
+        tracker = getattr(self, "_noise_floor", None)
+        if tracker is not None:
+            was_noisy = tracker.is_noisy
+            tracker.observe(level)
+            if tracker.is_noisy != was_noisy:
+                log.info(
+                    "%s environment (ambient RMS %.4f); speech threshold now %.4f.",
+                    "Noisy" if tracker.is_noisy else "Quiet", tracker.floor, self._speech_rms_threshold(),
+                )
+        return level
+
+    def _speech_rms_threshold(self, base: float = 0.009, *, ratio: float = 2.2, cap: float = 0.045) -> float:
+        tracker = getattr(self, "_noise_floor", None)
+        return tracker.speech_rms_threshold(base, ratio=ratio, cap=cap) if tracker is not None else base
+
+    def _is_noisy_environment(self) -> bool:
+        tracker = getattr(self, "_noise_floor", None)
+        return bool(tracker.is_noisy) if tracker is not None else False
+
+    def _vad(self, frame: np.ndarray) -> float:
+        return self.wake.speech_prob(f32_to_i16(frame))
+
+    def _is_user_speech_frame(self, frame: np.ndarray) -> bool:
+        return rms(frame) >= self._speech_rms_threshold() and self._vad(frame) >= self.config.wake.vad_threshold
+
+    def _take_queued_speech(self) -> np.ndarray | None:
+        frames = self._drain_audio()
+        if not frames or self._muted or not self._listening_enabled:
+            return None
+        for f in frames:
+            self._observe_ambient(f)
+        if self.config.conversation.mode == "wake_word":
+            return None
+        speech_idx = [i for i, f in enumerate(frames) if self._is_user_speech_frame(f)]
+        if len(speech_idx) < 5:
+            return None
+        audio = np.concatenate(frames[max(0, speech_idx[0] - PREROLL_FRAMES) :])
+        log.info("Kept %.1fs of speech heard while thinking; answering it next.", audio.size / SAMPLE_RATE)
+        return audio
+
+    def _speak_with_optional_barge_in(self, text: str, *, capture_reply: bool = True) -> np.ndarray | None:
+        if not text:
+            return None
+        self._last_assistant_line = text
+        _safe_call(self._on_spoken, text)
+        if capture_reply:
+            queued = self._take_queued_speech()
+        else:
+            queued = None
+            self._drain_audio()
+
+        def next_turn(heard: np.ndarray | None) -> np.ndarray | None:
+            self._prefix_overlapped_tts = queued is None and heard is not None
+            return _join(queued, heard)
+
+        self._set_state(DaemonState.SPEAKING, text[:80])
+        if not capture_reply or not self._barge_in_enabled():
+            self.tts.speak(text)
+            time.sleep(0.28)
+            self._reset_mic()
+            return next_turn(None)
+
+        speak_thread = threading.Thread(target=self.tts.speak, args=(text,), daemon=True)
+        speak_thread.start()
+        recent: deque[np.ndarray] = deque(maxlen=19)
+        soft_speech: deque[bool] = deque(maxlen=19)
+        vad_threshold = self.config.wake.vad_threshold
+        streak, started_at = 0, time.monotonic()
+        while speak_thread.is_alive() and not self._stop_event.is_set():
+            frame = self._next_frame(0.08)
+            if frame is None or self._muted or not self._listening_enabled or time.monotonic() - started_at < 0.35:
+                continue
+            recent.append(frame)
+            level = rms(frame)
+            prob = self._vad(frame) if level >= self._speech_rms_threshold() else 0.0
+            soft_speech.append(prob >= vad_threshold)
+            clear = level >= self._speech_rms_threshold(0.020, ratio=2.6, cap=0.060) and prob >= max(0.55, vad_threshold)
+            streak = streak + 1 if clear else 0
+            if streak >= 4:
+                log.info("Barge-in detected — stopping TTS and capturing user.")
+                self.tts.stop()
+                speak_thread.join(timeout=1.0)
+                return next_turn(np.concatenate(list(recent)))
+        speak_thread.join(timeout=1.0)
+
+        if self.config.conversation.mode == "wake_word":
+            self._reset_mic()
+            self._prefix_overlapped_tts = False
+            return None
+        for frame in self._frames_for(0.15):
+            recent.append(frame)
+            soft_speech.append(self._is_user_speech_frame(frame))
+        self.wake.reset()
+        last = list(soft_speech)[-8:]
+        tail = np.concatenate(list(recent)) if sum(last) >= 2 and any(last[-3:]) else None
+        if tail is not None:
+            log.info("Speech started as the reply ended; listening to it as the next turn.")
+        return next_turn(tail)
+
+    def _output_is_headphones(self) -> bool:
+        bridge_hp = getattr(self.bridge, "output_is_headphones", None)
+        if isinstance(bridge_hp, bool):
+            return bridge_hp
+        out = getattr(self.bridge, "output_name", "")
+        if isinstance(out, str) and out:
+            return is_headphone_name(out)
+        return is_headphone_output(self._output_idx)
+
+    def _barge_in_enabled(self) -> bool:
+        mode = self.config.conversation.barge_in
+        if mode in ("always", "off"):
+            return mode == "always"
+        if self.config.conversation.mode == "wake_word":
+            return self._output_is_headphones()
+        if self.bridge is not None and self.bridge.aec_active:
+            return True  # Apple Voice Processing removes our own TTS from the mic
+        return self._output_is_headphones()
+
+    def _local_reply(self, reply: str, *, capture_reply: bool = True) -> np.ndarray | None:
+        with contextlib.suppress(Exception):
+            self.registry.record_usage("local")
+        log.info("%s [LOCAL]: %s", self.assistant_name, reply)
+        _safe_call(self._on_reply, reply, "")
+        return self._speak_with_optional_barge_in(reply, capture_reply=capture_reply)
+
+    def _default_ctrl(self) -> ListenControl:
+        conv = self.config.conversation
+        return ListenControl(
+            listen_mode="conversation", session_timeout_sec=conv.default_session_timeout_sec,
+            pause_tolerance_sec=conv.default_pause_tolerance_sec,
+        )
+
+    def _open_session(self, ctrl: ListenControl | None = None) -> None:
+        self._listen_ctrl = ctrl = ctrl or self._default_ctrl()
+        self._in_session = ctrl.listen_mode != "standby" and self._listening_enabled
+        self._session_last_activity = time.monotonic()
+        self._session_checkin_sent = False
+        self._set_idle_state()
+
+    def _close_session(self) -> None:
+        self._in_session = self._session_checkin_sent = False
+        self._set_idle_state()
+
+    def _open_standby_reply_window(self, ctrl: ListenControl | None = None) -> None:
+        conv = self.config.conversation
+        timeout = conv.standby_reply_window_sec
+        if ctrl is not None and isinstance(ctrl.session_timeout_sec, (int, float)) and ctrl.session_timeout_sec > 0:
+            timeout = min(timeout, int(ctrl.session_timeout_sec))
+        if self._is_noisy_environment():
+            timeout = min(timeout, 12)
+        pause = ctrl.pause_tolerance_sec if ctrl else conv.default_pause_tolerance_sec
+        self._open_session(ListenControl(listen_mode="conversation", session_timeout_sec=timeout, pause_tolerance_sec=pause))
+
+    def _reply_window(self, ctrl: ListenControl | None = None, *, otherwise_open: bool = True) -> None:
+        if self.config.conversation.mode == "wake_word":
+            self._open_standby_reply_window(ctrl)
+        elif otherwise_open:
+            self._open_session(ctrl)
+        else:
+            self._close_session()
+
+    def _listens_without_wake_word(self) -> bool:
+        return self._in_session or self.config.conversation.mode == "always_on"
+
+    def _go_quiet(self, reason: str, *, quiet_checkins: bool = False) -> None:
+        self._in_session = self._session_checkin_sent = False
+        self._drain_audio()
+        with contextlib.suppress(Exception):
+            self.wake.reset()
+        self.set_mode("wake_word", source=reason)
+        scheduler = getattr(self, "scheduler", None)
+        until = scheduler.quiet_for_standby() if quiet_checkins and scheduler is not None else None
+        if until is not None:
+            log.info("Check-ins paused until %s (asked for quiet)", until.strftime("%H:%M"))
+        self._set_idle_state()
+
+    def _check_session_timeout(self) -> np.ndarray | None:
+        conv = self.config.conversation
+        elapsed = time.monotonic() - self._session_last_activity
+        timed_out = elapsed >= float(self._listen_ctrl.session_timeout_sec)
+        if timed_out and conv.mode == "wake_word":
+            log.info("No reply in %.0fs — closing the follow-up window, back to standby.", elapsed)
+            self._close_session()
+        elif timed_out and not self._session_checkin_sent:
+            self._session_checkin_sent = True
+            phrase = self._listen_ctrl.checkin_phrase or "Still there?"
+            log.info("Session quiet for %.0fs — gentle check-in: %r", elapsed, phrase)
+            barge = self._speak_with_optional_barge_in(phrase)
+            self._session_last_activity = time.monotonic()
+            self._set_idle_state()
+            return barge
+        elif self._session_checkin_sent and elapsed >= float(conv.checkin_grace_sec):
+            log.info("No response after check-in — closing the session, back to %s listening.", conv.mode)
+            self._play(self.config.audio.cancel_sound)
+            self._close_session()
+        return None
+
+    def run_forever(self) -> None:
+        self._stop_event.clear()
+        self._set_state(DaemonState.STARTING, "Warming up audio & voice...")
+        self.whisper.warmup()
+        self.tts.ensure_kokoro_loaded(auto_download=True)
+        if self.config.conversation.backchannels_enabled:
+            self.tts.warmup_backchannels()
+        if self.local_brain.warmup(on_phase=self._local_model_phase(current_local_model(self.config))):
+            self.t3.prewarm_local_hub(background=True)
+        if self.config.checkin.prevent_idle_sleep:
+            try:
+                quiet = subprocess.DEVNULL
+                self._caffeinate_proc = subprocess.Popen(["caffeinate", "-i"], stdout=quiet, stderr=quiet)
+            except Exception as exc:
+                log.debug("Could not launch caffeinate: %s", exc)
+        self._restore_wake_volume()
+        self.scheduler.start()
+        self.watcher.start()
+        self._start_file_watch()
+        mic, stream_sr = self._open_mic()
+        sync_from_disk(self.config)
+        self._set_idle_state()
+        cfg = self.config
+        hub_desc = (
+            f"local ({cfg.local_llm.model})"
+            if cfg.uses_local_hub
+            else f"{cfg.t3.provider}/{cfg.t3.model} ({cfg.t3.chat_thought_level})"
+        )
+        log.info(
+            "%s online | mode=%s%s | mic=%s%s (%dHz) | voice=%s | local_llm=%s | hub=%s | build=%s/%s (%s)",
+            self.assistant_name, cfg.conversation.mode, " (standby)" if cfg.conversation.mode == "wake_word" else "",
+            self.input_device_name, " [native AEC]" if self.bridge and self.bridge.aec_active else "", stream_sr,
+            cfg.tts.voice_preset, cfg.local_llm.model if cfg.local_llm.enabled else "disabled",
+            hub_desc, cfg.t3.provider, cfg.t3.model, cfg.t3.build_thought_level,
+        )
+
+        preroll: deque[np.ndarray] = deque(maxlen=PREROLL_FRAMES)
+        pending: np.ndarray | None = None
+        with mic:
+            try:
+                while not self._stop_event.is_set():
+                    if self._ptt_requested.is_set():
+                        self._ptt_requested.clear()
+                        prefix = np.concatenate(list(preroll)[-4:]) if preroll else _EMPTY
+                        preroll.clear()
+                        pending = self._run_conversational_turn(
+                            prefix_audio=prefix, play_ack=True, triggered_by_wake=True, push_to_talk=True
+                        )
+                    elif pending is not None:
+                        pending = self._run_conversational_turn(prefix_audio=pending, play_ack=False, triggered_by_wake=False)
+                    elif not self._proactive_queue.empty():
+                        text, listen_after, chime = self._proactive_queue.get_nowait()
+                        pending = self._handle_proactive(text, listen_after=listen_after, chime=chime)
+                    elif self._manual_listen_event.is_set():
+                        self._manual_listen_event.clear()
+                        pending = self._manual_listen_turn()
+                    else:
+                        pending = self._idle_step(preroll)
+            finally:
+                self.stop()
+
+    def _idle_step(self, preroll: deque[np.ndarray]) -> np.ndarray | None:
+        if self._in_session and not self._muted and self._listening_enabled:
+            barge = self._check_session_timeout()
+            if barge is not None:
+                return barge
+        mode = self.config.conversation.mode
+        if self._music_changed.is_set() and not self._muted and not self._in_session and mode != "wake_word":
+            self._music_changed.clear()
+            self._maybe_comment_on_music()
+        frame = self._next_frame(0.12)
+        if frame is None or self._muted:
+            return None
+        self._observe_ambient(frame)
+        preroll.append(frame)
+        if not self._listening_enabled:
+            return None
+        if self._listens_without_wake_word():
+            if not self._is_user_speech_frame(frame):
+                return None
+            prefix = np.concatenate(preroll)
+            preroll.clear()
+            return self._run_conversational_turn(prefix_audio=prefix, play_ack=False, triggered_by_wake=False)
+        wake_event = self.wake.process_frame(frame)
+        if wake_event is None:
+            return None
+        if self.config.conversation.mode == "session":
+            self._open_session()
+        preroll.clear()
+        return self._run_conversational_turn(prefix_audio=wake_event.captured_audio, play_ack=True, triggered_by_wake=True)
+
+    def _manual_listen_turn(self) -> np.ndarray | None:
+        if self.config.conversation.mode != "wake_word":
+            self._open_session()
+        return self._run_conversational_turn(prefix_audio=_EMPTY, play_ack=True, triggered_by_wake=True)
+
+    def _maybe_comment_on_music(self) -> None:
+        now = datetime.now()
+        if _is_sleep_hours(self.config, now, self.memory.load_state()):
+            return
+        np_info = self.music.check_for_comment_opportunity(now=now)
+        if np_info is None:
+            return
+        comment = self.local_brain.generate_music_comment(
+            np_info, assistant_name=self.assistant_name, personality=self.config.assistant.personality
+        )
+        if comment:
+            log.info("Casual music comment (%s): %s", np_info.label, comment)
+            _safe_call(self._on_reply, comment, "")
+            self._speak_with_optional_barge_in(comment, capture_reply=False)
+            self._set_idle_state()
+
+    def _handle_proactive(self, text: str, *, listen_after: bool, chime: str | None) -> np.ndarray | None:
+        if not text:
+            return None
+        with self._busy_lock:
+            try:
+                if chime:
+                    self._play(chime, blocking=True)
+                if self._on_reply:
+                    hub = self.registry.get_hub_thread()
+                    _safe_call(self._on_reply, text, hub.thread_id if hub else "")
+                barge = self._speak_with_optional_barge_in(text)
+            finally:
+                if chime == "wake_alarm":
+                    self._restore_wake_volume()
+        if barge is not None:
+            self._open_session(ListenControl(listen_mode="conversation", session_timeout_sec=120))
+            return barge
+        if listen_after and not self._muted and self._listening_enabled and not self._stop_event.is_set():
+            self._open_session(ListenControl(
+                listen_mode="extended_think", session_timeout_sec=120, pause_tolerance_sec=3.0, checkin_phrase="Still with me?",
+            ))
+            self._play(self.config.audio.ack_sound)
+        else:
+            self._set_idle_state()
+        return None
+
+    def _run_conversational_turn(
+        self, *, prefix_audio: np.ndarray, play_ack: bool, triggered_by_wake: bool, push_to_talk: bool = False
+    ) -> np.ndarray | None:
+        with self._busy_lock:
+            self._set_state(DaemonState.RECORDING, "Push-to-talk — release to send" if push_to_talk else "Listening...")
+            if play_ack:
+                self._play(self.config.audio.ack_sound)
+            self.t3.prewarm_local_hub(background=True)
+            if push_to_talk:
+                user_text, reason = self._listen_push_to_talk(prefix_audio=prefix_audio)
+            else:
+                user_text, reason = self._listen_with_semantic_gate(
+                    prefix_audio=prefix_audio, triggered_by_wake=triggered_by_wake, chime_guard_sec=0.28 if play_ack else 0.0
+                )
+                push_to_talk = reason in ("push_to_talk", "user_sent")
+            if not user_text:
+                if triggered_by_wake and reason.startswith("ignored"):
+                    log.info("Wake word, but what followed was background audio (%s): no conversation opened.", reason)
+                    self._in_session = self._session_checkin_sent = False
+                if triggered_by_wake and self.config.conversation.mode == "wake_word":
+                    self._play(self.config.audio.cancel_sound)
+                if not self._listens_without_wake_word():
+                    self._drain_audio()
+                self.wake.reset()
+                self._set_idle_state()
+                return None
+            name = self.assistant_name
+            cleaned = strip_leading_wake_word(split_at_stop_phrase(user_text, self.config.stt.stop_phrase)[1], name)
+            if not cleaned or is_cancel_phrase(cleaned, name):
+                log.info("Cancelled utterance (%r)", user_text)
+                if triggered_by_wake:
+                    self._play(self.config.audio.cancel_sound)
+                self._reset_mic()
+                self._set_idle_state()
+                return None
+            with contextlib.suppress(Exception):
+                self.memory.mark_user_interaction()
+            return self._respond(cleaned, reason, push_to_talk=push_to_talk)
+
+    def _heard(self, cleaned: str, reason: str, *, play_done: bool = True) -> None:
+        if play_done:
+            self._play(self.config.audio.done_sound)
+        log.info("User said (%s): %s", reason, cleaned)
+        _safe_call(self._on_transcript, cleaned)
+
+    def _respond(self, cleaned: str, reason: str, *, push_to_talk: bool) -> np.ndarray | None:
+        name = self.assistant_name
+        scheduler = getattr(self, "scheduler", None)
+        standby_kind = standby_request_kind(cleaned, name)
+        if standby_kind:
+            log.info("User asked for standby (%s): %r", standby_kind, cleaned)
+            _safe_call(self._on_transcript, cleaned)
+            if scheduler is not None:
+                scheduler.handle_user_reply(cleaned, goodbye=True)
+            opener = "Oops, sorry! Going quiet." if standby_kind == "not_you" else "Okay, going quiet."
+            self._local_reply(f"{opener} Say {name} when you need me.", capture_reply=False)
+            self._go_quiet(f"asked: {cleaned!r}", quiet_checkins=True)
+            return None
+        if self._in_session and is_goodbye_phrase(cleaned, name):
+            log.info("User wrapped up session (%r)", cleaned)
+            if scheduler is not None:
+                scheduler.handle_user_reply(cleaned, goodbye=True)
+            self._speak_with_optional_barge_in("Got it, holler whenever you need me.", capture_reply=False)
+            self._close_session()
+            return None
+        if self.config.conversation.mode == "wake_word":
+            if resume_listening_request(cleaned, name):
+                return self._resume_listening(cleaned)
+            if self._judged_resume_request(cleaned):
+                self.set_mode("always_on", source=f"asked to go back to conversation: {cleaned!r}")
+        if not push_to_talk and not self._in_session and is_stray_filler(cleaned, name):
+            log.debug("Ignored stray filler (%r)", cleaned)
+            self._set_idle_state()
+            return None
+        if self._state in (DaemonState.RECORDING, DaemonState.TRANSCRIBING):
+            self._set_state(DaemonState.THINKING, "Thinking...")
+        commands = parse_settings(cleaned, self.config, self.local_brain)
+        if commands:
+            self._heard(cleaned, reason)
+            return self._handle_settings_commands(commands)
+        nudge = scheduler.handle_user_reply(cleaned) if scheduler is not None else None
+        if nudge is not None:
+            r = nudge.reply
+            log.info("Nudge reply (progress=%s stuck=%s not_now=%s): %s", r.progress, r.stuck, r.not_now_minutes, cleaned)
+            if nudge.local_reply:
+                self._heard(cleaned, reason)
+                barge = self._local_reply(nudge.local_reply)
+                self._reply_window(otherwise_open=False)
+                return barge
+        return self._hub_turn(cleaned, reason, nudge)
+
+    def _hub_turn(self, cleaned: str, reason: str, nudge: Any) -> np.ndarray | None:
+        self._in_session, self._session_checkin_sent = True, False
+        self._session_last_activity = time.monotonic()
+        self._heard(cleaned, reason, play_done=False)  # a reply that needs thinking gets the thinking sound instead
+        # The local hub reports build requests itself (`escalate_build`), so don't ask the same model twice.
+        hub_decides = self.config.uses_local_hub and self.registry.get_focus() is None
+        decision = route_utterance(
+            cleaned, self.config, self.memory, self.registry, local_brain=None if hub_decides else self.local_brain,
+            last_assistant_line=self._last_assistant_line,
+        )
+        target = decision.project.name if decision.project else getattr(decision.target_thread, "title", "local")
+        log.info("Routed [%s/%s] -> %s (%s)", decision.tier.upper(), decision.action, target, decision.reason)
+        local = decision.action == "local_reply"
+        if local:
+            self._play(self.config.audio.done_sound)
+        notes = [nudge.context_note] if nudge is not None and not local else []
+        np_info = self.music.current(max_age_sec=12.0)
+        if np_info.playing and np_info.label:
+            notes.append(f"[Now playing: {np_info.label}]")
+        if not local:
+            if self.config.conversation.mode == "wake_word":
+                notes.append(STANDBY_MODE_NOTE)
+            intent = self.memory.detect_snooze_intent(cleaned)
+            if intent and intent.startswith("snoozed:"):
+                notes.append(f"[Daemon note: Morning wake-up pester snoozed for {intent.split(':', 1)[1]} minutes.]")
+            notes.append(describe_proactive_schedule(self.config, self.memory.load_state(), datetime.now()))
+            build = decision.action == "spawn_build"
+            local_hub = decision.action == "hub_chat" and self.config.uses_local_hub
+            label = (
+                "Launching HIGH build thread..."
+                if build
+                else "Thinking locally..."
+                if local_hub
+                else f"Asking T3 Code ({decision.thought_level.upper()})..."
+            )
+            self._set_state(DaemonState.THINKING, label)
+        try:
+            with contextlib.nullcontext() if local else self._thinking_feedback():
+                t3_reply = self.t3.execute_route(decision, extra_context="\n".join(n for n in notes if n))
+            thread_id, ctrl = t3_reply.thread_id, t3_reply.listen_control
+            silent_standby = ctrl.listen_mode == "standby" and not t3_reply.reply
+            reply_text = "" if silent_standby else (t3_reply.reply or "Done.")
+            if t3_reply.volume and not t3_reply.volume_applied and not self._apply_hub_volume(t3_reply.volume):
+                reply_text = f"{reply_text} Actually, I couldn't change the Mac volume right now.".strip()
+            self._apply_awake_signal(t3_reply.awake_confirmed, cleaned, source="hub")
+            if not local and not t3_reply.launched_async:
+                try:
+                    honor_reply_promises(
+                        self.config, self.memory, spoken=reply_text, quiet_until=t3_reply.quiet_until, brain=self.local_brain
+                    )
+                except Exception as promise_exc:
+                    log.warning("Could not apply the hub's promised break (%s)", promise_exc)
+        except Exception as exc:
+            local_hub_err = decision.action == "hub_chat" and self.config.uses_local_hub and not is_quota_error(str(exc))
+            log.error("%s call failed: %s", "Local Voice Hub" if local_hub_err else "T3 Code", exc)
+            if not local:
+                self._apply_awake_signal(self._local_awake_judgment(cleaned), cleaned, source="local fallback")
+            if is_quota_error(str(exc)):
+                reply_text = (
+                    f"{current_model(self.config).provider_label} is out of quota. Say 'switch to Sonnet', "
+                    "or Opus, Sol or Terra, or pick another model in Settings."
+                )
+            elif local_hub_err:
+                reply_text = "Sorry, my local model hit a snag right now. Try saying that again."
+            else:
+                reply_text = "Sorry, I couldn't reach T3 Code right now. Make sure T3 Code is open and try again."
+            thread_id, ctrl = "", ListenControl(listen_mode="conversation")
+            send_macos_notification(
+                f"{self.assistant_name} — {'Local Model Error' if local_hub_err else 'T3 Code Error'}", str(exc)
+            )
+
+        if ctrl.listen_mode == "standby" and self.config.conversation.mode != "wake_word":
+            ctrl = self._guard_hub_standby(cleaned, ctrl)
+        standby = ctrl.listen_mode == "standby"
+        log.info(
+            "%s [%s | next=%s/%ds] (%s): %s", self.assistant_name, decision.tier.upper(), ctrl.listen_mode,
+            ctrl.session_timeout_sec, thread_id or "local",
+            "(about their day, not logged)" if self.config.activity.enabled and asks_about_day(cleaned) else reply_text or "(silent)",
+        )
+        barge = None
+        if reply_text:
+            _safe_call(self._on_reply, reply_text, thread_id)
+            barge = self._speak_with_optional_barge_in(reply_text, capture_reply=not standby)
+        if standby:
+            if nudge is not None:
+                self.scheduler.back_off_nudges()
+            self._go_quiet(f"hub reply to {cleaned!r}")
+            return None
+        self._reply_window(ctrl)
+        return barge
+
+    def _handle_settings_commands(self, commands: list[SettingCommand]) -> np.ndarray | None:
+        replies: list[str] = []
+        deferred: list[Callable[[], None]] = []
+        was_standby = self.config.conversation.mode == "wake_word"
+        for cmd in commands:
+            log.info("Local settings change (%s): %s=%s heard=%r", cmd.source, cmd.setting, cmd.value or "?", cmd.heard)
+            try:
+                result = apply_setting(cmd, self.config, daemon=self)
+            except Exception as exc:
+                log.error("Settings change %s=%s failed: %s", cmd.setting, cmd.value, exc)
+                replies.append("Sorry, I couldn't change that setting.")
+                continue
+            replies.append(result.reply)
+            if result.after:
+                deferred.append(result.after)
+        going_quiet = self.config.conversation.mode == "wake_word" and not was_standby
+        barge = self._local_reply(" ".join(replies), capture_reply=not going_quiet)
+        if going_quiet:
+            self._close_session()
+        else:
+            self._reply_window()
+        for action in deferred:
+            try:
+                action()
+            except Exception as exc:
+                log.warning("Deferred settings action failed: %s", exc)
+        if deferred:
+            self._set_idle_state()
+        if self._muted or not self._listening_enabled:
+            return None
+        return barge
+
+    def _judged_resume_request(self, heard: str) -> bool:
+        return has_resume_listening_evidence(heard) and self._ask_local("judge_resume_request", heard) is True
+
+    def _resume_listening(self, heard: str) -> np.ndarray | None:
+        _safe_call(self._on_transcript, heard)
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is not None:
+            with contextlib.suppress(Exception):
+                scheduler.handle_user_reply(heard)
+        self.set_mode("always_on", source=f"asked to go back to conversation: {heard!r}")
+        barge = self._local_reply("Okay, I'm back. Just talk.")
+        self._open_session()
+        return barge
+
+    def _guard_hub_standby(self, heard: str, ctrl: ListenControl) -> ListenControl:
+        if self._ask_local("judge_standby_request", heard) is not False:
+            return ctrl
+        log.info("Hub chose standby but the user didn't ask for quiet (%r); staying in conversation.", heard)
+        return ListenControl(
+            listen_mode="conversation", session_timeout_sec=int(self.config.conversation.default_session_timeout_sec),
+            pause_tolerance_sec=ctrl.pause_tolerance_sec, checkin_phrase=ListenControl.checkin_phrase,
+        )
+
+    def _local_awake_judgment(self, text: str) -> bool | None:
+        try:
+            today, state = datetime.now().date(), self.memory.load_state()
+            if not wake_active(self.config, state, today) or state.awake_confirmed_date == today.isoformat():
+                return None
+        except Exception as exc:
+            log.debug("Wake-up state unavailable: %s", exc)
+            return None
+        return self._ask_local("judge_awake", text)
+
+    def _apply_awake_signal(self, awake: bool | None, heard: str, *, source: str) -> None:
+        try:
+            if awake and not self.memory.is_awake_confirmed():
+                self.memory.confirm_awake()
+                log.info("Awake confirmed (%s): %r", source, heard)
+                self._restore_wake_volume()
+            elif awake is False and self.memory.unconfirm_awake():
+                log.info("Awake confirmation undone, user still in bed (%s): %r", source, heard)
+        except Exception as exc:
+            log.warning("Could not update awake state: %s", exc)
+
+    def _transcribe_final(self, audio: np.ndarray) -> str:
+        return self.whisper.transcribe(audio, fast=False, initial_prompt=wake_prompt(self.assistant_name))
+
+    def _sent_text(self, audio: np.ndarray) -> str:
+        self._set_state(DaemonState.TRANSCRIBING, "Transcribing...")
+        text = self._transcribe_final(audio)
+        return "" if looks_like_music_noise(text) else text
+
+    def _listen_push_to_talk(self, *, prefix_audio: np.ndarray) -> tuple[str, str]:
+        frames = [prefix_audio.astype(np.float32, copy=True)] if prefix_audio.size else []
+        max_sec = float(self.config.conversation.max_utterance_seconds)
+        deadline = time.monotonic() + max_sec
+        while self._ptt_held.is_set() and not self._stop_event.is_set():
+            if time.monotonic() >= deadline:
+                log.info("Push-to-talk hit max utterance duration (%.0fs) — sending.", max_sec)
+                break
+            frames.append(self._next_frame(0.05))
+        frames += self._frames_for(0.2)
+        audio = _join(*frames)
+        if audio is None or audio.size < int(SAMPLE_RATE * 0.3):
+            return "", "ptt_too_short"
+        text = self._sent_text(audio)
+        return (text, "push_to_talk") if text else ("", "ptt_empty")
+
+    def _listen_with_semantic_gate(
+        self, *, prefix_audio: np.ndarray, triggered_by_wake: bool, chime_guard_sec: float = 0.0
+    ) -> tuple[str, str]:
+        conv, stt = self.config.conversation, self.config.stt
+        overlapped_tts, self._prefix_overlapped_tts = self._prefix_overlapped_tts, False
+        frames = [prefix_audio.astype(np.float32, copy=True)] if prefix_audio.size else []
+        prefix_sec = prefix_audio.size / SAMPLE_RATE
+        has_speech = prefix_audio.size >= int(SAMPLE_RATE * 0.4)
+        started_at = speech_started_at = last_speech_at = time.monotonic()
+        last_gate_check_at = last_backchannel_at = 0.0
+        cached_transcript = ""
+        woken_patient = triggered_by_wake and conv.mode in ("session", "always_on")
+        initial_wait = float(self._listen_ctrl.session_timeout_sec if woken_patient else stt.initial_silence_timeout)
+        pause_tol = float(self._listen_ctrl.pause_tolerance_sec or conv.default_pause_tolerance_sec)
+        now_playing = self.music.current(max_age_sec=10.0) if self.config.music.ignore_lyrics else None
+        name = self.assistant_name
+        in_convo = self._in_session or triggered_by_wake
+        self._turn_end_request = None
+
+        def orb_request(transcript: str = "") -> tuple[str, str] | None:
+            """How an orb click ends this turn, or None without one. `transcript` is what `frames` were just heard as."""
+            request, self._turn_end_request = self._turn_end_request, None
+            if request == "cancel":
+                log.info("Listening cancelled from the orb.")
+                self._drain_audio()
+                return "", "user_cancelled"
+            if request != "send":
+                return None
+            clicked_after = time.monotonic() - started_at
+            late = self._drain_audio()  # said while Whisper or the turn gate was running
+            frames.extend(late)
+            audio = np.concatenate(frames) if frames else _EMPTY
+            if not has_speech and audio.size < int(SAMPLE_RATE * 0.3):
+                return "", "empty"
+            if transcript and stt.model == stt.fast_model and not any(self._is_user_speech_frame(f) for f in late):
+                self._set_state(DaemonState.TRANSCRIBING, "Transcribing...")
+                text = "" if looks_like_music_noise(transcript) else transcript
+            else:
+                text = self._sent_text(audio) or ("" if looks_like_music_noise(transcript) else transcript)
+            log.info("Sent from the orb after %.1fs.", clicked_after)
+            return text, "user_sent"
+
+        while not self._stop_event.is_set():
+            now = time.monotonic()
+            elapsed = now - started_at
+            if ended := orb_request():
+                return ended
+            if elapsed >= conv.max_utterance_seconds:
+                log.info("Reached max utterance duration (%.0fs) — sending.", conv.max_utterance_seconds)
+                break
+            if not has_speech and elapsed >= initial_wait:
+                return "", "initial_timeout"
+            if self._ptt_requested.is_set():
+                self._ptt_requested.clear()
+                self._set_state(DaemonState.RECORDING, "Push-to-talk — release to send")
+                return self._listen_push_to_talk(prefix_audio=_join(*frames) if frames else _EMPTY)
+            frame = self._next_frame(0.05)
+            if frame is None:
+                continue
+            frames.append(frame)
+            if elapsed < chime_guard_sec:
+                continue
+            level = self._observe_ambient(frame)
+            threshold = self._speech_rms_threshold(0.010)
+            loud = max(0.032, threshold * 2.2)
+            if level >= threshold and (self._vad(frame) >= self.config.wake.vad_threshold or level >= loud):
+                if not has_speech:
+                    has_speech, speech_started_at = True, now
+                last_speech_at = now
+                continue
+            if not has_speech:
+                continue
+
+            pause_sec = now - last_speech_at
+            speech_sec = last_speech_at - speech_started_at + prefix_sec
+            min_pause = 0.85 if self._listen_ctrl.listen_mode == "confirm" else 1.45
+            if pause_sec < min_pause or now - last_gate_check_at < 0.85:
+                continue
+            last_gate_check_at = now
+            audio = np.concatenate(frames)
+            if audio.size < int(SAMPLE_RATE * 0.35):
+                continue
+            transcript = self.whisper.transcribe(audio, fast=True, initial_prompt=wake_prompt(name))
+            if not transcript and in_convo and pause_sec >= 1.6 and speech_sec >= 0.6:
+                transcript = self.whisper.transcribe(audio, fast=False)
+            cached_transcript = transcript
+            if ended := orb_request(transcript):
+                return ended
+            loudness = logging.INFO if in_convo else logging.DEBUG
+            if not transcript or looks_like_music_noise(transcript):
+                if pause_sec >= 1.6:
+                    log.log(loudness, "Dropped audio: no words recognized (%.1fs of speech, %r)", speech_sec, transcript)
+                    return "", "ignored_noise"
+                continue
+            if overlapped_tts and _echoes_reply(transcript, self._last_assistant_line):
+                log.info("Dropped our own echo (%r)", transcript)
+                return "", "self_echo"
+            if split_at_stop_phrase(transcript, stt.stop_phrase)[0]:
+                return transcript, "stop_phrase"
+
+            addressed = self._in_session or triggered_by_wake
+            allow_bc = (
+                conv.backchannels_enabled and now - last_backchannel_at >= conv.backchannel_min_gap_sec
+                and speech_sec >= conv.backchannel_min_speech_sec and pause_sec >= conv.backchannel_min_pause_sec
+                and (addressed or contains_wake_word(transcript, name))
+            )
+            gate = self.local_brain.evaluate_turn(
+                transcript, assistant_name=name, in_session=addressed, listen_mode=self._listen_ctrl.listen_mode,
+                last_assistant_line=self._last_assistant_line, speech_sec=speech_sec, pause_sec=pause_sec,
+                pause_tolerance_sec=pause_tol, now_playing=now_playing, backchannels_allowed=allow_bc,
+                noisy_environment=self._is_noisy_environment() or conv.mode == "wake_word",
+            )
+            log.debug("TurnGate [%s] (pause=%.1fs, speech=%.1fs): %r (%s)", gate.action, pause_sec, speech_sec, transcript,
+                      gate.reason)
+            if ended := orb_request(transcript):
+                return ended
+            if gate.action == "IGNORE":
+                log.log(loudness, "Ignored (%s): %r", gate.reason, transcript)
+                return "", f"ignored:{gate.reason}"
+            if gate.action == "SEND":
+                if stt.model != stt.fast_model:
+                    return self._transcribe_final(audio) or transcript, gate.reason
+                return transcript, gate.reason
+            if gate.action == "BACKCHANNEL":
+                last_backchannel_at = now
+                self.tts.play_backchannel(gate.backchannel, blocking=True)
+                time.sleep(0.12)
+                self._drain_audio()
+                last_speech_at = time.monotonic()
+            elif pause_sec >= max(pause_tol * 3.5, 12.0):
+                if in_convo or (contains_wake_word(transcript, name) and len(transcript.split()) >= 4):
+                    return transcript, "long_pause_flush"
+                return "", "abandoned_fragment"
+
+        if frames and has_speech:
+            return cached_transcript or self._transcribe_final(np.concatenate(frames)), "max_duration"
+        return "", "empty"

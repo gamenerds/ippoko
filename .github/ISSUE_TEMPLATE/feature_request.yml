@@ -1,0 +1,23 @@
+name: Feature proposal
+description: Propose a new feature or discuss design before opening a PR
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should it work from a user's perspective? Mention config, CLI, or UI changes.
+    validations:
+      required: true
+  - type: textarea
+    id: tests
+    attributes:
+      label: Testing plan
+      description: How would you verify this in unit tests and on real macOS hardware?

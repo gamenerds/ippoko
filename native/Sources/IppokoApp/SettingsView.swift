@@ -1,0 +1,312 @@
+import AppKit
+import Carbon.HIToolbox
+import SwiftUI
+
+struct SettingsView: View, AppControls {
+    @ObservedObject var state: AppState
+    @ObservedObject var hotkeys: HotkeySettings
+    let app: IppokoAppDelegate
+    @State private var nameDraft = ""
+    @State private var personaDraft = ""
+    @State private var recording: HotkeyAction?
+    @State private var modelToDelete: LocalModelOption?
+    @State private var confirmingDelete = false
+
+    private static let personaLimit = 600
+
+    private var trimmedDraft: String { nameDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedPersona: String { personaDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        let name = state.assistantName, holdKey = hotkeys.label(.holdToTalk)
+        Form {
+            section("Microphone", footer: "Talk and watch the meter to check \(name) hears you. Apple's echo cancellation only records from the system default input, so \(name) makes this mic the default while running and puts yours back on quit.") {
+                Picker("Input device", selection: Binding(state.preferredMicUID, set: app.selectMic)) {
+                    Text("Automatic").tag("")
+                    ForEach(state.micOptions) { Text($0.name).tag($0.uid) }
+                    if !state.preferredMicUID.isEmpty && !state.micOptions.contains(where: { $0.uid == state.preferredMicUID }) {
+                        Text("Saved mic (not connected)").tag(state.preferredMicUID)
+                    }
+                }
+                HStack(spacing: 10) {
+                    Text("Input level")
+                    Spacer()
+                    Text(state.micName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    levelMeter(.green).frame(width: 140, height: 6)
+                }
+            }
+            section("AI Model", footer: "Local Voice Model runs conversation and personality on this Mac; switching reloads it and starts a fresh Voice Hub conversation. Qwen3-VL 4B always handles Mac tools, turn-gating and vision. Build Model runs T3 Code coding threads; builds already running keep their model. You can also just say “switch to Sonnet”.") {
+                localModelPicker("Local Voice Model")
+                if !state.localModels.isEmpty { localModelStorage }
+                modelPicker("Build Model")
+            }
+            section("Assistant", footer: "Renaming changes the wake word to “Hey \(trimmedDraft.isEmpty ? name : trimmedDraft)” and starts a fresh Voice Hub thread.") {
+                HStack {
+                    TextField("Name", text: $nameDraft).textFieldStyle(.roundedBorder).onSubmit(applyName)
+                    Button("Apply", action: applyName).disabled(trimmedDraft.isEmpty || trimmedDraft == name)
+                }
+                HStack {
+                    voicePicker("Voice")
+                    Button { app.send("preview_voice") } label: { Label("Preview", systemImage: "play.fill") }.disabled(!state.backendConnected)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    personalityPicker("Personality")
+                    Text(state.personalityDetail).font(.caption).foregroundStyle(.secondary)
+                }
+                personaEditor
+            }
+            section("Listening") {
+                modePicker("Mode")
+                liveListenRow
+                toggle("Listening", "When off, \(name) ignores the mic until you hold \(holdKey.isEmpty ? "the hold-to-talk key" : holdKey). Replies and reminders still play.", listening)
+                toggle("Hardware echo cancellation", "Lets you interrupt \(name) out loud on speakers. Automatically skipped on headphones and Bluetooth; changing it restarts \(name).", aec)
+                toggle("Comment on music sometimes", "Now and then \(name) remarks on what you're playing (read from Spotify / Music / browser, not the mic).",
+                       Binding(state.musicComments) { update(\.musicComments, $0, "set_music_comments", ["enabled": $0]) })
+                Toggle("Floating status orb", isOn: orb)
+            }
+            section("Morning Wake-Up", footer: "Between \(AppState.clockLabel(state.wakeEarliest)) and \(AppState.clockLabel(state.wakeLatest)). You can also just say “wake me up at 8 tomorrow” (that morning only) or “set my alarm for 6:30 every day”.") {
+                toggle("Wake me up every morning", "\(name) keeps at it, a little louder each time, until you say you're up.",
+                       Binding(state.wakeEnabled) { update(\.wakeEnabled, $0, "set_wake_enabled", ["enabled": $0]) })
+                DatePicker("Wake-up time", selection: Binding(AppState.date(fromHHMM: state.wakeTime), set: setWakeTime),
+                           in: state.wakeTimeRange, displayedComponents: .hourAndMinute)
+                    .disabled(!state.wakeEnabled || !state.backendConnected)
+                if !state.wakeOnceTime.isEmpty {
+                    HStack {
+                        Label("\(state.wakeOnceLabel.prefix(1).uppercased() + state.wakeOnceLabel.dropFirst()) only: \(AppState.clockLabel(state.wakeOnceTime))",
+                              systemImage: "alarm")
+                        Spacer()
+                        Button("Clear") { update(\.wakeOnceTime, "", "clear_wake_once") }.controlSize(.small)
+                    }
+                }
+            }
+            Section {
+                ForEach(HotkeyAction.allCases) { action in
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(action.text.title)
+                            Text(action.text.detail).font(.caption).foregroundStyle(.secondary)
+                            if hotkeys.failed.contains(action) {
+                                Label("Taken by another app — pick a different shortcut", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                        Spacer()
+                        ShortcutRecorder(action: action, hotkeys: hotkeys, recording: $recording, app: app)
+                    }
+                }
+            } header: {
+                Text("Keyboard Shortcuts")
+            } footer: {
+                HStack {
+                    Text("Shortcuts need ⌘, ⌥ or ⌃ (or an F-key). Esc cancels recording, ⌫ clears.").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Restore Defaults") { hotkeys.resetToDefaults() }.controlSize(.small)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(minWidth: 540, idealWidth: 540, maxWidth: 700, minHeight: 420, idealHeight: 760, maxHeight: .infinity)
+        .onAppear {
+            nameDraft = name
+            personaDraft = state.customPersona
+        }
+        .onChange(of: state.customPersona) { old, new in if trimmedPersona == old { personaDraft = new } }  // keep unsaved edits
+        .onChange(of: state.assistantName) { _, newValue in if recording == nil { nameDraft = newValue } }
+        .alert(modelToDelete.map { "Delete \($0.shortLabel) (\(LocalModelOption.formatBytes($0.sizeBytes))) from disk?" } ?? "",
+               isPresented: $confirmingDelete, presenting: modelToDelete) { m in
+            Button("Delete", role: .destructive) { app.deleteLocalModel(m) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("You can re-download it anytime by selecting it.")
+        }
+    }
+
+    private var personaEditor: some View {
+        let title = state.personality == "custom" ? "Custom persona" : "Extra personality notes"
+        let count = trimmedPersona.unicodeScalars.count, tooLong = count > Self.personaLimit  // the backend cuts by code point
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+            TextEditor(text: $personaDraft)
+                .font(.callout).scrollContentBackground(.hidden).accessibilityLabel(title)
+                .padding(.horizontal, 3).padding(.vertical, 6).frame(height: 72)
+                .overlay(alignment: .topLeading) {
+                    if personaDraft.isEmpty {
+                        Text("Optional vibe, tone, or roleplay instructions...").font(.callout).foregroundStyle(.tertiary)
+                            .padding(.horizontal, 8).padding(.vertical, 6).allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.12)))
+            HStack {
+                Text("\(count)/\(Self.personaLimit)").font(.caption).monospacedDigit().foregroundStyle(tooLong ? .red : .secondary)
+                Spacer()
+                Button("Apply") { app.saveCustomPersona(trimmedPersona) }
+                    .disabled(trimmedPersona == state.customPersona || tooLong || !state.backendConnected)
+            }
+        }
+    }
+
+    private var localModelStorage: some View {
+        let total = state.localModels.reduce(0) { $0 + $1.sizeBytes }
+        return VStack(alignment: .leading, spacing: 6) {
+            if total > 0 {
+                Text("Downloaded models: \(LocalModelOption.formatBytes(total)) on disk").font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(state.localModels) { localModelRow($0) }
+        }
+    }
+
+    private func localModelRow(_ m: LocalModelOption) -> some View {
+        let active = m.id == state.localModelId, cached = m.sizeBytes > 0, deleting = state.deletingLocalModelIds.contains(m.id)
+        return HStack(spacing: 6) {
+            Text(m.shortLabel).lineLimit(1).foregroundStyle(cached ? .primary : .secondary)
+            if active { badge("Active", .green) }
+            if m.isUtility { badge("Tools & Vision", .indigo) }
+            Spacer()
+            Text(deleting ? "Deleting…" : (cached ? LocalModelOption.formatBytes(m.sizeBytes) : "Not downloaded"))
+                .foregroundStyle(.secondary).monospacedDigit()
+            Button {
+                modelToDelete = m
+                confirmingDelete = true
+            } label: {
+                Image(systemName: "trash").frame(width: 16)
+            }
+            .buttonStyle(.borderless)
+            .disabled(m.isUtility || active || deleting || !state.backendConnected)
+            .help(m.isUtility ? "Used for Mac tools, vision, and turn-gating" : active ? "Switch to another model before deleting" : "Delete \(m.shortLabel) from disk")
+            .accessibilityLabel("Delete \(m.shortLabel)")
+            .opacity(cached ? 1 : 0)  // keeps the size column aligned
+            .accessibilityHidden(!cached)
+            .allowsHitTesting(cached)
+        }
+        .font(.callout)
+    }
+
+    private func badge(_ text: String, _ tint: Color) -> some View {
+        Text(text).font(.system(size: 9, weight: .bold)).padding(.horizontal, 5).padding(.vertical, 2)
+            .background(tint.opacity(0.2)).foregroundStyle(tint).clipShape(Capsule())
+    }
+
+    private func section<Content: View>(_ title: String, footer: String? = nil, @ViewBuilder _ content: () -> Content) -> some View {
+        Section {
+            content()
+        } header: {
+            Text(title)
+        } footer: {
+            if let footer { Text(footer).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+
+    private func toggle(_ title: String, _ detail: String, _ isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func update<T>(_ field: ReferenceWritableKeyPath<AppState, T>, _ value: T, _ type: String, _ fields: [String: Any] = [:]) {
+        state[keyPath: field] = value
+        app.send(type, fields)
+    }
+
+    private func setWakeTime(_ date: Date) {
+        let time = AppState.hhmm(from: date)
+        if time != state.wakeTime { update(\.wakeTime, time, "set_wake_time", ["time": time]) }
+    }
+
+    private func applyName() {
+        let newName = trimmedDraft
+        if !newName.isEmpty && newName != state.assistantName { update(\.assistantName, newName, "set_name", ["name": newName]) }
+    }
+}
+
+struct ShortcutRecorder: View {
+    let action: HotkeyAction
+    @ObservedObject var hotkeys: HotkeySettings
+    @Binding var recording: HotkeyAction?
+    let app: IppokoAppDelegate
+    @State private var monitor: Any?
+    @State private var rejected = false
+
+    private var isRecording: Bool { recording == action }
+
+    var body: some View {
+        let label = hotkeys.label(action)
+        HStack(spacing: 4) {
+            Button { isRecording ? stopRecording() : startRecording() } label: {
+                Text(isRecording ? (rejected ? "Add ⌘ ⌥ or ⌃" : "Press keys…") : (label.isEmpty ? "Record" : label))
+                    .font(.system(.body, design: .rounded).weight(.medium))
+                    .frame(minWidth: 96)
+                    .foregroundStyle(isRecording ? Color.accentColor : (label.isEmpty ? .secondary : .primary))
+            }
+            .buttonStyle(.bordered)
+            .tint(isRecording ? .accentColor : nil)
+            if !label.isEmpty && !isRecording {
+                Button { hotkeys.set(action, nil) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).help("Clear shortcut")
+            }
+        }
+        .onDisappear(perform: stopRecording)
+        .onChange(of: recording) { _, newValue in if newValue != action { removeMonitor() } }
+    }
+
+    private func startRecording() {
+        if recording != nil { app.endShortcutRecording() }
+        recording = action
+        rejected = false
+        app.beginShortcutRecording()
+        removeMonitor()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard recording == action else { return event }
+            if event.keyCode == UInt16(kVK_Escape) {
+                stopRecording()
+            } else if event.keyCode == UInt16(kVK_Delete) && KeyCombo.carbonModifiers(from: event.modifierFlags) == 0 {
+                hotkeys.set(action, nil)
+                stopRecording()
+            } else if let combo = KeyCombo.from(event: event) {
+                hotkeys.set(action, combo)
+                stopRecording()
+            } else {
+                rejected = true
+            }
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        removeMonitor()
+        guard recording == action else { return }
+        recording = nil
+        app.endShortcutRecording()
+    }
+
+    private func removeMonitor() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+}
+
+final class SettingsWindowController {
+    private var window: NSWindow?
+    private unowned let app: IppokoAppDelegate
+
+    init(app: IppokoAppDelegate) { self.app = app }
+
+    var isVisible: Bool { window?.isVisible ?? false }
+
+    func show() {
+        if window == nil {
+            window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(state: app.appState, hotkeys: app.hotkeySettings, app: app)))
+            window?.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window?.isReleasedWhenClosed = false
+            window?.setContentSize(NSSize(width: 540, height: min(760, (NSScreen.main?.visibleFrame.height ?? 900) - 80)))
+            window?.center()
+        }
+        app.send("refresh_local_models")  // not in onAppear: that doesn't fire again when a closed window reopens
+        window?.title = "\(app.appState.assistantName) Settings"
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}

@@ -1,0 +1,190 @@
+"""Shared builders and fakes for the test suite. Fixtures live in conftest.py."""
+
+from __future__ import annotations
+
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+import wave
+from collections import Counter, deque
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import numpy as np
+
+from ippoko.config import IppokoConfig, WakeConfig
+from ippoko.daemon import DaemonState, IppokoDaemon
+from ippoko.local_llm import LocalBrain
+from ippoko.native_host import NativeHost
+from ippoko.nudges import NudgeContext
+from ippoko.promises import HOLD_PROMISE_PROMPT
+from ippoko.scheduler import ProactiveScheduler
+from ippoko.t3_client import ListenControl
+from ippoko.voice_settings import MODEL_REQUEST_PROMPT, MUSIC_FREQUENCY_PROMPT, SETTINGS_SYSTEM_PROMPT
+from ippoko.wake import FRAME_SAMPLES, HybridWakeDetector
+from ippoko.wake_schedule import WAKE_REQUEST_PROMPT
+
+DAY = datetime(2026, 11, 30)  # a Monday
+GOALS = """# My Goals
+
+## This Week
+- Ship the portfolio
+
+## Today's Top Priorities
+- [ ] Keep improving Ippoko / Mika (2026-11-30)
+- [ ] Edit and improve my résumé (CV) for job applications (2026-11-30)
+- [x] Reply to recruiter email
+"""
+NO_AUDIO = np.zeros(0, dtype=np.float32)
+
+
+def at(h: int, m: int = 0, s: int = 0, days: int = 0) -> datetime:
+    return DAY.replace(hour=h, minute=m, second=s) + timedelta(days=days)
+
+
+def wait_for(check, seconds: float = 3.0) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.01)
+    return check()
+
+
+def frame(level: float) -> np.ndarray:
+    """One 80 ms mic frame of constant loudness `level`."""
+    return np.full(FRAME_SAMPLES, level, dtype=np.float32)
+
+
+def feed(d: IppokoDaemon, level: float, n: int) -> None:
+    """Queue `n` mic frames of loudness `level` for the daemon, as the audio callback would."""
+    for _ in range(n):
+        d._audio_queue.put(frame(level))
+
+
+def synth_phrase(phrase: str, voice: str = "Samantha", pad_sec: float = 0.0) -> np.ndarray:
+    """16 kHz speech from macOS `say`, written to a file (never played), with `pad_sec` of silence on each side."""
+    with tempfile.TemporaryDirectory() as tmp:
+        wav_path = Path(tmp) / "say.wav"
+        subprocess.run(["say", "-v", voice, "-o", str(wav_path), "--data-format=LEI16@16000", phrase], check=True)
+        with wave.open(str(wav_path), "rb") as wf:
+            pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    pad = np.zeros(int(16000 * pad_sec), dtype=np.float32)
+    return np.concatenate([pad, pcm, pad])
+
+
+def nudge_ctx(**kw) -> NudgeContext:
+    base = dict(now=at(11, 30), count=4, no_progress_streak=0, unanswered_streak=0, tone=0,
+                priorities=["Keep improving Ippoko / Mika"], current_block=None, next_block=None)
+    return NudgeContext(**{**base, **kw})
+
+
+# --- Local model fakes ----------------------------------------------------------------------------
+
+PROMPTS = {
+    "settings": SETTINGS_SYSTEM_PROMPT,
+    "model": MODEL_REQUEST_PROMPT,
+    "music": MUSIC_FREQUENCY_PROMPT,
+    "wake": WAKE_REQUEST_PROMPT,
+    "hold": HOLD_PROMISE_PROMPT,
+}
+
+
+class FakeBrain:
+    """Stands in for Qwen3-4B's `classify_setting`: a canned answer per question ('none' to the rest), counting each."""
+
+    def __init__(self, **answers: str) -> None:
+        self.answers = answers
+        self.asked: Counter[str] = Counter()
+
+    def classify_setting(self, system: str, _text: str, **_kw: object) -> str:
+        question = {prompt: name for name, prompt in PROMPTS.items()}[system]
+        self.asked[question] += 1
+        return self.answers.get(question, "none")
+
+
+class FakeLocalModel(LocalBrain):
+    """The real LocalBrain prompt and parse logic over a canned MLX model: `answers` by the user's words, else `default`."""
+
+    def __init__(self, default: str, answers: dict[str, str] | None = None, config: IppokoConfig | None = None) -> None:
+        super().__init__(config or IppokoConfig())
+        self._model = object()
+        self.default, self.answers = default, answers or {}
+        self.prompts: list[tuple[str, str]] = []
+
+    def warmup(self) -> bool:
+        return True
+
+    def _generate_unlocked(self, system_prompt, user_prompt, *, max_tokens=24, cache_prefix=False):  # type: ignore[override]
+        self.prompts.append((system_prompt, user_prompt))
+        return self.answers.get(user_prompt.rsplit("User: ", 1)[-1], self.default)
+
+
+# --- Half-built app objects (no audio devices, models or sockets) ----------------------------------
+
+
+def make_daemon(config: IppokoConfig | None = None, **attrs) -> IppokoDaemon:
+    """A IppokoDaemon with the state the turn, session and speech code reads; mocks for every subsystem."""
+    d = IppokoDaemon.__new__(IppokoDaemon)
+    d.config = config or IppokoConfig()
+    d._audio_queue = queue.Queue()
+    d._busy_lock, d._ptt_held, d._ptt_requested, d._stop_event = (
+        threading.Lock(), threading.Event(), threading.Event(), threading.Event(),
+    )
+    d._muted, d._listening_enabled, d._in_session, d._session_checkin_sent = False, True, False, False
+    d._session_last_activity = time.monotonic()
+    d._state, d._on_state, d._on_reply, d._on_transcript = DaemonState.IDLE, None, None, None
+    d.bridge, d._input_name, d._output_idx, d._last_assistant_line = None, "Mic", None, ""
+    d._listen_ctrl = ListenControl(listen_mode="conversation")
+    d.wake, d.tts, d.registry, d.music, d.t3, d.local_brain = (MagicMock() for _ in range(6))
+    d.music.current.return_value = MagicMock(playing=False, label="")
+    d.local_brain.classify_setting.return_value = "none"
+    for name, value in attrs.items():
+        setattr(d, name, value)
+    return d
+
+
+def say_turn(d: IppokoDaemon, text: str, reason: str = "test", *, wake: bool = False, play_ack: bool = False):
+    """One conversational turn in which the listener heard `text`."""
+    d._listen_with_semantic_gate = MagicMock(return_value=(text, reason))
+    return d._run_conversational_turn(prefix_audio=NO_AUDIO, play_ack=play_ack, triggered_by_wake=wake)
+
+
+def make_host(config: IppokoConfig, daemon, **attrs) -> NativeHost:
+    """A NativeHost wired to `daemon` without opening the Swift app's sockets."""
+    host = NativeHost.__new__(NativeHost)
+    host.config, host.daemon, host.bridge = config, daemon, MagicMock()
+    host._pending_lock, host._pending, host._push_lock, host._last_payload = threading.Lock(), [], threading.Lock(), None
+    host._last_state, host._last_detail = DaemonState.IDLE, ""
+    for name, value in attrs.items():
+        setattr(host, name, value)
+    return host
+
+
+def hears(prompted: str, unprompted: str):
+    """A Whisper `transcribe` that hears `prompted` with the 'Hey Mika. Mika.' prompt and `unprompted` without."""
+    return lambda audio, fast=False, initial_prompt=None: prompted if initial_prompt else unprompted
+
+
+def wake_detector(prompted: str, unprompted: str) -> tuple[HybridWakeDetector, MagicMock]:
+    """A wake detector mid-utterance (1.1 s of speech buffered) over a fake Whisper; see `hears`."""
+    whisper = MagicMock()
+    whisper.transcribe.side_effect = hears(prompted, unprompted)
+    det = HybridWakeDetector.__new__(HybridWakeDetector)
+    det.config, det.whisper, det.assistant_name, det._oww, det.wake_log = WakeConfig(), whisper, "Mika", None, None
+    det._vad = MagicMock()
+    det._last_trigger_ts, det._preroll = 0.0, deque(maxlen=8)
+    det._in_speech, det._silence_frames, det._checked_mid_utterance = True, 0, False
+    det._utterance, det._near_miss = 1, None
+    rng = np.random.default_rng(0)
+    det._speech_frames = [(0.02 * rng.standard_normal(FRAME_SAMPLES)).astype(np.float32) for _ in range(14)]
+    return det, whisper
+
+
+def make_scheduler(cfg: IppokoConfig, memory, t3=None, spoken: list | None = None, **kw) -> ProactiveScheduler:
+    """A ProactiveScheduler whose spoken lines land in `spoken` as (text, listen_after, chime)."""
+    kw.setdefault("on_speak_proactive", lambda text, listen, chime: spoken.append((text, listen, chime)))
+    return ProactiveScheduler(cfg, memory, t3 or MagicMock(), registry=MagicMock(), is_busy=lambda: False, **kw)

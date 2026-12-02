@@ -1,0 +1,535 @@
+"""Local Voice Hub: structured JSON output, personal data file updates, T3 build handoff, and cloud toggle."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+import ippoko.daemon as daemon_mod
+from helpers import NO_AUDIO, FakeBrain, say_turn, wait_for
+from ippoko.config import IppokoConfig, load_config
+from ippoko.local_hub import LocalVoiceHub, apply_file_updates, build_local_hub_system_prompt, parse_hub_json
+from ippoko.local_llm import LocalBrain
+from ippoko.memory import MemoryStore
+from ippoko.pronounce import Pronouncer
+from ippoko.registry import ThreadRegistry, TrackedThread
+from ippoko.router import route_utterance
+from ippoko.t3_client import T3CodeClient, T3Reply
+from ippoko.voice_settings import focus_label, parse_settings
+
+NOW = datetime(2026, 12, 1, 14, 15)
+
+
+class FakeChatBrain:
+    """Stub LocalBrain with scripted `chat()` responses (and optional `read_screen` answers)."""
+
+    def __init__(self, replies: list[str | None], *, screens: dict[str, tuple[str, str]] | None = None) -> None:
+        self.replies = list(replies)
+        self.calls: list[dict] = []
+        self.screens = screens or {}
+
+    def chat(self, messages, **kwargs):
+        self.calls.append({"messages": messages, **kwargs})
+        return self.replies.pop(0) if self.replies else '{"speak":"Okay.","listen_mode":"conversation"}'
+
+    def read_screen(self, path: Path) -> tuple[str, str]:
+        return self.screens.get(path.name, ("", ""))
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('{"speak":"Hi","listen_mode":"conversation"}', {"speak": "Hi", "listen_mode": "conversation"}),
+        ('```json\n{"speak":"Hi","listen_mode":"confirm"}\n```', {"speak": "Hi", "listen_mode": "confirm"}),
+        ('Sure:\n{"speak":"Hi","listen_mode":"conversation",}\nThanks!', {"speak": "Hi", "listen_mode": "conversation"}),
+        ("just plain text without braces", None),
+        ("", None),
+    ],
+)
+def test_parse_hub_json_handles_clean_fenced_and_dirty_outputs(raw: str, expected: dict | None) -> None:
+    assert parse_hub_json(raw) == expected
+
+
+def test_apply_file_updates_covers_all_personal_data_files(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
+    cfg.memory_review_path.write_text("# Memory review\n\n- [2026-11-30] Possibly outdated: old note\n", encoding="utf-8")
+
+    applied = apply_file_updates(
+        [
+            {"file": "goals.md", "action": "add", "section": "today", "text": "Finish API tests"},
+            {"file": "goals", "action": "add", "section": "today", "text": "Finish API tests"},  # idempotent dedupe
+            {"file": "goals", "action": "add", "section": "why", "text": "Build an open-source tool I love"},
+            {"file": "memory", "action": "add", "text": "Focuses better after a short walk"},
+            {"file": "schedule.json", "action": "add", "time": "15:00", "title": "Deep work", "duration_min": 60, "notes": "API"},
+            {"file": "schedule", "action": "add", "time": "09:30", "title": "Morning planning", "duration_min": 20},
+            {"file": "context.md", "action": "add", "text": "Decided to run Voice Hub locally."},
+            {"file": "pronunciations", "action": "set", "word": "Kyiv", "said": "Keev"},
+            {"file": "memory_review", "action": "remove", "match": "old note"},
+            {"file": "unknown_file", "action": "add", "text": "ignored"},
+            "not-a-dict",
+        ],
+        cfg, mem, reg, now=NOW,
+    )
+    assert len(applied) == 8
+
+    goals = cfg.goals_path.read_text(encoding="utf-8")
+    assert goals.count("Finish API tests") == 1
+    assert "- [ ] Finish API tests (2026-12-01)" in goals
+    assert "- Build an open-source tool I love" in goals
+    assert "(Why these goals matter" not in goals  # placeholder cleared
+
+    assert "Focuses better after a short walk (2026-12-01)" in cfg.memory_path.read_text(encoding="utf-8")
+    sched = mem.read_schedule()
+    assert sched["date"] == "2026-12-01"
+    assert [b["time"] for b in sched["blocks"]] == ["09:30", "15:00"]
+    assert sched["blocks"][1]["duration_min"] == 60 and sched["blocks"][1]["notes"] == "API"
+    assert "Decided to run Voice Hub locally." in reg.read_rolling_context()
+    assert Pronouncer(cfg.pronunciations_path).user_table() == {"Kyiv": "Keev"}
+    assert "old note" not in cfg.memory_review_path.read_text(encoding="utf-8")
+
+    # Follow-up mutations: complete goal, update schedule status, replace memory, remove pronunciation
+    apply_file_updates(
+        [
+            {"file": "goals", "action": "complete", "match": "API tests"},
+            {"file": "schedule", "action": "complete", "match": "Deep work"},
+            {"file": "memory", "action": "replace", "match": "short walk", "text": "Focuses best after a 10-minute walk"},
+            {"file": "pronunciations", "action": "remove", "word": "Kyiv"},
+        ],
+        cfg, mem, reg, now=NOW,
+    )
+    assert "- [x] Finish API tests (2026-12-01)" in cfg.goals_path.read_text(encoding="utf-8")
+    assert mem.read_schedule()["blocks"][1]["status"] == "done"
+    mem_text = cfg.memory_path.read_text(encoding="utf-8")
+    assert "10-minute walk" in mem_text and "short walk" not in mem_text
+    assert Pronouncer(cfg.pronunciations_path).user_table() == {}
+
+
+def test_local_hub_parses_full_schema_and_repairs_bad_json(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
+    payload = json.dumps({
+        "speak": "Got it, resting until seven.",
+        "listen_mode": "extended_think",
+        "session_timeout_sec": 210,
+        "pause_tolerance_sec": 4.5,
+        "checkin_phrase": "Still thinking?",
+        "awake_confirmed": False,
+        "quiet_until": "07:00",
+        "screen_activity": "work",
+        "volume": "+20%",
+        "escalate_build": {"task": "Fix audio cutoff", "project": "ippoko"},
+        "file_updates": [{"file": "context", "action": "add", "text": "User resting until 7"}],
+    })
+    brain = FakeChatBrain(["not json at all", payload])
+    hub = LocalVoiceHub(cfg, mem, reg, brain)
+    reply = hub.send("Give me until 7", now=NOW)
+    assert len(brain.calls) == 2  # initial + 1 JSON repair pass
+    assert reply.reply == "Got it, resting until seven."
+    assert reply.listen_control.listen_mode == "extended_think"
+    assert reply.listen_control.session_timeout_sec == 210
+    assert abs(reply.listen_control.pause_tolerance_sec - 4.5) < 0.01
+    assert reply.listen_control.checkin_phrase == "Still thinking?"
+    assert reply.awake_confirmed is False
+    assert reply.quiet_until == "07:00"
+    assert reply.screen_activity == "work"
+    assert reply.volume == "*1.2"
+    assert reply.escalate_build is not None and reply.escalate_build.project == "ippoko"
+    assert "User resting until 7" in reg.read_rolling_context()
+
+
+def test_local_hub_rollover_compacts_into_context_and_unavailable_model_raises(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.routing.hub_max_turns = 5
+    mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
+    turn_json = '{"speak":"Cool.","listen_mode":"conversation"}'
+    # 5 turns fill the cap; turn 6 triggers 1 compaction call + 1 chat call
+    brain = FakeChatBrain([turn_json] * 5 + ["Worked on unit tests and planned afternoon.", turn_json])
+    hub = LocalVoiceHub(cfg, mem, reg, brain)
+    for i in range(6):
+        hub.send(f"Turn {i}", now=NOW)
+    assert "Local hub summary: Worked on unit tests" in reg.read_rolling_context()
+    assert reg.load_usage(NOW).hub_compactions == 1
+
+    # When local model fails to load (returns None), raise clearly instead of leaking to cloud
+    broken = LocalVoiceHub(cfg, mem, reg, FakeChatBrain([None]))
+    with pytest.raises(RuntimeError, match="Local Voice Hub model is unavailable"):
+        broken.send("hello", now=NOW)
+
+
+def test_t3_client_uses_local_hub_by_default_and_preserves_t3_build_escalation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.projects = {"ippoko": str(tmp_path)}
+    assert cfg.uses_local_hub is True
+    mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
+    brain = FakeChatBrain([
+        '{"speak":"Hey! Ready to roll.","listen_mode":"conversation"}',
+        '{"speak":"On it, spinning up a build!","listen_mode":"conversation","escalate_build":{"task":"Fix mic bug","project":"ippoko"}}',
+        '{"speak":"Quick check-in!","listen_mode":"conversation","screen_activity":"work"}',
+    ])
+    client = T3CodeClient(cfg, mem, reg, local_brain=brain)
+    t3_cli_calls: list[list[str]] = []
+
+    def fake_t3_cli(cmd, stdin_text, *, wait=True):
+        t3_cli_calls.append(cmd)
+        return T3Reply(thread_id="thread:build-1", reply="Build launched", status="running")
+
+    monkeypatch.setattr(client, "_run_t3_cli", fake_t3_cli)
+
+    # 1. Normal Voice Hub chat: 0 T3 CLI calls, recorded as local usage
+    decision = route_utterance("How are you doing?", cfg, mem, reg, now=NOW)
+    r1 = client.execute_route(decision)
+    assert r1.reply == "Hey! Ready to roll." and r1.thought_level == "local"
+    assert t3_cli_calls == []
+    assert reg.load_usage().local_turns == 1 and reg.load_usage().low_turns == 0
+
+    # 2. Local Voice Hub emits escalate_build -> spawns HIGH build thread in T3 Code!
+    r2 = client.send_hub_message("Fix the mic bug in Ippoko", now=NOW)
+    assert r2.launched_async is True
+    assert len(t3_cli_calls) == 1 and "thread" in t3_cli_calls[0] and "start" in t3_cli_calls[0]
+    assert reg.load_usage(NOW).high_turns == 1
+
+    # 3. Proactive prompt (check-in / wake pester) -> runs on local hub, 0 T3 CLI calls
+    r3 = client.send_proactive_prompt("Accountability check-in #1")
+    assert r3.reply == "Quick check-in!" and r3.screen_activity == "work"
+    assert len(t3_cli_calls) == 1  # unchanged!
+
+    # 4. Resetting thread resets local hub conversation history too
+    assert len(client._get_local_hub()._history) > 0
+    client.reset_thread()
+    assert client._get_local_hub()._history == []
+
+
+def test_cloud_hub_code_still_works_when_explicitly_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.routing.hub_backend = "cloud"
+    assert cfg.uses_local_hub is False
+    mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
+    brain = FakeChatBrain([])
+    client = T3CodeClient(cfg, mem, reg, local_brain=brain)
+    called: list[list[str]] = []
+
+    def fake_t3_cli(cmd, stdin_text, *, wait=True):
+        called.append(cmd)
+        return T3Reply(thread_id="thread:cloud-hub", reply="Hello from cloud!", status="completed")
+
+    monkeypatch.setattr(client, "_run_t3_cli", fake_t3_cli)
+    decision = route_utterance("Hey there", cfg, mem, reg, now=NOW)
+    reply = client.execute_route(decision)
+    assert reply.reply == "Hello from cloud!" and reply.thread_id == "thread:cloud-hub"
+    assert len(called) == 1 and brain.calls == []
+    assert reg.load_usage().low_turns == 1
+
+
+def test_daemon_reports_local_hub_error_without_blaming_t3_code(daemon_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    d, cfg, *_ = daemon_env
+    cfg.routing.hub_backend = "local"
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(daemon_mod, "send_macos_notification", lambda title, msg: notes.append((title, msg)))
+    d.t3.execute_route.side_effect = RuntimeError("Local Voice Hub model is unavailable")
+    say_turn(d, "How is my schedule looking?")
+    spoken = d._speak_with_optional_barge_in.call_args[0][0]
+    assert "local model" in spoken.lower() and "t3 code" not in spoken.lower()
+    assert notes and "Local Model Error" in notes[0][0]
+
+
+def test_config_example_defaults_to_local_voice_hub() -> None:
+    example = Path(__file__).resolve().parents[1] / "config.example.toml"
+    cfg = load_config(example)
+    assert cfg.routing.hub_backend == "local" and cfg.uses_local_hub is True
+    assert cfg.morning_pester.use_llm is True and cfg.checkin.use_llm is True
+    assert focus_label(None, cfg) == "Voice Hub (LOCAL)"
+    cfg.routing.hub_backend = "cloud"
+    assert focus_label(None, cfg) == "Voice Hub (LOW)"
+
+
+@pytest.mark.integration
+def test_local_voice_hub_real_model(tmp_path: Path) -> None:
+    """Real Qwen3-VL-4B-Instruct-4bit: structured JSON, personal file updates, quiet_until & escalate_build."""
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.assistant.name, cfg.assistant.personality = "Mika", "blunt_friend"
+    cfg.projects = {"ippoko": "~/code/ippoko"}
+    brain = LocalBrain(cfg)
+    if not brain.warmup():
+        pytest.skip("local MLX model unavailable")
+    mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
+    hub = LocalVoiceHub(cfg, mem, reg, brain)
+
+    r_chat = hub.send("Hey Mika, how's it going?", now=NOW)
+    assert r_chat.reply and r_chat.listen_control.listen_mode in ("conversation", "extended_think", "confirm")
+    assert r_chat.escalate_build is None
+
+    r_files = hub.send("Add a goal for today to ship the release notes, and pronounce Kyiv as Keev.", now=NOW)
+    assert r_files.reply
+    assert "release notes" in cfg.goals_path.read_text(encoding="utf-8").lower()
+    assert Pronouncer(cfg.pronunciations_path).user_table().get("Kyiv") == "Keev"
+
+    r_build = hub.send("Can you fix the bug in Ippoko where the microphone cuts me off?", now=NOW)
+    assert r_build.escalate_build is not None
+    assert "ippoko" in (r_build.escalate_build.project or r_build.escalate_build.task).lower()
+
+
+def test_hub_samples_away_from_repeat_loops(tmp_path: Path) -> None:
+    """The local hub must not parrot a canned catchphrase or its own earlier lines."""
+    from ippoko.t3_client import PERSONALITY_PROMPTS
+
+    assert "dodging this" not in PERSONALITY_PROMPTS["cute_anime"]
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.assistant.personality = "cute_anime"
+    assert "catchphrase" in build_local_hub_system_prompt(cfg)
+
+    brain = FakeChatBrain([])
+    LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain).send("hey", now=NOW)
+    assert brain.calls[0]["repetition_penalty"] > 1.0 and brain.calls[0]["temperature"] >= 0.4
+
+
+def _hub(tmp_path: Path, replies: list[str | None] | None = None) -> tuple[LocalVoiceHub, FakeChatBrain]:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    brain = FakeChatBrain(replies or [])
+    return LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain), brain
+
+
+def test_prewarm_loads_the_prompt_the_next_turn_sends_and_only_once(tmp_path: Path) -> None:
+    hub, brain = _hub(tmp_path)
+    assert hub.prewarm(now=NOW) is True
+    assert hub.prewarm(now=NOW.replace(hour=15)) is False, "the clock is not part of the cached prompt"
+    assert len(brain.calls) == 1
+    assert (brain.calls[0]["max_tokens"], brain.calls[0]["slot"]) == (1, 0)
+    assert hub._history == [] and hub._turn_count == 0
+
+    hub.send("hey", now=NOW)
+    assert brain.calls[1]["messages"][0] == brain.calls[0]["messages"][0]
+    assert brain.calls[1]["cache_key"] == brain.calls[0]["cache_key"] and brain.calls[1]["slot"] == 0
+    history = list(hub._history)
+
+    for path in (hub.config.goals_path, hub.config.memory_path):
+        path.write_text(path.read_text(encoding="utf-8") + "- something new\n", encoding="utf-8")
+        assert hub.prewarm(now=NOW) is True and hub.prewarm(now=NOW) is False
+    hub.invalidate_warm_cache()
+    assert hub.prewarm(now=NOW) is True
+    assert hub._history == history and hub._turn_count == 1
+
+
+def test_a_turn_leaves_the_prompt_warm_but_a_failed_prewarm_does_not(tmp_path: Path) -> None:
+    hub, brain = _hub(tmp_path)
+    hub.send("hey", now=NOW)
+    assert hub.prewarm(now=NOW) is False and len(brain.calls) == 1
+
+    hub, brain = _hub(tmp_path, [None])
+    assert hub.prewarm(now=NOW) is False, "the model was unavailable"
+    assert hub.prewarm(now=NOW) is True
+
+    hub.invalidate_warm_cache()
+    hub.config.local_llm.enabled = False
+    assert hub.prewarm(now=NOW) is False
+
+
+def test_t3_client_prewarms_only_the_local_hub(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    brain = FakeChatBrain([])
+    client = T3CodeClient(cfg, MemoryStore(cfg), ThreadRegistry(cfg), local_brain=brain)
+    client.invalidate_local_hub_cache()
+    cfg.routing.hub_backend = "cloud"
+    client.prewarm_local_hub(background=False)
+    assert brain.calls == []
+    cfg.routing.hub_backend = "local"
+    client.prewarm_local_hub(background=False)
+    client.prewarm_local_hub(background=False)
+    assert len(brain.calls) == 1
+    client.invalidate_local_hub_cache()
+    client.prewarm_local_hub(background=True)
+    assert wait_for(lambda: len(brain.calls) == 2)
+
+    def broken(*_a, **_kw):
+        raise OSError("llama-server is gone")
+
+    brain.chat = broken
+    client.invalidate_local_hub_cache()
+    client.prewarm_local_hub(background=False)  # logged, never raised into the voice loop
+
+
+def test_small_talk_asks_the_local_model_nothing_before_the_hub(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    for text in ("how is it going tonight", "what should I do next", "I am so tired", "what am I doing wrong"):
+        brain = FakeBrain(model="model=opus", wake="wake=08:00 once", music="music_comments=more", settings="voice=bro")
+        assert parse_settings(text, cfg, brain) == [] and not brain.asked, text
+    for text, answers, setting in (
+        ("go with the hiker one", {"model": "model=haiku"}, "model"),
+        ("can you get me up at half past six", {"wake": "wake=06:30 once"}, "wake_once"),
+        ("I'm sleeping in until 9ish", {"wake": "wake=09:00 once"}, "wake_once"),
+        ("fewer remarks about my songs", {"music": "music_comments=less"}, "music_frequency"),
+        ("can you sound like a guy", {"settings": "voice=bro"}, "voice"),
+    ):
+        assert [c.setting for c in parse_settings(text, cfg, FakeBrain(**answers))] == [setting], text
+
+
+def test_hub_turn_lets_the_local_hub_judge_builds_unless_a_thread_is_focused(daemon_env) -> None:
+    d, cfg, *_ = daemon_env
+    d.local_brain.classify_route.return_value = ("low", "")
+    d.t3.execute_route.return_value = T3Reply("", "Sure.", "completed")
+    cfg.routing.hub_backend = "local"
+    d.registry.get_focus.return_value = None
+    say_turn(d, "Fix the mic bug in Ippoko")
+    d.local_brain.classify_route.assert_not_called()
+    assert d.t3.execute_route.call_args[0][0].action == "hub_chat"
+    d.t3.prewarm_local_hub.assert_called_once_with(background=True)
+
+    d.registry.get_focus.return_value = TrackedThread("thread:1", "Build: mic", thought_level="high")
+    say_turn(d, "Fix the mic bug in Ippoko")
+    assert d.local_brain.classify_route.call_count == 1
+    cfg.routing.hub_backend = "cloud"
+    d.registry.get_focus.return_value = None
+    say_turn(d, "Fix the mic bug in Ippoko")
+    assert d.local_brain.classify_route.call_count == 2
+
+
+def test_listening_starts_the_prewarm_before_the_user_speaks(daemon_env) -> None:
+    d = daemon_env.d
+    order: list[str] = []
+    d.t3.prewarm_local_hub.side_effect = lambda **_kw: order.append("prewarm")
+    d._listen_with_semantic_gate = lambda **_kw: order.append("listen") or ("", "empty")
+    d._run_conversational_turn(prefix_audio=NO_AUDIO, play_ack=True, triggered_by_wake=True)
+    assert order == ["prewarm", "listen"]
+
+
+def test_system_prompt_is_short_and_keeps_every_key_and_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))  # the project list comes from ~/code
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.projects = {name: f"~/code/{name}" for name in ("ippoko", "web app", "notes-cli", "demo-site")}
+    for personality in ("blunt_friend", "cute_anime", "cozy_pal"):
+        cfg.assistant.personality = personality
+        prompt = build_local_hub_system_prompt(cfg)
+        assert len(prompt) <= 2650, (personality, len(prompt))
+    for needle in (
+        "speak", "listen_mode", "session_timeout_sec", "pause_tolerance_sec", "checkin_phrase", "awake_confirmed",
+        "quiet_until", "screen_activity", "escalate_build", "file_updates", "Never reuse", "catchphrase", "web app",
+        "goals", "memory", "schedule", "context", "pronunciations", "memory_review", "never say no progress",
+        'volume: "up"|"down"|"max"|"*2" (double)|"*1.5" (+50%)|"*0.5" (half)|"+N"|"-N" (points)|"0"-"100"', "handle ONLY that until resolved", "every 3-4 turns",
+        "NEVER assume phone use, scrolling or slacking without proof", "You can't see them or their phone", "never log arguments",
+    ):
+        assert needle in prompt, needle
+    examples = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
+    assert [e.get("volume") for e in examples] == [None, "up"]
+    assert ["file_updates" in e for e in examples] == [True, False] and "escalate_build" in examples[1]
+
+
+def test_live_context_drops_templates_and_old_noise_without_touching_the_files(tmp_path: Path) -> None:
+    hub, brain = _hub(tmp_path)
+    cfg, reg = hub.config, hub.registry
+    goals = (
+        "# My Goals\n\n> Edit this anytime by hand.\n\n\n## Why It Matters\n- (Why these goals matter.)\n> My own words\n"
+        "- \n\n## Today's Top Priorities\n- [ ] Apply for jobs (2026-12-01)\n"
+    )
+    cfg.goals_path.write_text(goals, encoding="utf-8")
+    for i in range(9):
+        reg.append_context_note(f"note {i}", now=NOW)
+    for tid, status, used in (
+        ("mcp:old", "completed", "2026-12-01T08:00:00"), ("mcp:new", "completed", "2026-12-01T09:00:00"),
+        ("mcp:run", "running", "2026-12-01T07:00:00"), ("mcp:wait", "waiting", "2026-12-01T06:00:00"),
+    ):
+        reg.register_thread(TrackedThread(tid, f"Build {tid[4:]}", role="build", status=status, last_used_at=used))
+    hub.send("hey", now=NOW)
+    system = brain.calls[0]["messages"][0]["content"]
+    assert "Apply for jobs" in system and "> My own words" in system
+    assert "Edit this anytime" not in system and "Why these goals matter" not in system and "\n\n\n" not in system
+    assert "note 3" in system and "note 2" not in system
+    assert "mcp:run" in system and "mcp:wait" in system
+    assert "Build new" in system and "mcp:new" not in system and "Build old" not in system
+    assert cfg.goals_path.read_text(encoding="utf-8") == goals
+
+
+def test_workday_over_window_and_off_work_prompt_rules(tmp_path: Path) -> None:
+    from ippoko.wake_schedule import is_workday_over
+
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.morning_pester.start_hour, cfg.morning_pester.start_minute = 6, 30
+    mem = MemoryStore(cfg)
+    state = mem.load_state()
+
+    # 2:00 PM -> 16.5h until 6:30 AM tomorrow: workday active
+    assert is_workday_over(cfg, state, datetime(2026, 12, 1, 14, 0))[0] is False
+    assert "Workday over" not in mem.build_context_header(datetime(2026, 12, 1, 14, 0))
+    # 8:30 PM -> exactly 10.0h until 6:30 AM tomorrow: workday over
+    over, hrs = is_workday_over(cfg, state, datetime(2026, 12, 1, 20, 30))
+    assert over is True and hrs == pytest.approx(10.0)
+    assert "Workday over" in mem.build_context_header(datetime(2026, 12, 1, 20, 30))
+    # 12:50 AM -> 5.67h until 6:30 AM today: workday over
+    assert is_workday_over(cfg, state, datetime(2026, 12, 2, 0, 50))[0] is True
+    # 6:30 AM exact -> morning wake-up started, next wake is tomorrow (24h away): not workday-over
+    assert is_workday_over(cfg, state, datetime(2026, 12, 2, 6, 30))[0] is False
+    # One-off wake override (9:00 AM tomorrow): 10:30 PM is 10.5h away (False), 11:00 PM is 10.0h (True)
+    with mem.edit_state() as s:
+        s.wake_override_date, s.wake_override_time = "2026-12-02", "09:00"
+    state = mem.load_state()
+    assert is_workday_over(cfg, state, datetime(2026, 12, 1, 22, 30))[0] is False
+    assert is_workday_over(cfg, state, datetime(2026, 12, 1, 23, 0))[0] is True
+
+    prompt = build_local_hub_system_prompt(cfg)
+    assert "Workday over" in prompt and "flirting" in prompt and "roleplay" in prompt and "sexual roleplay" not in prompt
+
+
+def test_the_hub_sees_its_own_volume_actions_in_the_history(tmp_path: Path) -> None:
+    hub, brain = _hub(tmp_path, ['{"speak":"Louder.","listen_mode":"conversation","volume":"up"}'])
+    hub.send("be louder and tell me a joke", now=NOW)
+    hub.send("another one", now=NOW)
+    hub.send("and another", now=NOW)
+    said = [json.loads(m["content"]) for m in brain.calls[-1]["messages"] if m["role"] == "assistant"]
+    assert [s.get("volume") for s in said] == ["up", None]
+
+
+CHECKIN_REPLY_NOTE = '[Daemon note: The user is answering your accountability check-in #2 ("What are you on?"). Keep it short.]'
+
+
+def _paced(brain: FakeChatBrain) -> list[bool]:
+    return ["[Pacing:" in call["messages"][-1]["content"] for call in brain.calls]
+
+
+def test_a_nudge_is_followed_by_three_replies_without_one(tmp_path: Path) -> None:
+    hub, brain = _hub(tmp_path)
+    hub.send("[PROACTIVE EVENT — SPEAK ALOUD TO USER]\nAccountability check-in #1", now=NOW)
+    for i in range(5):
+        hub.send(f"Turn {i + 1}", now=NOW)
+    assert _paced(brain) == [False, True, True, True, False, True]
+    assert len({call["messages"][0]["content"] for call in brain.calls}) == 1, "the cached system prompt never changes"
+    assert all("[Pacing:" not in m["content"] for call in brain.calls for m in call["messages"][:-1])
+
+
+def test_answering_a_checkin_is_not_held_and_restarts_the_cooldown(tmp_path: Path) -> None:
+    hub, brain = _hub(tmp_path)
+    hub.send("hey", now=NOW)
+    hub.send("still on the résumé", extra_context=CHECKIN_REPLY_NOTE, now=NOW)
+    for i in range(4):
+        hub.send(f"Turn {i}", now=NOW)
+    assert _paced(brain) == [True, False, True, True, True, False]
+
+
+@pytest.mark.parametrize("fresh_start", ["reset", "force_new_thread", "next_day"])
+def test_a_new_conversation_restarts_the_cooldown(tmp_path: Path, fresh_start: str) -> None:
+    hub, brain = _hub(tmp_path)
+    for i in range(2):
+        hub.send(f"Turn {i}", now=NOW)
+    if fresh_start == "reset":
+        hub.reset()
+    later = NOW.replace(day=2) if fresh_start == "next_day" else NOW
+    hub.send("hi again", force_new_thread=fresh_start == "force_new_thread", now=later)
+    for i in range(3):
+        hub.send(f"Turn {i}", now=later)
+    assert _paced(brain) == [True, True, True, True, True, False]
+
+
+def test_context_header_mentions_wake_pesters_only_until_the_user_is_up(tmp_path: Path) -> None:
+    mem = MemoryStore(IppokoConfig(root_dir=tmp_path))
+    assert "Wake pesters" not in mem.build_context_header(NOW), "nothing to mention before the first one"
+    with mem.edit_state() as st:
+        st.wake_pester_date, st.wake_pester_count = "2026-11-30", 3
+    assert "Wake pesters" not in mem.build_context_header(NOW), "yesterday's pester count does not carry over"
+    with mem.edit_state() as st:
+        st.wake_pester_date, st.wake_pester_count = NOW.date().isoformat(), 3
+    header = mem.build_context_header(NOW)
+    assert "Awake confirmed today: no" in header and "Wake pesters today: 3" in header
+    mem.confirm_awake(NOW)
+    header = mem.build_context_header(NOW)
+    assert "Awake confirmed today: yes" in header and "Wake pesters" not in header

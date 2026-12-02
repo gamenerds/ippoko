@@ -1,0 +1,742 @@
+import AppKit
+import AVFoundation
+import Combine
+import IppokoAudioCore
+import SwiftUI
+
+private struct BackendMessage: Decodable {
+    struct Wake: Decodable {
+        var enabled: Bool?
+        var time, onceTime, onceLabel, earliest, latest: String?
+    }
+    var type: String
+    var id: String?, sampleRate: Double?, b64F32: String?
+    var models: [ModelOption]?
+    var localModels: [LocalModelOption]?
+    var state, detail, assistantName, mode, liveMode, liveLabel, voice, focus, music, model, localModel: String?
+    var personality, customPersona: String?
+    var muted, listening, musicComments: Bool?
+    var wake: Wake?
+    var usage: UsageCounts?
+    var text, emoji: String?
+
+    static let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }()
+}
+
+extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
+}
+
+extension Published.Publisher {
+    var changed: AnyPublisher<Void, Never> { map { _ in () }.eraseToAnyPublisher() }
+}
+
+final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
+    let appState = AppState()
+    let hotkeySettings = HotkeySettings()
+    let ippokoRoot = IppokoAppDelegate.resolveIppokoRoot()
+
+    static func resolveIppokoRoot() -> String {
+        if let env = ProcessInfo.processInfo.environment["IPPOKO_HOME"]?.nonEmpty { return env }
+        let fm = FileManager.default
+        func isRepo(_ url: URL) -> Bool {
+            fm.fileExists(atPath: url.appendingPathComponent("pyproject.toml").path)
+                && fm.fileExists(atPath: url.appendingPathComponent("src/ippoko").path)
+        }
+        var cur = Bundle.main.bundleURL.standardizedFileURL
+        for _ in 0..<6 {
+            if isRepo(cur) { return cur.path }
+            let parent = cur.deletingLastPathComponent()
+            if parent.path == cur.path { break }
+            cur = parent
+        }
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath).standardizedFileURL
+        if isRepo(cwd) { return cwd.path }
+        return NSHomeDirectory() + "/code/ippoko"
+    }
+    private(set) var settingsWindow: SettingsWindowController!
+    private(set) var bridge: BridgeServer!
+    private var hotkeys: HotkeyManager?
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+    private var orbController: FloatingOrbController!
+    private var audioEngine: AudioWorkerHost!
+    private var cancellables = Set<AnyCancellable>()
+    private var sigtermSource: DispatchSourceSignal?
+    private var modeSeen = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard SingleInstance.claim() else {
+            NSLog("[IppokoApp] Another Ippoko is already running; quitting this copy")
+            exit(0)
+        }
+        NSApp.setActivationPolicy(.accessory)
+        // launchd stops us with SIGTERM; route it through NSApp.terminate so cleanup (and input restore) runs.
+        signal(SIGTERM, SIG_IGN)
+        sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sigtermSource?.setEventHandler { NSApp.terminate(nil) }
+        sigtermSource?.resume()
+
+        audioEngine = AudioWorkerHost()
+        bridge = BridgeServer(ippokoRoot: ippokoRoot)
+        observeNowPlaying()
+        orbController = FloatingOrbController(state: appState, onTap: { [weak self] in self?.talkOrInterrupt() },
+                                              onRightClick: { [weak self] in self?.send("cancel_listening") })
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "IppokoStatusItem"
+        statusItem.behavior = []  // never let it be removed by a cmd-drag (that hides it with no way back)
+        statusItem.isVisible = true
+        statusItem.button?.action = #selector(togglePopover(_:))
+        statusItem.button?.target = self
+        updateStatusBarButton()
+        observeSessionChangesForStatusItem()
+        settingsWindow = SettingsWindowController(app: self)
+        popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.contentViewController = NSHostingController(rootView: MenuBarView(state: appState, hotkeys: hotkeySettings, app: self))
+
+        // Redraw the menu bar item on anything it shows (toast = hotkey confirmations, shown there for ~2s; standby <->
+        // always-on keeps daemonState "listening", so the live mode counts too). @Published emits before the property
+        // updates, so read the new values on the next runloop turn.
+        let s = appState
+        Publishers.MergeMany(s.$daemonState.changed, s.$assistantName.changed, s.$toast.changed, s.$emoji.changed,
+                             s.$showFloatingOrb.changed, s.$liveMode.changed)
+            .sink { [weak self] in
+                DispatchQueue.main.async {
+                    self?.appState.scheduleEmojiClearIfIdle()
+                    self?.updateStatusBarButton()
+                }
+            }
+            .store(in: &cancellables)
+
+        audioEngine.onAudioFrame = { [weak self] frame in self?.bridge.sendAudioFrame(frame) }
+        audioEngine.onAudioLevel = { [weak self] level in
+            // Only drive the meter while something shows it (SwiftUI re-renders hidden popover content too),
+            // quantized so it only re-renders on visible changes
+            guard let self else { return }
+            let visible = self.popover.isShown || self.settingsWindow.isVisible || self.appState.showFloatingOrb
+            let q = visible ? (level * 20).rounded() / 20 : 0
+            if q != self.appState.audioLevel { self.appState.audioLevel = q }
+        }
+        audioEngine.onPlaybackDone = { [weak self] id in self?.send("playback_done", ["id": id]) }
+        audioEngine.onInputDead = { [weak self] in
+            guard let self else { return }
+            self.appState.flash("Mic not working", seconds: 6)
+            self.send("mic_dead", ["mic": self.appState.micName])
+        }
+        audioEngine.onAECDisabledByFailure = { [weak self] in self?.appState.aecEnabled = false }
+        audioEngine.onStatusChange = { [weak self] status in
+            guard let self else { return }
+            self.appState.aecActive = status.aecActive
+            self.appState.micName = status.micName
+            self.appState.outputName = status.outputName
+            self.sendAudioStatus(status)
+        }
+        bridge.onBackendConnected = { [weak self] connected in
+            guard let self else { return }
+            self.appState.backendConnected = connected
+            if connected {
+                self.sendAudioStatus(self.audioEngine.status)
+                self.send("set_listening", ["enabled": self.appState.listeningEnabled])
+            } else {
+                self.appState.daemonState = "starting"
+                self.appState.stateDetail = "Reconnecting to MLX brain..."
+                self.appState.liveMode = ""
+            }
+        }
+        bridge.onControlMessage = { [weak self] data in self?.handleBackendMessage(data) }
+
+        hotkeys = HotkeyManager { [weak self] action, pressed in
+            if pressed { self?.hotkeyPressed(action) } else { self?.hotkeyReleased(action) }
+        }
+        hotkeySettings.$bindings.receive(on: DispatchQueue.main).sink { [weak self] bindings in
+            if let self, let hotkeys = self.hotkeys { self.hotkeySettings.failed = hotkeys.apply(bindings) }
+        }.store(in: &cancellables)
+        observeScriptTriggers()
+
+        orbController.setVisible(appState.showFloatingOrb)
+        appState.micOptions = CoreAudioHelper.physicalInputs()
+        // The audio worker watches the same changes and recovers by itself; this only refreshes the Settings list.
+        CoreAudioHelper.observeSystemAudioChanges { [weak self] _ in self?.appState.micOptions = CoreAudioHelper.physicalInputs() }
+        bridge.start()
+        startAudioWhenAuthorized()
+        AppRelauncher.app = self
+        let firstLaunch = !UserDefaults.standard.bool(forKey: "onboardingShown.v1")
+        UserDefaults.standard.set(true, forKey: "onboardingShown.v1")
+        if AppRelauncher.handoff?.openSettings == true || firstLaunch {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (firstLaunch ? 1.0 : 0.5)) { [weak self] in self?.openSettings() }
+        }
+    }
+
+    private func observeScriptTriggers() {
+        func observe(_ name: String, _ handler: @escaping (IppokoAppDelegate) -> Void) {
+            DistributedNotificationCenter.default().addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                if let self { handler(self) }
+            }
+        }
+        for action in HotkeyAction.allCases { observe("com.ippoko.\(action.rawValue)") { $0.hotkeyPressed(action) } }
+        observe("com.ippoko.holdToTalk.release") { $0.hotkeyReleased(.holdToTalk) }
+        observe("com.ippoko.openSettings") { $0.openSettings() }
+        observe("com.ippoko.talkNow") { $0.talkOrInterrupt() }
+        observe("com.ippoko.toggleMute") { $0.toggleMute() }
+        observe("com.ippoko.restart") { $0.restartApp() }
+        observe("com.ippoko.debug.levelReport") { $0.audioEngine.startLevelReport(seconds: 6) }
+        observe("com.ippoko.debug.restartAudio") { $0.audioEngine.scheduleRestart(reason: "debug", preferredMicUID: $0.appState.preferredMicUID) }
+        observe("com.ippoko.debug.toggleAEC") { $0.setAEC(!$0.appState.aecEnabled) }
+        observe("com.apple.screenIsUnlocked") {
+            $0.refreshStatusItem(reason: "screen unlocked")
+            $0.audioEngine.restartIfInputStalled(reason: "screen unlocked")
+        }
+    }
+
+    /// AVAudioEngine silently delivers zeros without mic permission, so ask explicitly first.
+    private func startAudioWhenAuthorized() {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        NSLog("[IppokoAudio] Microphone permission at launch: %@", ["notDetermined", "restricted", "denied", "authorized"][min(Int(status.rawValue), 3)])
+        switch status {
+        case .authorized: audioEngine.start(aecEnabled: appState.aecEnabled, preferredMicUID: appState.preferredMicUID)
+        case .notDetermined:
+            NSApp.activate(ignoringOtherApps: true)
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    guard granted else { return self.showMicDenied() }
+                    self.audioEngine.start(aecEnabled: self.appState.aecEnabled, preferredMicUID: self.appState.preferredMicUID)
+                }
+            }
+        default: showMicDenied()
+        }
+    }
+
+    private func showMicDenied() {
+        NSLog("[IppokoAudio] Microphone permission denied for Ippoko.app")
+        appState.stateDetail = "Mic permission needed: System Settings → Privacy → Microphone → Ippoko"
+        let key = "micSettingsOpenedAt", now = Date().timeIntervalSince1970
+        guard now - UserDefaults.standard.double(forKey: key) > 86_400 else { return }
+        UserDefaults.standard.set(now, forKey: key)
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { cleanupForExit() }
+
+    /// Quit cleanup. A relaunch that is underway hands the mic straight over: flipping the system default input back and
+    /// forth within a second upsets Core Audio. Quitting during the rebuild before it still restores the input.
+    func cleanupForExit() {
+        hotkeys?.stop()
+        audioEngine?.stopSync()
+        bridge?.stop()
+        if !AppRelauncher.handoffStarted { CoreAudioHelper.restoreDefaultInput() }
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    /// The menu bar can drop our drawing across lock/unlock, fast user switching, display sleep and screen changes
+    /// (and when we start while the screen is locked, before the session is active). Re-apply on each of them.
+    private func observeSessionChangesForStatusItem() {
+        for name in [NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                self?.refreshStatusItem(reason: note.name.rawValue)
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshStatusItem(reason: "screen parameters changed")
+        }
+        if screenIsLocked() { NSLog("[IppokoApp] Launched while the screen is locked; the menu bar icon is re-applied on unlock") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refreshStatusItem(reason: nil) }
+    }
+
+    /// Force a full redraw of the status item: clear, then re-apply image + title (again after a short delay,
+    /// because the menu bar host can lag the unlock/wake notification).
+    private func refreshStatusItem(reason: String?) {
+        if let reason { NSLog("[IppokoApp] Re-applying menu bar icon (%@)", reason) }
+        let apply: () -> Void = { [weak self] in
+            guard let self, let item = self.statusItem, let button = item.button else { return }
+            item.isVisible = true
+            button.image = nil
+            button.title = ""
+            self.updateStatusBarButton()
+            button.needsDisplay = true
+        }
+        apply()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: apply)
+    }
+
+    private func updateStatusBarButton() {
+        guard let button = statusItem?.button else { return }
+        let s = appState
+        if !s.showFloatingOrb && !s.emoji.isEmpty && s.toast.isEmpty {
+            button.image = nil
+            button.title = "\(s.emoji) \(s.initial)"
+            return
+        }
+        button.image = NSImage(systemSymbolName: s.stateSymbol, accessibilityDescription: "\(s.assistantName): \(s.liveModeLabel)")
+        button.image?.isTemplate = true
+        button.imagePosition = .imageLeading
+        button.toolTip = "\(s.assistantName): \(s.daemonState == "listening" ? s.liveModeLabel : s.stateDetail)"
+        button.title = " " + (s.toast.isEmpty ? s.initial : s.toast)
+    }
+
+    func send(_ type: String, _ fields: [String: Any] = [:]) { bridge?.sendControl(fields.merging(["type": type]) { $1 }) }
+
+    private func sendAudioStatus(_ s: AudioStatus) {
+        var payload: [String: Any] = ["enabled": s.aecActive, "mic": s.micName, "output": s.outputName]
+        if let hp = s.outputIsHeadphones { payload["output_is_headphones"] = hp }
+        send("aec_status", payload)
+    }
+
+    func openFile(_ relativePath: String) { NSWorkspace.shared.open(URL(fileURLWithPath: ippokoRoot + "/" + relativePath)) }
+
+    func openSettings() {
+        popover.performClose(nil)
+        settingsWindow.show()
+    }
+
+    func selectMic(_ uid: String) {
+        guard uid != appState.preferredMicUID else { return }
+        appState.preferredMicUID = uid
+        audioEngine.scheduleRestart(reason: "mic selected in Settings", delay: 0.1, preferredMicUID: uid, restoreOriginalDefault: uid.isEmpty)
+    }
+
+    func selectModel(_ key: String) {
+        guard let m = appState.models.first(where: { $0.id == key }), key != appState.modelKey else { return }
+        send("set_model", ["provider": m.provider, "model": m.model])
+        appState.flash("Model: \(m.label)")
+    }
+
+    func selectLocalModel(_ id: String) {
+        guard let m = appState.localModels.first(where: { $0.id == id }), id != appState.localModelId else { return }
+        appState.localModelId = id
+        send("set_local_model", ["id": id])
+        appState.flash("Local model: \(m.label)")
+    }
+
+    func deleteLocalModel(_ model: LocalModelOption) {
+        appState.deletingLocalModelIds.insert(model.id)
+        send("delete_local_model", ["id": model.id])
+        appState.flash("Deleting \(model.shortLabel)…")
+    }
+
+    func selectPersonality(_ key: String) {
+        guard let p = appState.personalityPresets.first(where: { $0.key == key }), key != appState.personality else { return }
+        appState.personality = key
+        send("set_personality", ["personality": key])
+        appState.flash("Personality: \(p.label)")
+    }
+
+    func saveCustomPersona(_ text: String) {
+        appState.customPersona = text
+        send("set_custom_persona", ["text": text])
+        appState.flash("Persona updated")
+    }
+
+    func setAEC(_ enabled: Bool) {
+        guard enabled != appState.aecEnabled else { return }
+        appState.aecEnabled = enabled
+        audioEngine.respawn(aecEnabled: enabled, preferredMicUID: appState.preferredMicUID, reason: "AEC toggled in Settings")
+    }
+
+    func restartApp() {
+        guard !AppRelauncher.isRelaunching else { return }
+        appState.restarting = true
+        AppRelauncher.relaunch()
+    }
+
+    func setOrb(_ show: Bool) {
+        appState.showFloatingOrb = show
+        orbController.setVisible(show)
+    }
+
+    func setListening(_ on: Bool) {
+        send("set_listening", ["enabled": on])
+        appState.flash(on ? "Listening on" : "Listening off")
+    }
+
+    func talkOrInterrupt() {
+        switch appState.daemonState {
+        case "speaking":
+            audioEngine.stopPlayback()
+            send("interrupt")
+        case "hearing_you":
+            // Show the click landed right away; the backend's own state follows within a frame or two
+            appState.daemonState = "transcribing"
+            appState.stateDetail = "Transcribing..."
+            send("talk_now")
+        case "transcribing", "thinking": return
+        default: send("talk_now")
+        }
+    }
+
+    @discardableResult
+    func toggleMute() -> Bool {
+        let next = !appState.muted
+        if next { audioEngine.stopPlayback() }
+        send("set_muted", ["muted": next])
+        return next
+    }
+
+    func beginShortcutRecording() { hotkeys?.suspend() }
+    func endShortcutRecording() { if let hotkeys { hotkeySettings.failed = hotkeys.resume() } }
+
+    private func hotkeyPressed(_ action: HotkeyAction) {
+        switch action {
+        case .talk: talkOrInterrupt()
+        case .mute: appState.flash(toggleMute() ? "Muted" : "Unmuted")
+        case .cycleMode: send("cycle_mode")
+        case .toggleListening: setListening(!appState.listeningEnabled)
+        case .holdToTalk:
+            guard !appState.pttHeld, !appState.muted else { return }
+            appState.pttHeld = true
+            audioEngine.stopPlayback()
+            send("ptt_start")
+        }
+    }
+
+    private func hotkeyReleased(_ action: HotkeyAction) {
+        guard action == .holdToTalk, appState.pttHeld else { return }
+        appState.pttHeld = false
+        send("ptt_end")
+    }
+
+    private func observeNowPlaying() {
+        for (name, app) in [("com.spotify.client.PlaybackStateChanged", "Spotify"), ("com.apple.Music.playerInfo", "Apple Music")] {
+            DistributedNotificationCenter.default().addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] note in
+                let info = note.userInfo ?? [:], playerState = info["Player State"] as? String
+                NSLog("[IppokoMusic] %@: %@", app, playerState ?? "?")
+                self?.send("now_playing", ["app": app, "playing": playerState == "Playing",
+                                           "artist": info["Artist"] as? String ?? "", "track": info["Name"] as? String ?? ""])
+            }
+        }
+    }
+
+    private func handleBackendMessage(_ data: Data) {
+        guard let msg = try? BackendMessage.decoder.decode(BackendMessage.self, from: data) else { return }
+        switch msg.type {
+        case "play_pcm":
+            let id = msg.id ?? UUID().uuidString
+            guard let b64 = msg.b64F32, let raw = Data(base64Encoded: b64) else {
+                send("playback_done", ["id": id])
+                return
+            }
+            var samples = [Float](repeating: 0, count: raw.count / MemoryLayout<Float>.size)
+            _ = samples.withUnsafeMutableBytes { raw.copyBytes(to: $0) }
+            audioEngine.playPCM(id: id, sampleRate: msg.sampleRate ?? 24000, samples: samples)
+        case "stop_playback":
+            audioEngine.stopPlayback()
+        default:
+            DispatchQueue.main.async { [weak self] in self?.apply(msg) }
+        }
+    }
+
+    private func apply(_ msg: BackendMessage) {
+        let s = appState
+        switch msg.type {
+        case "model_catalog":
+            s.models = msg.models ?? []
+            s.localModels = msg.localModels ?? s.localModels
+            s.deletingLocalModelIds = []
+        case "transcript": if let text = msg.text { s.lastTranscript = text }
+        case "reply": if let text = msg.text { s.lastReply = text }
+        case "spoke":
+            guard let text = msg.text, !text.isEmpty else { return }
+            s.lastSpoken = text
+            s.showEmoji(msg.emoji ?? "")
+        case "state":
+            if let m = msg.mode {
+                if m != s.mode && s.backendConnected && modeSeen { s.flash("Mode: \(AppState.modeLabel(m))", seconds: 2.2) }
+                modeSeen = true
+            }
+            func assign<T>(_ updates: [(T?, ReferenceWritableKeyPath<AppState, T>)]) {
+                for (value, field) in updates { if let value { s[keyPath: field] = value } }
+            }
+            let w = msg.wake
+            assign([(msg.mode, \.mode), (msg.state, \.daemonState), (s.restarting ? nil : msg.detail, \.stateDetail), (msg.liveMode, \.liveMode),
+                    (msg.liveLabel, \.liveLabel), (msg.voice, \.voicePreset), (msg.focus, \.focusLabel), (msg.music, \.nowPlaying),
+                    (msg.personality, \.personality), (msg.customPersona, \.customPersona),
+                    (msg.model, \.modelKey), (msg.localModel, \.localModelId), (w?.onceTime, \.wakeOnceTime), (w?.onceLabel, \.wakeOnceLabel),
+                    (msg.assistantName?.nonEmpty, \.assistantName), (w?.time?.nonEmpty, \.wakeTime),
+                    (w?.earliest?.nonEmpty, \.wakeEarliest), (w?.latest?.nonEmpty, \.wakeLatest)])
+            assign([(msg.muted, \.muted), (msg.musicComments, \.musicComments), (w?.enabled, \.wakeEnabled),
+                    (s.pttHeld ? nil : msg.listening, \.listeningEnabled)])
+            if let usage = msg.usage { s.usage = usage }
+        default: break
+        }
+    }
+}
+
+enum SingleInstance {
+    private static var lockFD: Int32 = -1
+
+    static func claim() -> Bool {
+        let path = IppokoRuntimeDir.file("app.lock")
+        let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            NSLog("[IppokoApp] Can't open %@ (errno %d); skipping the single-instance check", path, errno)
+            return true
+        }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            var buf = [UInt8](repeating: 0, count: 32)
+            let n = max(0, pread(fd, &buf, buf.count - 1, 0))
+            let holder = pid_t(String(decoding: buf[0..<n], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            guard AppRelauncher.underLaunchd, holder > 0, holder != getpid() else {
+                close(fd)
+                return false
+            }
+            NSLog("[IppokoApp] A hand-opened Ippoko (pid=%d) is running; the LaunchAgent copy takes over", holder)
+            kill(holder, SIGTERM)
+            if !waitForLock(fd, seconds: 5) {
+                NSLog("[IppokoApp] Ippoko pid=%d ignored SIGTERM; killing it", holder)
+                kill(holder, SIGKILL)
+                guard waitForLock(fd, seconds: 3) else {
+                    close(fd)
+                    return false
+                }
+            }
+        }
+        ftruncate(fd, 0)
+        _ = "\(getpid())\n".withCString { write(fd, $0, strlen($0)) }
+        lockFD = fd
+        return true
+    }
+
+    private static func waitForLock(_ fd: Int32, seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return true }
+            usleep(100_000)
+        }
+        return flock(fd, LOCK_EX | LOCK_NB) == 0
+    }
+}
+
+/// Never `execv` in place: on macOS 27 the menu bar extra is a scene hosted by MenuBarAgent and keyed by PID, and
+/// after an in-place exec it cancels every scene connection from the new image, so the status item never draws again.
+/// A relaunch is a real new process: under the LaunchAgent, `launchctl kickstart -k` (launchd SIGTERMs us and starts a
+/// fresh copy); otherwise a detached helper starts us after we exit. It rebuilds the app bundle first if its sources
+/// changed, and starts a fresh Python brain too.
+enum AppRelauncher {
+    static weak var app: IppokoAppDelegate?
+    static let launchdLabel = "com.ippoko.assistant"
+    static var handoffPath: String { IppokoRuntimeDir.file("handoff.json") }
+    private(set) static var isRelaunching = false
+    private(set) static var handoffStarted = false
+
+    struct Handoff: Codable {
+        var backendPid: pid_t = 0
+        var openSettings: Bool
+        var relaunchedAt: Double
+    }
+
+    static let handoff: Handoff? = {
+        defer { unlink(handoffPath) }
+        guard let data = FileManager.default.contents(atPath: handoffPath), let h = try? JSONDecoder().decode(Handoff.self, from: data),
+              Date().timeIntervalSince1970 - h.relaunchedAt < 60 else { return nil }
+        return h
+    }()
+
+    static var underLaunchd: Bool { ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == launchdLabel }
+
+    static func relaunch() {
+        guard !isRelaunching else { return }
+        isRelaunching = true
+        guard let app else { return startFreshProcess() }
+        let state = app.appState, root = app.ippokoRoot
+        func restart() {
+            state.stateDetail = "Restarting Ippoko..."
+            startFreshProcess()
+        }
+        guard needsNativeRebuild(ippokoRoot: root) else { return restart() }
+        NSLog("[IppokoApp] Native sources changed; rebuilding Ippoko.app before restarting")
+        state.stateDetail = "Rebuilding Ippoko.app..."
+        state.flash("Rebuilding…", seconds: 60)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let failure = rebuildNative(ippokoRoot: root)
+            DispatchQueue.main.async {
+                guard let failure else { return restart() }
+                NSLog("[IppokoApp] Rebuild failed, keeping the running version: %@", failure)
+                isRelaunching = false
+                state.restarting = false
+                state.stateDetail = "Rebuild failed — check launchd.stderr.log"
+                state.flash("Rebuild failed", seconds: 4)
+            }
+        }
+    }
+
+    /// Directories count too: deleting or renaming a source file only touches its folder's date.
+    static func needsNativeRebuild(ippokoRoot: String) -> Bool {
+        let fm = FileManager.default, native = ippokoRoot + "/native"
+        func modified(_ path: String) -> Date? { (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date }
+        guard let built = modified(native + "/Ippoko.app/Contents/MacOS/IppokoApp") else { return true }
+        return ["Sources", "Package.swift", "Resources", "build_app.sh"].map { "\(native)/\($0)" }.contains { input in
+            let contents = fm.enumerator(atPath: input)?.compactMap { ($0 as? String).map { "\(input)/\($0)" } } ?? []
+            return ([input] + contents).contains { modified($0).map { $0 > built } ?? false }
+        }
+    }
+
+    /// Blocks until `build_app.sh` ends. Returns nil on success, otherwise the reason with the tail of its output.
+    private static func rebuildNative(ippokoRoot: String) -> String? {
+        let task = Process(), output = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        task.arguments = [ippokoRoot + "/native/build_app.sh"]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = [env["PATH"], "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"].compactMap { $0?.nonEmpty }.joined(separator: ":")
+        env["HOME"] = env["HOME"] ?? NSHomeDirectory()
+        task.environment = env
+        task.standardOutput = output
+        task.standardError = output
+        do { try task.run() } catch { return "could not launch build_app.sh: \(error.localizedDescription)" }
+        let log = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        task.waitUntilExit()
+        return task.terminationStatus == 0 ? nil : "build_app.sh exited \(task.terminationStatus)\n\(log.suffix(4000))"
+    }
+
+    private static func startFreshProcess() {
+        NSLog("[IppokoApp] Relaunching as a fresh process")
+        UserDefaults.standard.synchronize()
+        let handoff = Handoff(openSettings: app?.settingsWindow?.isVisible ?? false, relaunchedAt: Date().timeIntervalSince1970)
+        if let data = try? JSONEncoder().encode(handoff),
+           FileManager.default.createFile(atPath: handoffPath + ".tmp", contents: data, attributes: [.posixPermissions: 0o600]) {
+            rename(handoffPath + ".tmp", handoffPath)
+        }
+        handoffStarted = true
+        guard underLaunchd else {
+            spawnAfterExit()
+            NSApp.terminate(nil)
+            return
+        }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        task.arguments = ["kickstart", "-k", "gui/\(getuid())/\(launchdLabel)"]
+        task.terminationHandler = { t in
+            if t.terminationStatus != 0 { DispatchQueue.main.async { fallbackExit("launchctl kickstart exited \(t.terminationStatus)") } }
+        }
+        do {
+            try task.run()
+            // launchd should SIGTERM us within a moment; if it never does, exit non-zero so KeepAlive restarts us
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { fallbackExit("no SIGTERM from launchd") }
+        } catch {
+            fallbackExit("launchctl failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// KeepAlive (SuccessfulExit=false) restarts the job on a non-zero exit.
+    private static func fallbackExit(_ why: String) {
+        NSLog("[IppokoApp] Relaunch fallback (%@): exiting so launchd restarts us", why)
+        app?.cleanupForExit()
+        exit(75)
+    }
+
+    /// Not under launchd: a detached shell (POSIX_SPAWN_SETSID, which `Process` can't do) waits for this PID to exit
+    /// (so our socket cleanup can't race the new instance), then starts a fresh copy.
+    private static func spawnAfterExit() {
+        guard let exe = Bundle.main.executablePath else { return }
+        let script = "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.1; done; exec \"$2\""
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+        defer { posix_spawnattr_destroy(&attr) }
+        var cargs = ["/bin/sh", "-c", script, "ippoko-relaunch", String(getpid()), exe].map { strdup($0) } + [nil]
+        defer { cargs.forEach { free($0) } }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, "/bin/sh", nil, &attr, &cargs, environ)
+        if rc != 0 { NSLog("[IppokoApp] Could not spawn relaunch helper (rc=%d)", rc) }
+    }
+}
+
+func renderUISnapshots(to dir: String) {
+    AppState.persistEnabled = false
+    _ = NSApplication.shared
+    let app = IppokoAppDelegate()
+    func state(name: String = "Dopa", mode: String = "always_on", daemon: String, live: String = "", _ extra: (AppState) -> Void = { _ in }) -> AppState {
+        let s = AppState()
+        s.assistantName = name
+        s.mode = mode
+        s.daemonState = daemon
+        s.liveMode = live
+        extra(s)
+        return s
+    }
+    let main = state(daemon: "listening_off") {
+        $0.stateDetail = "Listening off — hold your push-to-talk key"
+        $0.micName = "MacBook Pro Microphone"
+        $0.aecActive = true
+        $0.backendConnected = true
+        $0.listeningEnabled = false
+        $0.personality = "cute_anime"
+        $0.customPersona = "Playful, sharp, never robotic."
+        $0.wakeTime = "06:30"
+        $0.wakeOnceTime = "09:00"
+        $0.wakeOnceLabel = "tomorrow"
+        $0.audioLevel = 0.35
+        $0.models = [
+            ModelOption(provider: "claudeAgent", model: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", group: "Claude"),
+            ModelOption(provider: "claudeAgent", model: "claude-opus-5-5", label: "Claude Opus 5.5", group: "Claude"),
+            ModelOption(provider: "codex", model: "gpt-6.2-sol", label: "GPT-6.2 Sol", group: "OpenAI Codex"),
+            ModelOption(provider: "codex", model: "gpt-6.1-terra", label: "GPT-6.1 Terra", group: "OpenAI Codex"),
+            ModelOption(provider: "antigravity_gemini", model: "gemini-4-neon", label: "Gemini 4 Neon", group: "Gemini"),
+        ]
+        $0.modelKey = "claudeAgent/claude-sonnet-5-5"
+        $0.localModels = [
+            LocalModelOption(id: "mlx-community/Qwen3-VL-4B-Instruct-4bit", label: "Qwen3-VL 4B (MLX · ~5 GB RAM)", engine: "mlx", sizeBytes: 3_109_732_071, isUtility: true),
+            LocalModelOption(id: "mlx-community/Qwen3-VL-8B-Instruct-4bit", label: "Qwen3-VL 8B (MLX · ~8 GB RAM)", engine: "mlx", sizeBytes: 5_775_002_175),
+            LocalModelOption(id: "mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit", label: "Mistral Small 3.2 24B (MLX · ~15 GB RAM)", engine: "mlx"),
+        ]
+        $0.localModelId = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
+        $0.micOptions = CoreAudioHelper.physicalInputs()
+    }
+    let speaking = state(name: "Mika", daemon: "speaking") {
+        $0.emoji = "😏"
+        $0.lastSpoken = "Oh, hilarious, very clever — and absolutely not what counts as being awake. Swing both legs over the edge of the bed right now and go splash some cold water on your face."
+    }
+    let standby = state(name: "Mika", mode: "wake_word", daemon: "listening", live: "wake_word") {
+        $0.stateDetail = "Standby — say 'Mika' to talk"
+        $0.backendConnected = true
+    }
+    let alwaysOn = state(name: "Mika", daemon: "listening", live: "always_on")
+    func render(_ name: String, _ view: some View) {
+        let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
+        host.frame = NSRect(origin: .zero, size: name == "settings" ? NSSize(width: 540, height: 1500) : host.fittingSize)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
+            print("wrote \(name).png \(Int(host.frame.width))x\(Int(host.frame.height))")
+        }
+    }
+    let hk = app.hotkeySettings
+    render("settings", SettingsView(state: main, hotkeys: hk, app: app))
+    render("menu", MenuBarView(state: main, hotkeys: hk, app: app))
+    render("orb", FloatingOrbView(state: speaking, onTap: {}))
+    render("orb_tooltip", OrbTooltipView(state: speaking))
+    render("orb_standby", FloatingOrbView(state: standby, onTap: {}))
+    render("orb_always_on", FloatingOrbView(state: alwaysOn, onTap: {}))
+    render("menu_standby", MenuBarView(state: standby, hotkeys: hk, app: app))
+}
+
+if CommandLine.arguments.contains("--audio-worker") {
+    AudioWorkerMain.run(args: CommandLine.arguments)
+    exit(0)
+}
+if let idx = CommandLine.arguments.firstIndex(of: "--render-ui"), idx + 1 < CommandLine.arguments.count {
+    renderUISnapshots(to: CommandLine.arguments[idx + 1])
+    exit(0)
+}
+let delegate = IppokoAppDelegate()
+NSApplication.shared.delegate = delegate
+NSApplication.shared.run()

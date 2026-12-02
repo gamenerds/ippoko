@@ -1,0 +1,940 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from ippoko.activity import asks_about_day, timeline_for_local_hub
+from ippoko.audio import adjust_macos_volume
+from ippoko.config import IppokoConfig, parse_hhmm, write_atomic, write_json_atomic
+from ippoko.local_llm import CLASSIFIER_SLOT, HUB_SLOT
+from ippoko.memory import MemoryStore
+from ippoko.models import current_local_model
+from ippoko.pronounce import Pronouncer
+from ippoko.registry import ThreadRegistry
+from ippoko.router import discover_projects
+from ippoko.t3_client import (
+    PERSONALITY_PROMPTS,
+    T3Reply,
+    _awake_from_output,
+    _escalate_build_from_output,
+    _field,
+    _listen_control_from_output,
+    _screen_activity_from_output,
+    _volume_from_output,
+)
+
+if TYPE_CHECKING:
+    from ippoko.local_llm import LocalBrain
+
+log = logging.getLogger("ippoko.local_hub")
+
+_MAX_HISTORY_MESSAGES = 12
+_ROLLING_CONTEXT_LINES = 6
+_VALID_SCHEDULE_STATUSES = ("pending", "active", "done", "skipped")
+_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_PLACEHOLDER_LINE_RE = re.compile(r"^-\s*(?:\(.*\)\.?|)$")
+
+_GOAL_SECTIONS: dict[str, str] = {
+    "today": "Today's Top Priorities",
+    "priorities": "Today's Top Priorities",
+    "today's top priorities": "Today's Top Priorities",
+    "week": "This Week",
+    "this_week": "This Week",
+    "this week": "This Week",
+    "north_star": "Long-Term / North Star",
+    "north star": "Long-Term / North Star",
+    "long_term": "Long-Term / North Star",
+    "long-term": "Long-Term / North Star",
+    "long-term / north star": "Long-Term / North Star",
+    "why": "Why It Matters",
+    "why_it_matters": "Why It Matters",
+    "why it matters": "Why It Matters",
+}
+
+_MEMORY_SECTIONS: dict[str, str] = {
+    "communication": "Communication Style",
+    "communication style": "Communication Style",
+    "style": "Communication Style",
+    "patterns": "Known Patterns & Excuses",
+    "known patterns": "Known Patterns & Excuses",
+    "known patterns & excuses": "Known Patterns & Excuses",
+    "excuses": "Known Patterns & Excuses",
+}
+
+_FILE_ALIASES: dict[str, str] = {
+    "goal": "goals",
+    "goals": "goals",
+    "goals.md": "goals",
+    "memory": "memory",
+    "memory.md": "memory",
+    "schedule": "schedule",
+    "schedule.json": "schedule",
+    "context": "context",
+    "context.md": "context",
+    "pronunciation": "pronunciations",
+    "pronunciations": "pronunciations",
+    "pronunciations.json": "pronunciations",
+    "memory_review": "memory_review",
+    "memory_review.md": "memory_review",
+}
+
+
+def _compact_markdown(text: str) -> str:
+    """Drop template comments above the first `##` section, placeholder bullets and repeated blank lines."""
+    out: list[str] = []
+    preamble = True
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            preamble = not stripped.startswith("##")
+        if _PLACEHOLDER_LINE_RE.match(stripped) or (preamble and stripped.startswith(">")):
+            continue
+        if stripped or (out and out[-1]):
+            out.append(line.rstrip())
+    return "\n".join(out).strip()
+
+
+def _norm(text: str) -> str:
+    cleaned = _DATE_RE.sub(" ", text.lower())
+    cleaned = re.sub(r"^-\s*(?:\[[ xX]\]\s*)?", "", cleaned)
+    return " ".join(re.findall(r"[a-z0-9à-ÿ']+", cleaned))
+
+
+def _match_score(needle: str, candidate: str) -> float:
+    n, c = _norm(needle), _norm(candidate)
+    if not n or not c:
+        return 0.0
+    if n == c:
+        return 2.0
+    if n in c or c in n:
+        return 1.0 + min(len(n), len(c)) / max(len(n), len(c))
+    nw, cw = set(n.split()), set(c.split())
+    overlap = len(nw & cw) / max(1, min(len(nw), len(cw)))
+    return overlap if overlap >= 0.5 else 0.0
+
+
+def _best_line_index(lines: list[str], match: str, *, only_unchecked: bool = False) -> int | None:
+    best_idx, best_score = None, 0.0
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("- "):
+            continue
+        if only_unchecked and not re.match(r"^-\s*\[\s*\]\s+", stripped):
+            continue
+        score = _match_score(match, stripped)
+        if score > best_score:
+            best_idx, best_score = idx, score
+    return best_idx
+
+
+def _section_bounds(lines: list[str], heading: str) -> tuple[int, int] | None:
+    target = heading.lower().strip()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.lstrip().startswith("##"):
+            title = line.lstrip("#").strip().lower()
+            if title == target or target in title or title in target:
+                start = idx
+                break
+    if start is None:
+        return None
+    end = len(lines)
+    for idx in range(start + 1, len(lines)):
+        if lines[idx].lstrip().startswith("#"):
+            end = idx
+            break
+    return start, end
+
+
+def _insert_bullet_in_section(lines: list[str], heading: str, bullet: str, *, dedupe_text: str) -> tuple[list[str], bool]:
+    bounds = _section_bounds(lines, heading)
+    if bounds is None:
+        out = list(lines)
+        if out and out[-1].strip():
+            out.append("")
+        out.extend([f"## {heading}", bullet])
+        return out, True
+    start, end = bounds
+    body = lines[start + 1 : end]
+    want = _norm(dedupe_text)
+    if want and any(_norm(ln) == want for ln in body if ln.strip().startswith("-")):
+        return lines, False
+    filtered = [ln for ln in body if not _PLACEHOLDER_LINE_RE.match(ln.strip())]
+    while filtered and not filtered[-1].strip():
+        filtered.pop()
+    filtered.append(bullet)
+    if end < len(lines):
+        filtered.append("")
+    return lines[: start + 1] + filtered + lines[end:], True
+
+
+def _update_goals(config: IppokoConfig, action: str, item: dict[str, Any], today: str) -> str | None:
+    path = config.goals_path
+    text = path.read_text(encoding="utf-8") if path.exists() else "# My Goals\n"
+    lines = text.splitlines()
+    if action in ("add", "append"):
+        body = str(item.get("text") or item.get("goal") or item.get("title") or "").strip()
+        if not body:
+            return None
+        sec_key = str(item.get("section") or "today").strip().lower()
+        heading = _GOAL_SECTIONS.get(sec_key, "Today's Top Priorities")
+        dated = body if _DATE_RE.search(body) else f"{body} ({today})"
+        bullet = f"- [ ] {dated}" if heading == "Today's Top Priorities" else f"- {body}"
+        updated, changed = _insert_bullet_in_section(lines, heading, bullet, dedupe_text=body)
+        if not changed:
+            return None
+        write_atomic(path, "\n".join(updated).rstrip() + "\n")
+        return f"goals.md: added '{body}' under {heading}"
+    if action in ("complete", "done", "check"):
+        match = str(item.get("match") or item.get("text") or item.get("title") or "").strip()
+        if not match:
+            return None
+        idx = _best_line_index(lines, match, only_unchecked=True)
+        if idx is None:
+            return None
+        lines[idx] = re.sub(r"^(\s*-\s*)\[\s*\]", r"\1[x]", lines[idx], count=1)
+        write_atomic(path, "\n".join(lines).rstrip() + "\n")
+        return f"goals.md: completed '{match}'"
+    if action in ("remove", "delete"):
+        match = str(item.get("match") or item.get("text") or item.get("title") or "").strip()
+        if not match:
+            return None
+        idx = _best_line_index(lines, match)
+        if idx is None:
+            return None
+        removed = lines.pop(idx).strip()
+        write_atomic(path, "\n".join(lines).rstrip() + "\n")
+        return f"goals.md: removed '{removed[:60]}'"
+    return None
+
+
+def _update_memory(config: IppokoConfig, action: str, item: dict[str, Any], today: str) -> str | None:
+    path = config.memory_path
+    text = path.read_text(encoding="utf-8") if path.exists() else "# Ippoko Memory & Working Style\n"
+    lines = text.splitlines()
+    if action in ("add", "append"):
+        body = str(item.get("text") or item.get("note") or "").strip()
+        if not body:
+            return None
+        sec_key = str(item.get("section") or "patterns").strip().lower()
+        heading = _MEMORY_SECTIONS.get(sec_key, "Known Patterns & Excuses")
+        dated = body if _DATE_RE.search(body) else f"{body} ({today})"
+        updated, changed = _insert_bullet_in_section(lines, heading, f"- {dated}", dedupe_text=body)
+        if not changed:
+            return None
+        write_atomic(path, "\n".join(updated).rstrip() + "\n")
+        return f"memory.md: added '{body[:60]}'"
+    if action in ("replace", "update"):
+        match = str(item.get("match") or "").strip()
+        body = str(item.get("text") or item.get("note") or "").strip()
+        if not body:
+            return None
+        dated = body if _DATE_RE.search(body) else f"{body} ({today})"
+        idx = _best_line_index(lines, match) if match else None
+        if idx is not None:
+            lines[idx] = f"- {dated}"
+            write_atomic(path, "\n".join(lines).rstrip() + "\n")
+            return f"memory.md: updated '{body[:60]}'"
+        updated, changed = _insert_bullet_in_section(lines, "Known Patterns & Excuses", f"- {dated}", dedupe_text=body)
+        if not changed:
+            return None
+        write_atomic(path, "\n".join(updated).rstrip() + "\n")
+        return f"memory.md: added '{body[:60]}'"
+    if action in ("remove", "delete"):
+        match = str(item.get("match") or item.get("text") or "").strip()
+        if not match:
+            return None
+        idx = _best_line_index(lines, match)
+        if idx is None:
+            return None
+        removed = lines.pop(idx).strip()
+        write_atomic(path, "\n".join(lines).rstrip() + "\n")
+        return f"memory.md: removed '{removed[:60]}'"
+    return None
+
+
+def _clean_block(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    t = parse_hhmm(str(raw.get("time") or ""))
+    title = str(raw.get("title") or raw.get("text") or "").strip()
+    if t is None or not title:
+        return None
+    status = str(raw.get("status") or "pending").strip().lower()
+    if status not in _VALID_SCHEDULE_STATUSES:
+        status = "pending"
+    block: dict[str, Any] = {"time": f"{t.hour:02d}:{t.minute:02d}", "title": title, "status": status}
+    if raw.get("duration_min") is not None:
+        try:
+            dur = int(raw["duration_min"])
+            block["duration_min"] = max(5, min(480, dur))
+        except (TypeError, ValueError):
+            pass
+    if notes := str(raw.get("notes") or "").strip():
+        block["notes"] = notes
+    return block
+
+
+def _find_block_index(blocks: list[dict[str, Any]], match: str) -> int | None:
+    if not match:
+        return None
+    t = parse_hhmm(match)
+    if t is not None:
+        hhmm = f"{t.hour:02d}:{t.minute:02d}"
+        for idx, b in enumerate(blocks):
+            if str(b.get("time") or "").strip() == hhmm:
+                return idx
+    best_idx, best_score = None, 0.0
+    for idx, b in enumerate(blocks):
+        score = _match_score(match, str(b.get("title") or ""))
+        if score > best_score:
+            best_idx, best_score = idx, score
+    return best_idx
+
+
+def _update_schedule(config: IppokoConfig, memory: MemoryStore, action: str, item: dict[str, Any], today: str) -> str | None:
+    data = memory.read_schedule()
+    blocks: list[dict[str, Any]] = [b for b in data.get("blocks") or [] if isinstance(b, dict)]
+    if data.get("date") and data["date"] != today:
+        blocks = []
+    data["date"] = today
+
+    if action == "clear":
+        write_json_atomic(config.schedule_path, {"date": today, "blocks": []})
+        return "schedule.json: cleared blocks"
+    if action in ("set_blocks", "replace"):
+        raw_blocks = item.get("blocks")
+        if not isinstance(raw_blocks, list):
+            return None
+        cleaned = [b for b in (_clean_block(x) for x in raw_blocks) if b is not None]
+        cleaned.sort(key=lambda b: b["time"])
+        write_json_atomic(config.schedule_path, {"date": today, "blocks": cleaned})
+        return f"schedule.json: set {len(cleaned)} block(s)"
+    if action in ("add", "append"):
+        block = _clean_block(item)
+        if block is None:
+            return None
+        existing = next(
+            (i for i, b in enumerate(blocks) if b.get("time") == block["time"] and _norm(str(b.get("title") or "")) == _norm(block["title"])),
+            None,
+        )
+        if existing is not None:
+            blocks[existing].update(block)
+        else:
+            blocks.append(block)
+        blocks.sort(key=lambda b: str(b.get("time") or ""))
+        write_json_atomic(config.schedule_path, {"date": today, "blocks": blocks})
+        return f"schedule.json: added {block['time']} {block['title']}"
+    if action in ("update", "complete", "done", "skip", "start"):
+        match = str(item.get("match") or item.get("title") or item.get("time") or "").strip()
+        idx = _find_block_index(blocks, match)
+        if idx is None:
+            return None
+        b = blocks[idx]
+        status_from_action = {"complete": "done", "done": "done", "skip": "skipped", "start": "active"}.get(action)
+        status = str(item.get("status") or status_from_action or "").strip().lower()
+        if status in _VALID_SCHEDULE_STATUSES:
+            b["status"] = status
+        if item.get("time") and (t := parse_hhmm(str(item["time"]))) is not None:
+            b["time"] = f"{t.hour:02d}:{t.minute:02d}"
+        if item.get("title") and str(item["title"]).strip() and match != str(item["title"]).strip():
+            b["title"] = str(item["title"]).strip()
+        if item.get("duration_min") is not None:
+            try:
+                b["duration_min"] = max(5, min(480, int(item["duration_min"])))
+            except (TypeError, ValueError):
+                pass
+        if "notes" in item and item["notes"] is not None:
+            b["notes"] = str(item["notes"]).strip()
+        blocks.sort(key=lambda blk: str(blk.get("time") or ""))
+        write_json_atomic(config.schedule_path, {"date": today, "blocks": blocks})
+        return f"schedule.json: updated {b.get('title', match)}"
+    if action in ("remove", "delete"):
+        match = str(item.get("match") or item.get("title") or item.get("time") or "").strip()
+        idx = _find_block_index(blocks, match)
+        if idx is None:
+            return None
+        removed = blocks.pop(idx)
+        write_json_atomic(config.schedule_path, {"date": today, "blocks": blocks})
+        return f"schedule.json: removed {removed.get('title', match)}"
+    return None
+
+
+def _update_context(registry: ThreadRegistry, action: str, item: dict[str, Any], now: datetime) -> str | None:
+    if action not in ("add", "append", "note"):
+        return None
+    text = str(item.get("text") or item.get("note") or "").strip()
+    if not text:
+        return None
+    registry.append_context_note(text, now=now)
+    return f"context.md: noted '{text[:60]}'"
+
+
+def _update_pronunciations(config: IppokoConfig, action: str, item: dict[str, Any]) -> str | None:
+    pron = Pronouncer(config.pronunciations_path)
+    if action in ("set", "add", "update"):
+        word = str(item.get("word") or item.get("key") or "").strip()
+        said = str(item.get("said") or item.get("respelling") or item.get("pronunciation") or item.get("value") or "").strip()
+        if not word or not said:
+            return None
+        pron.save_word(word, said)
+        return f"pronunciations.json: {word} -> {said}"
+    if action in ("remove", "delete"):
+        word = str(item.get("word") or item.get("match") or item.get("key") or "").strip()
+        if not word or not pron.remove_word(word):
+            return None
+        return f"pronunciations.json: removed {word}"
+    return None
+
+
+def _update_memory_review(config: IppokoConfig, action: str, item: dict[str, Any]) -> str | None:
+    if action not in ("remove", "delete", "resolve"):
+        return None
+    path = config.memory_review_path
+    if not path.exists():
+        return None
+    match = str(item.get("match") or item.get("text") or "").strip()
+    if not match:
+        return None
+    lines = path.read_text(encoding="utf-8").splitlines()
+    idx = _best_line_index(lines, match)
+    if idx is None:
+        return None
+    lines.pop(idx)
+    write_atomic(path, "\n".join(lines).rstrip() + "\n")
+    return f"memory_review.md: resolved '{match[:60]}'"
+
+
+def apply_file_updates(
+    updates: Any,
+    config: IppokoConfig,
+    memory: MemoryStore,
+    registry: ThreadRegistry,
+    *,
+    now: datetime | None = None,
+) -> list[str]:
+    if isinstance(updates, dict):
+        updates = [updates]
+    if not isinstance(updates, list):
+        return []
+    now = now or datetime.now()
+    today = now.date().isoformat()
+    applied: list[str] = []
+    for raw in updates:
+        if not isinstance(raw, dict):
+            continue
+        target = _FILE_ALIASES.get(str(raw.get("file") or raw.get("target") or "").strip().lower(), "")
+        action = str(raw.get("action") or raw.get("op") or "").strip().lower()
+        if not target or not action:
+            continue
+        try:
+            note: str | None = None
+            if target == "goals":
+                note = _update_goals(config, action, raw, today)
+            elif target == "memory":
+                note = _update_memory(config, action, raw, today)
+            elif target == "schedule":
+                note = _update_schedule(config, memory, action, raw, today)
+            elif target == "context":
+                note = _update_context(registry, action, raw, now)
+            elif target == "pronunciations":
+                note = _update_pronunciations(config, action, raw)
+            elif target == "memory_review":
+                note = _update_memory_review(config, action, raw)
+            if note:
+                applied.append(note)
+                log.info("Local hub file update: %s", note)
+        except Exception as exc:
+            log.warning("Skipping invalid file update %r: %s", raw, exc)
+    return applied
+
+
+def _extract_balanced_object(text: str) -> str | None:
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth, in_str, esc = 0, False, False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    return None
+
+
+def parse_hub_json(raw: str) -> dict[str, Any] | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    fenced = re.match(r"^```(?:json)?\s*\n(.*?)\n```\s*$", text, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1).strip()
+    candidates = [text]
+    if (balanced := _extract_balanced_object(text)) and balanced != text:
+        candidates.append(balanced)
+    for cand in candidates:
+        for attempt in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+            try:
+                parsed = json.loads(attempt)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
+def _known_project_aliases(config: IppokoConfig) -> str:
+    names = sorted({pm.name for pm in discover_projects(config).values() if not pm.is_scratch})
+    return ", ".join(names[:14]) if names else "(none)"
+
+
+def build_local_hub_system_prompt(config: IppokoConfig) -> str:
+    name = config.assistant.name.strip() or "Dopa"
+    style = PERSONALITY_PROMPTS.get(config.assistant.personality, PERSONALITY_PROMPTS["blunt_friend"])
+    custom = config.assistant.custom_persona.strip()
+    extra_style = f"\nExtra personality notes: {custom}" if custom else ""
+    projects = _known_project_aliases(config)
+    model_label = current_local_model(config).label.split(" (")[0]
+    return f"""You are {name}, Mac voice assistant & ADHD friend ({model_label}).
+{style}{extra_style}
+1-3 sentences (schedules longer), no markdown/URLs. Never reuse lines/catchphrases. [Now playing]: light mention.
+Commands/complaints/questions: handle ONLY that until resolved; never call it stalling/deflection or add a work/morning/guilt push.
+Coach ADHD/goals ONLY on work talk/check-ins, NEVER when `Workday over`; nudge at most every 3-4 turns. For jokes, flirting, or roleplay, go with it naturally; don't steer back to ADHD/work.
+NEVER assume phone use, scrolling or slacking without proof (their words or a screenshot). You can't see them or their phone; memory.md is history, not now.
+
+ONE JSON: speak, listen_mode, rest if needed.
+listen_mode: conversation|extended_think (plans)|confirm (yes/no)|standby (ONLY if told quiet/talking to others, NEVER check-ins/goodbyes)
+session_timeout_sec, pause_tolerance_sec, checkin_phrase: rarely
+volume: "up"|"down"|"max"|"*2" (double)|"*1.5" (+50%)|"*0.5" (half)|"+N"|"-N" (points)|"0"-"100" sets Mac volume; never claim it without this or say you can't
+awake_confirmed: true = out of bed, false = in bed; "good morning" is neither
+quiet_until: "HH:MM" (24h) if you promise a break
+escalate_build: REQUIRED at once, no confirming, to write/fix/build code. Projects: {projects}
+file_updates: list, ONLY when user asks to save/change/remember (never log arguments/assumptions):
+"file":"goals" add(section today|week|north_star|why, text), complete(match)
+"file":"memory" add(text), replace(match, text)
+"file":"schedule" add(time, title, duration_min, notes), update(match, status done|active|skipped)
+"file":"context" add(text)
+"file":"pronunciations" set(word, said), remove(word)
+all, memory_review: remove(match)
+CHECK-INS: screen_activity work|non_work|unclear; judge screens, not checkboxes. Editors, terminals, T3 Code, résumé = work; music is OK; if working, cheer and never say no progress.
+
+User: Add a goal to call Ana, say Nguyen as Win.
+{{"speak":"Added.","listen_mode":"conversation","file_updates":[{{"file":"goals","action":"add","text":"Call Ana"}},{{"file":"pronunciations","action":"set","word":"Nguyen","said":"Win"}}]}}
+User: Speak up, fix the Ippoko menu.
+{{"speak":"On it.","listen_mode":"conversation","volume":"up","escalate_build":{{"task":"Fix menu","project":"ippoko"}}}}"""
+
+
+def build_tool_planner_prompt(config: IppokoConfig) -> str:
+    return f"""You pick actions for a Mac voice assistant. Another model writes the spoken reply, so never answer, log or describe what the user said. Judge ONLY the last "User:" line (speech recognition, may be garbled).
+Return ONE JSON object with only the actions that line orders. Questions, chat, jokes, stories, roleplay, flirting, feelings, complaints, greetings, thanks and the user's own work need no action: return {{}}.
+
+volume: ONLY when told to change loudness: "up" (a bit louder)|"down" (a bit quieter)|"max"|"*2" (double)|"*0.5" (half)|"+50%"|"-30%"|"+10"|"-10" (points)|"40" (exact level)
+escalate_build: {{"task","project"}} ONLY when told to write, fix or build code, or when they accept the assistant's offer to. "I'm coding" or "I'm building X" is their own work: {{}}. Projects: {_known_project_aliases(config)}
+awake_confirmed: true ONLY for "I'm up", "out of bed" or "at my desk"; false for "still in bed" or "not up". "good morning" is neither: {{}}
+file_updates: list, ONLY when told to add, save, change, complete or remember something, never to log a chat, request or mood:
+"file":"goals" add(section today|week|north_star|why, text), complete(match)
+"file":"memory" add(text), replace(match, text)
+"file":"schedule" add(time "HH:MM", title, duration_min), update(match, time, status done|active|skipped)
+"file":"context" add(text)
+"file":"pronunciations" set(word, said), remove(word)
+all, memory_review: remove(match)
+
+User: What do you think about lizards?
+{{}}
+User: Add a goal to call Ana, say Nguyen as Win.
+{{"file_updates":[{{"file":"goals","action":"add","text":"Call Ana"}},{{"file":"pronunciations","action":"set","word":"Nguyen","said":"Win"}}]}}
+User: Good morning!
+{{}}
+User: I called Ana, mark it done.
+{{"file_updates":[{{"file":"goals","action":"complete","match":"Call Ana"}}]}}
+User: Make the system volume 2x louder.
+{{"volume":"*2"}}
+User: I'm building my site, stop nagging me.
+{{}}
+User: Speak up and fix the Ippoko menu.
+{{"volume":"up","escalate_build":{{"task":"Fix the Ippoko menu","project":"ippoko"}}}}
+User: Fix the login bug in Ippoko.
+{{"escalate_build":{{"task":"Fix the login bug in Ippoko","project":"ippoko"}}}}
+User: 20 percent quieter.
+{{"volume":"-20%"}}
+User: Tell me a story.
+{{}}
+User: I'm out of bed.
+{{"awake_confirmed":true}}
+User: What's next today?
+{{}}"""
+
+
+SAVE_JUDGE_PROMPT = """A voice assistant keeps the user's goals, schedule, memory notes and word pronunciations. Read the assistant's previous line and what the user just said (speech recognition, may be garbled). Did the user order a change to them?
+
+Reply with exactly one word:
+save   the user tells it to add, save, remember, note, change, complete, skip or remove something, says a goal or block is done, corrects how a word is said, or accepts the assistant's offer to save
+chat   anything else: questions about them, requests to talk, jokes, roleplay, feelings, complaints, thanks, unclear text
+
+Examples:
+User: add a goal to call Ana -> save
+User: remember that I hate mushrooms -> save
+User: I finished the résumé, check it off -> save
+User: move lunch to one -> save
+User: skip the gym block -> save
+User: it's pronounced Keev -> save
+Assistant: Want me to save that plan? / User: yeah -> save
+Assistant: Added calling Ana. / User: thanks, now tell me a joke -> chat
+User: what's on my schedule -> chat
+User: what's next -> chat
+User: did I get anything done today -> chat
+User: you're so annoying today -> chat
+User: I'm worried about my goals -> chat
+User: pretend you're a knight -> chat"""
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+_JSON_REPAIR_PROMPT = (
+    "Convert the assistant's reply into ONE valid JSON object with required keys `speak` (string) and "
+    "`listen_mode` (conversation|extended_think|confirm|standby), plus any applicable optional keys "
+    "(`awake_confirmed`, `quiet_until`, `screen_activity`, `volume`, `escalate_build`, `file_updates`). "
+    "Output ONLY the JSON object."
+)
+
+
+NUDGE_COOLDOWN_TURNS = 3
+_PACING_NOTE = (
+    "[Pacing: Stay strictly on the user's current command or topic. Do not nudge about work, goals, wake-up, or phone "
+    "unless the user explicitly asks about them.]"
+)
+
+_EXECUTED_NOTE = (
+    "[Already executed before your reply:\n{results}\nReply naturally in character knowing these are ALREADY done. "
+    "Report the real result; never say 'let me do that' or 'increasing volume'.]"
+)
+_BUILD_STARTED_NOTE = (
+    "[The build has only just started and will take a while: nothing is fixed or built yet. Say you started it and will "
+    "report back when it finishes.]"
+)
+
+
+_DAY_NOTE = (
+    "[Their day so far, recorded on this Mac. It shows where they were, not what they got done, and may have gaps. "
+    "Answer their question from it, with no judging or pushing:\n{timeline}]"
+)
+
+
+class LocalVoiceHub:
+    def __init__(
+        self,
+        config: IppokoConfig,
+        memory: MemoryStore,
+        registry: ThreadRegistry,
+        brain: LocalBrain,
+    ) -> None:
+        self.config = config
+        self.memory = memory
+        self.registry = registry
+        self.brain = brain
+        self._lock = threading.Lock()
+        self._history: list[dict[str, str]] = []
+        self._turn_count = 0
+        self._turns_since_nudge = 0
+        self._date = ""
+        self._warm_hash = ""
+        self._prewarm_inflight = threading.Event()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._history.clear()
+            self._turn_count = 0
+            self._turns_since_nudge = 0
+            self._date = ""
+
+    def _needs_rollover(self, now: datetime) -> bool:
+        today = now.date().isoformat()
+        if not self._date:
+            return False
+        if self._date != today:
+            return True
+        return self._turn_count >= max(5, self.config.routing.hub_max_turns)
+
+    def _compact_history(self, now: datetime) -> None:
+        if self._turn_count < 3 or not self._history:
+            return
+        log.info("Compacting local Voice Hub session (%d turns) into context.md", self._turn_count)
+        transcript = "\n".join(f"{m['role']}: {m['content'][:220]}" for m in self._history[-10:])
+        msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "Summarize the key open loops, decisions, and personal context from this voice session in "
+                    "1 to 2 crisp sentences (plain text, under 220 characters)."
+                ),
+            },
+            {"role": "user", "content": transcript},
+        ]
+        try:
+            summary = self.brain.chat(msgs, max_tokens=80, temperature=0.0, json_object=False, slot=CLASSIFIER_SLOT)
+            if summary and summary.strip():
+                self.registry.append_context_note(f"Local hub summary: {summary.strip()[:220]}", now=now)
+                self.registry.record_usage("compaction", now=now)
+        except Exception as exc:
+            log.debug("Local hub compaction skipped (%s)", exc)
+
+    def _threads_brief(self) -> str:
+        active = self.registry.list_active_workers()
+        active_ids = {t.thread_id for t in active}
+        finished = [t for t in self.registry.list_threads(include_hub=False) if t.thread_id not in active_ids][:1]
+        focus = self.registry.get_focus()
+        return "\n".join(
+            f"- {t.title} ({t.project_name}, {t.status})"
+            f"{' [FOCUSED]' if focus and focus.thread_id == t.thread_id else ''}"
+            f"{f' [{t.thread_id}]' if t.thread_id in active_ids else ''}"
+            f"{f' — {t.summary}' if t.summary else ''}"
+            for t in (*active, *finished)
+        ) or "(none)"
+
+    def _live_context_parts(self, now: datetime) -> tuple[str, str]:
+        full = self.memory.build_context_header(now, include_full_files=True)
+        time_line, _, files_block = full.partition("\n\n")
+        files_block = _compact_markdown(files_block)
+        rolling_lines = [ln for ln in self.registry.read_rolling_context().splitlines() if ln.strip()]
+        rolling = "\n".join(rolling_lines[-_ROLLING_CONTEXT_LINES:]) or "(empty)"
+        threads = self._threads_brief()
+        stable_parts = [p for p in (files_block, f"### Rolling Context\n{rolling}", f"### Tracked Worker Threads\n{threads}") if p]
+        return "\n\n".join(stable_parts), time_line
+
+    def _live_context(self, now: datetime) -> str:
+        stable, time_line = self._live_context_parts(now)
+        return f"{time_line}\n\n{stable}" if stable else time_line
+
+    def _build_system_content(self, now: datetime) -> tuple[str, str, str]:
+        system_prompt = build_local_hub_system_prompt(self.config)
+        stable_ctx, time_header = self._live_context_parts(now)
+        return system_prompt, f"{system_prompt}\n\n{stable_ctx}" if stable_ctx else system_prompt, time_header
+
+    def invalidate_warm_cache(self) -> None:
+        self._warm_hash = ""
+
+    def prewarm(self, *, now: datetime | None = None) -> bool:
+        """Load the current system prompt into the hub's KV cache; False when it is already there (or loading)."""
+        if not self.config.local_llm.enabled or self._prewarm_inflight.is_set():
+            return False
+        system_prompt, system_content, _ = self._build_system_content(now or datetime.now())
+        digest = _digest(system_content)
+        if digest == self._warm_hash:
+            return False
+        self._prewarm_inflight.set()
+        try:
+            with self._lock:
+                if digest == self._warm_hash:
+                    return False
+                res = self.brain.chat(
+                    [{"role": "system", "content": system_content}, {"role": "user", "content": "hi"}],
+                    max_tokens=1,
+                    temperature=0.0,
+                    cache_key=system_prompt,
+                    slot=HUB_SLOT,
+                )
+                if res is None:
+                    return False
+                self._warm_hash = digest
+                return True
+        finally:
+            self._prewarm_inflight.clear()
+
+    def _read_unparsed_screenshots(self, prompt_text: str) -> str:
+        screens_dir = str(self.config.screens_dir)
+        if screens_dir not in prompt_text:
+            return ""
+        notes: list[str] = []
+        for match in re.finditer(r"-\s+([^\n]+\.(?:jpg|jpeg|png))\s+\(([^)]+)\)", prompt_text, re.IGNORECASE):
+            shot_path = Path(match.group(1).strip())
+            label = match.group(2).strip()
+            if shot_path.exists():
+                seen, activity = self.brain.read_screen(shot_path)
+                if seen or activity:
+                    notes.append(f"- {label}: {seen or 'nothing readable'} ({activity.replace('_', '-')})")
+        if not notes:
+            return ""
+        return "On-device vision reading of those screenshots:\n" + "\n".join(notes)
+
+    def _last_reply(self) -> str:
+        return json.loads(self._history[-1]["content"])["speak"] if self._history else ""
+
+    def _plan_actions(self, spoken_text: str, time_header: str) -> dict[str, Any] | None:
+        """What the utility model says to do; None without a usable plan, and the chat model's own fields then count."""
+        if not hasattr(self.brain, "plan_actions"):
+            return None
+        last_turn = ""
+        if self._history:
+            last_turn = f"[Previous turn, already handled | {self._history[-2]['content'][:200]} | Assistant: {self._last_reply()[:300]}]"
+        user_prompt = "\n".join(b for b in (time_header, last_turn, f"User: {spoken_text}") if b)
+        try:
+            raw = self.brain.plan_actions(build_tool_planner_prompt(self.config), user_prompt)
+            plan = parse_hub_json(raw or "")
+            if plan is None:
+                log.warning("Unusable tool plan %r; the chat model decides this turn.", raw)
+                return None
+            return self._confirm_plan({"file_updates": [plan]} if "file" in plan else plan, spoken_text)
+        except Exception as exc:
+            log.warning("Tool planning failed (%s); the chat model decides this turn.", exc)
+            return None
+
+    def _confirm_plan(self, plan: dict[str, Any], spoken_text: str) -> dict[str, Any]:
+        """Drop builds, file updates and wake-up signals the one-question judges disagree with: the planner over-reports them."""
+        last_line = self._last_reply()
+        if plan.get("file_updates"):
+            heard = f"Assistant: {last_line[-240:]} / User: {spoken_text}" if last_line else f"User: {spoken_text}"
+            if not self.brain.classify_setting(SAVE_JUDGE_PROMPT, heard, max_tokens=3).lower().startswith("save"):
+                del plan["file_updates"]
+        if build := _escalate_build_from_output(plan):
+            projects = [pm.name for pm in discover_projects(self.config).values() if not pm.is_scratch]
+            verdict, project = self.brain.classify_route(spoken_text, projects, last_assistant_line=last_line)
+            if verdict == "high":
+                plan["escalate_build"] = {"task": build.task, "project": project or build.project}
+            else:
+                del plan["escalate_build"]
+        awake = _awake_from_output(plan)
+        if awake is not None and self.brain.judge_awake(spoken_text) is not awake:
+            del plan["awake_confirmed"]
+        return plan
+
+    def _execute_plan(self, plan: dict[str, Any], now: datetime) -> list[str]:
+        """Carry out the plan and return what really happened, one line per action."""
+        results: list[str] = []
+        if volume := _volume_from_output(plan):
+            changed = adjust_macos_volume(volume)
+            if changed is None:
+                log.warning("Planned Mac volume %r, but macOS volume control is unavailable.", volume)
+                results.append("Tried to change Mac system volume, but macOS volume control was unavailable.")
+            else:
+                old, new = changed
+                log.info("Mac volume (tool, %s): %d -> %d", volume, old, new)
+                self.memory.clear_saved_wake_volume()
+                results.append(f"Mac system volume is now {new}% (was {old}%).")
+        if updates := plan.get("file_updates"):
+            applied = apply_file_updates(updates, self.config, self.memory, self.registry, now=now)
+            results += [f"Saved: {note}." for note in applied] or ["No file changed: already saved, or nothing matched."]
+        if build := _escalate_build_from_output(plan):
+            results.append(f"Starting background build in {build.project or 'project'}: {build.task}.")
+        return results
+
+    def send(
+        self,
+        spoken_text: str,
+        *,
+        force_new_thread: bool = False,
+        extra_context: str = "",
+        now: datetime | None = None,
+    ) -> T3Reply:
+        now = now or datetime.now()
+        today = now.date().isoformat()
+        with self._lock:
+            if force_new_thread or self._needs_rollover(now):
+                if not force_new_thread:
+                    self._compact_history(now)
+                self._history.clear()
+                self._turn_count = 0
+                self._turns_since_nudge = 0
+                self._date = today
+            elif not self._date:
+                self._date = today
+
+            system_prompt, system_content, time_header = self._build_system_content(now)
+            proactive = spoken_text.startswith("[PROACTIVE EVENT")
+            said = spoken_text if proactive else f"User (spoken): {spoken_text}"
+            vision_note = self._read_unparsed_screenshots(spoken_text) if proactive else ""
+            nudging = proactive or "accountability check-in" in extra_context.lower()
+            turns_since_nudge = 0 if nudging else self._turns_since_nudge + 1
+            pacing_note = _PACING_NOTE if 0 < turns_since_nudge <= NUDGE_COOLDOWN_TURNS else ""
+            plan = None if proactive else self._plan_actions(spoken_text, time_header)
+            results = self._execute_plan(plan, now) if plan else []
+            done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
+            timeline = timeline_for_local_hub(self.config, now) if not proactive and asks_about_day(spoken_text) else ""
+            day_note = _DAY_NOTE.format(timeline=timeline) if timeline else ""
+            build_note = _BUILD_STARTED_NOTE if _escalate_build_from_output(plan) else ""
+            # `system_content` stays as it was before any file update, so its KV cache is reused; `done_note` has the news.
+            user_blocks = [b for b in (time_header, extra_context, vision_note, day_note, pacing_note, done_note, build_note, said) if b]
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": system_content},
+                *self._history[-_MAX_HISTORY_MESSAGES:],
+                {"role": "user", "content": "\n\n".join(user_blocks)},
+            ]
+
+            raw = self.brain.chat(
+                messages,
+                max_tokens=420,
+                temperature=0.6,
+                repetition_penalty=1.10,
+                json_object=True,
+                cache_key=system_prompt,
+                slot=HUB_SLOT,
+            )
+            if raw is None:
+                raise RuntimeError("Local Voice Hub model is unavailable. Check [local_llm] in config.toml.")
+            self._warm_hash = _digest(system_content)
+
+            out = parse_hub_json(raw)
+            if out is None:
+                log.warning("Local Voice Hub returned non-JSON; attempting one repair pass.")
+                repaired = self.brain.chat(
+                    [{"role": "system", "content": _JSON_REPAIR_PROMPT}, {"role": "user", "content": raw}],
+                    max_tokens=320,
+                    temperature=0.0,
+                    json_object=True,
+                    slot=CLASSIFIER_SLOT,
+                )
+                out = parse_hub_json(repaired or "")
+
+            if plan is None and out is not None:
+                apply_file_updates(out.get("file_updates"), self.config, self.memory, self.registry, now=now)
+            actions = out if plan is None else plan
+            # A build brief goes to the cloud, so a model that has just read the timeline may not write one.
+            escalate = None if plan is None and (proactive or timeline) else _escalate_build_from_output(actions)
+
+            speak, listen = _listen_control_from_output(out, self.config)
+            reply_text = raw.strip() if speak is None else speak
+            volume = _volume_from_output(actions)
+            # Keep `volume` in the history: a model that sees itself say "louder" without it copies that.
+            remembered = {"speak": reply_text, "listen_mode": listen.listen_mode, **({"volume": volume} if volume else {})}
+            compact_assistant = json.dumps(remembered, ensure_ascii=False, separators=(",", ":"))
+            heard = "\n".join(said.splitlines()[:2]) if proactive else said  # later turns must not see a check-in's timeline
+            self._history.append({"role": "user", "content": heard[:400]})
+            self._history.append({"role": "assistant", "content": compact_assistant})
+            if len(self._history) > _MAX_HISTORY_MESSAGES:
+                self._history = self._history[-_MAX_HISTORY_MESSAGES:]
+            self._turn_count += 1
+            self._turns_since_nudge = turns_since_nudge if turns_since_nudge <= NUDGE_COOLDOWN_TURNS else 0
+
+            return T3Reply(
+                thread_id="",
+                reply=reply_text,
+                status="completed",
+                thought_level="local",
+                listen_control=listen,
+                escalate_build=escalate,
+                awake_confirmed=_awake_from_output(actions),
+                quiet_until=str(_field(out, "quiet_until") or "").strip(),
+                screen_activity=_screen_activity_from_output(out),
+                volume=volume,
+                volume_applied=bool(volume) and plan is not None,
+            )

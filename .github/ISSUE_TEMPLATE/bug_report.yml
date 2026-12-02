@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a crash, audio issue, or unexpected behavior on macOS
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps, voice phrases, or CLI commands that trigger the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - macOS version:
+        - Mac model / RAM (e.g. M3 Pro 36 GB):
+        - Listening mode (always_on / session / wake_word):
+        - Local model:
+        - Audio setup (speakers / AirPods / USB mic):
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Paste excerpts from `data/logs/ippoko.log` or `data/logs/launchd.stderr.log` (scrub any personal info first).
+      render: text

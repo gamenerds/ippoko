@@ -1,0 +1,220 @@
+# Personal Voice Assistant configuration (macOS only)
+# Copy this file to `config.toml` and customize for your setup.
+
+[assistant]
+# Rename your assistant to anything you want! (Or run: `uv run ippoko rename Mika`)
+name = "Dopa"
+# Personality preset: "blunt_friend" | "cute_anime" | "cozy_pal" | "custom"
+personality = "blunt_friend"
+# Optional extra personality instructions appended to the persona
+custom_persona = ""
+
+[conversation]
+# Listening mode:
+#   "always_on"  = no wake word needed; local model listens continuously, ignores music/chatter, waits on incomplete thoughts
+#   "session"    = say assistant's name once to start a multi-minute natural conversation
+#   "wake_word"  = classic wake-word per turn
+mode = "always_on"
+# How long an active conversation stays hot before gently checking in ("Still there?")
+default_session_timeout_sec = 150
+# Extra grace time after the "Still there?" check-in before quietly returning to ambient/standby
+checkin_grace_sec = 60
+# Default pause before evaluating turn end (the hub can dynamically override this per turn)
+default_pause_tolerance_sec = 2.6
+# Maximum continuous utterance duration before auto-sending
+max_utterance_seconds = 180.0
+# Play instant 0ms pre-cached Kokoro backchannels ("Mm-hmm", "Right...") during long thoughts
+backchannels_enabled = true
+# Only after this much continuous talking, at most this often, and only on a real pause
+backchannel_min_speech_sec = 15.0
+backchannel_min_gap_sec = 30.0
+backchannel_min_pause_sec = 3.0
+# Murmured like a human "mm-hmm": slightly quieter than speech and a little lower/slower
+backchannel_volume = 0.9
+backchannel_pitch_semitones = -1.5
+# Stop speaking if you interrupt: "auto" (enabled on headphones/AirPods, echo-safe on MacBook speakers) | "always" | "off"
+barge_in = "auto"
+# Let the Voice Hub return structured JSON (`listen_mode`, `session_timeout_sec`, `pause_tolerance_sec`, `checkin_phrase`) via T3 --output-schema
+use_structured_output = true
+
+[local_llm]
+enabled = true
+# The model that talks: Voice Hub chat, wake-up pestering and check-ins (0 cloud tokens). Qwen3-VL 4B (~5 GB RAM) is always
+# loaded next to it for turn-gating, music-lyric filtering, routing, Mac volume and file actions, and reading screenshots.
+# Pick one (also switchable live from Settings → AI Model → Local Voice Model, or set any Hugging Face MLX repo ID):
+#   "mlx-community/Qwen3-VL-4B-Instruct-4bit"                Qwen3-VL 4B, MLX (~3.1 GB disk, ~5 GB RAM, shared with utility)
+#   "mlx-community/Qwen3-VL-8B-Instruct-4bit"                Qwen3-VL 8B, MLX (~5.8 GB disk, ~8 GB RAM)
+#   "mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit" Mistral Small 3.2 24B, MLX (~13.3 GB disk, ~15 GB RAM)
+#   "mlx-community/Llama-3.1-8B-Instruct-4bit"               Llama 3.1 8B, MLX (~4.5 GB disk, ~7 GB RAM, text only)
+#   "mlx-community/Qwen3-14B-4bit"                           Qwen3 14B, MLX (~8.3 GB disk, ~10 GB RAM, text only)
+#   "mlx-community/Qwen3-30B-A3B-4bit"                       Qwen3 30B-A3B MoE, MLX (~17.2 GB disk, ~19 GB RAM, text only)
+model = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
+# The local model alone decides when speech launches a build thread (no keyword triggers).
+use_for_routing_fallback = true
+# GGUF models only: llama-server binary ("" = auto-detect Homebrew / PATH), preferred port, context size
+# (split evenly between 2 slots: the Voice Hub, and the short turn-gate / intent checks)
+llama_server_path = ""
+llama_port = 8431
+llama_ctx_size = 12288
+
+[music]
+enabled = true
+# Detect Spotify / Apple Music playback so local model ignores song lyrics while you listen to music
+ignore_lyrics = true
+# Occasionally drop a 1-sentence in-character comment on a new track
+occasional_comments = true
+comment_cooldown_minutes = 5
+comment_chance = 0.40
+
+[t3]
+cli_path = "~/.t3/bin/t3"
+# "No project" in T3 Code is the Scratch project rooted at ~/.t3/scratch
+project = "~/.t3/scratch"
+provider = "antigravity_gemini"
+model = "gemini-4-neon"
+# Reasoning level used for cloud Voice Hub turns if routing.hub_backend = "cloud" is enabled
+chat_thought_level = "low"
+# Reasoning level automatically used when you ask to build, code, debug, or "think hard" (via escalate_build or build routing)
+build_thought_level = "high"
+# "smart" = daily rollover + turn-cap compaction on the cloud Hub thread (only used when routing.hub_backend = "cloud")
+thread_mode = "smart"
+thread_title = "Dopa"
+timeout_seconds = 300
+
+[routing]
+# Voice Hub backend:
+#   "local" = on-device MLX model for everyday chat, wake-ups, check-ins & personal file updates (0 cloud tokens; T3 Code only for builds)
+#   "cloud" = T3 Code cloud Voice Hub (disabled by default; kept so you can switch back anytime)
+hub_backend = "local"
+async_builds = true
+hub_max_turns = 25
+focus_auto_return_minutes = 15
+enable_local_fast_path = true
+watcher_poll_seconds = 15
+sleep_start_hour = 23
+sleep_start_minute = 30
+
+[projects]
+# Friendly voice aliases -> T3 Code project directories (also auto-discovers ~/code/*)
+# "ippoko" = "~/code/ippoko"
+# "my app" = "~/code/my-app"
+
+[audio]
+# Leave empty ("") to auto-pick a real microphone (skips virtual loopback devices like Background Music / BlackHole / Loom)
+input_device = ""
+output_device = ""
+sample_rate = 16000
+ack_sound = "chime"
+done_sound = "tick"
+cancel_sound = "dismiss"
+# Soft sound when a reply needs thinking, with a quiet pulse if it takes long. "none" turns both off.
+thinking_sound = "thinking"
+
+[wake]
+oww_threshold = 0.45
+vad_threshold = 0.45
+detect_bare_ippoko = true
+cooldown_seconds = 1.8
+
+[stt]
+fast_model = "mlx-community/whisper-small.en-mlx"
+model = "mlx-community/whisper-small.en-mlx"
+initial_silence_timeout = 12.0
+silence_timeout = 2.8
+# Optional instant-send phrase (no longer required in natural conversation)
+stop_phrase = "over and out"
+max_listen_seconds = 180.0
+
+[tts]
+# "kokoro" (instant local neural voice with presets & blending) | "mlx_audio" (optional Qwen3-TTS/cloning) | "say" (macOS fallback)
+engine = "kokoro"
+# Voice presets: "ippoko" | "anime" | "anime_warm" | "anime_soft" | "cozy" | "playful" | "bro"
+voice_preset = "ippoko"
+# Optional explicit Kokoro voice or blend override, e.g. "af_sky:0.65+jf_nezumi:0.35" (leave "" to use voice_preset)
+kokoro_voice = ""
+kokoro_speed = 0.0
+# Optional mlx-audio settings (if you install `uv add mlx-audio`)
+mlx_audio_model = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
+mlx_audio_instruct = ""
+mlx_audio_ref_audio = ""
+# Fallback macOS `say` voice if Kokoro is unavailable
+macos_voice = "Daniel"
+macos_rate = 195
+
+[morning_pester]
+enabled = true
+start_hour = 7
+start_minute = 0
+end_hour = 11
+end_minute = 30
+interval_minutes = 5
+use_llm = true
+escalate_volume = true
+min_volume = 45
+max_volume = 80
+listen_after_pester = true
+
+[checkin]
+enabled = true
+schedule_reminders = true
+use_llm = true
+idle_checkin_minutes = 60
+active_start_hour = 8
+active_end_hour = 22
+prevent_idle_sleep = true
+
+[nudges]
+# Daytime ADHD accountability check-ins once you're up (also off when "check-ins" are turned off).
+enabled = true
+interval_minutes = 35
+# Working hours (24h "HH:MM") and the days nudges run on
+work_start = "09:00"
+work_end = "20:00"
+days = "mon,tue,wed,thu,fri,sat,sun"
+# Extra no-nudge windows, e.g. ["12:30-13:15", "17:00-17:30"]
+quiet_hours = []
+# Never nudge within this many minutes of you last talking to the assistant
+quiet_after_interaction_minutes = 10
+# "Not now" / "I'm busy" / wrapping up a check-in backs off this long
+not_now_snooze_minutes = 20
+# Check-ins in a row whose screenshots showed non-work before the tone gets firmer (blunt at twice this)
+escalate_after = 2
+# One LOW Voice Hub call per check-in to phrase it; false = 0-token local lines only
+use_llm = true
+# After this many unanswered check-ins in a row: switch to 0-token local lines / double the interval
+local_after_unanswered = 2
+backoff_after_unanswered = 4
+# Nudge for a schedule.json block when its start time arrives
+block_nudges = true
+# Tell the hub which app is in front (just the app name)
+include_frontmost_app = true
+# Screenshot every display before each check-in to see what you're doing (stored in data/screens/)
+capture_screens = true
+# "local" = local model reads screenshots; "hub" = Voice Hub cloud model gets the images
+screen_reader = "local"
+screenshot_max_px = 1280
+# Saying "standby" / "go quiet" pauses check-ins this long; 0 = don't pause
+standby_quiet_minutes = 30
+# Hold check-ins while the screen is locked
+skip_when_screen_locked = true
+
+[memory_tidy]
+# Once a day, on-device (0 tokens): clean data/memory.md of placeholders and repeated lines
+enabled = true
+after_hour = 3
+idle_minutes = 45
+use_local_llm = true
+protect_days = 2
+max_removal_fraction = 0.25
+keep_backups = 14
+
+[activity]
+# Remember on this Mac which apps and sites you spend the day on (data/activity/), so check-ins can ask specific questions.
+# Off until you say "start tracking" or set this to true.
+enabled = false
+# This often, the local model looks at the front window (the picture is deleted right away)
+interval_minutes = 5
+# Older days are deleted
+keep_days = 14
+# More apps to record only as "Private", e.g. ["Signal", "Messages"]. Password managers always are.
+private_apps = []

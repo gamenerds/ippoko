@@ -1,0 +1,214 @@
+# Ippoko
+
+An always-on, natural-conversation macOS voice assistant and ADHD accountability partner powered by on-device Apple Silicon inference (**MLX Qwen3-VL**, **MLX Whisper**, **Kokoro Neural TTS**) with optional **T3 Code** escalation for background coding tasks.
+
+## Requirements
+
+- **macOS 14 (Sonoma) or newer** on **Apple Silicon** (M1/M2/M3/M4)
+- **RAM:** 16 GB+ unified memory recommended (8 GB works with the 4B base model; larger chat models run alongside the 4B utility worker)
+- **Disk:** ~3.9 GB for base assets (Kokoro TTS + Whisper STT + Qwen3-VL 4B), plus the size of any separate conversational model you choose
+- **Tools:** [uv](https://docs.astral.sh/uv/) (manages Python 3.12 automatically) and Xcode Command Line Tools (`xcode-select --install`, for Swift 6 to build `native/Ippoko.app`)
+- **Optional:** [T3 Code](https://github.com/pingdotgg/t3code) CLI (`~/.t3/bin/t3`) only if you want background coding workers or cloud Voice Hub mode (`routing.hub_backend = "cloud"`). Everyday voice chat runs 100% locally by default.
+
+## Quickstart
+
+1. **Clone and install Python dependencies:**
+
+   ```bash
+   git clone https://github.com/gamenerds/ippoko.git
+   cd ippoko
+   uv sync
+   ```
+
+2. **Run first-time setup:**
+
+   ```bash
+   uv run ippoko setup
+   ```
+
+   `ippoko setup` creates `config.toml` from `config.example.toml`, checks which base models are already cached on your Mac (Kokoro TTS ~0.34 GB, MLX Whisper ~0.48 GB, Qwen3-VL 4B ~3.1 GB), lets you pick a conversational MLX model with total disk usage shown up front, downloads only what is missing, and optionally builds `native/Ippoko.app`.
+
+3. **Start Ippoko:**
+
+   - **Recommended — native macOS menu bar app (hardware echo cancellation, floating orb, global hotkeys, auto-start on login):**
+
+     ```bash
+     uv run ippoko service install --native
+     ```
+
+   - **Or run directly in your terminal:**
+
+     ```bash
+     uv run ippoko run
+     ```
+
+4. **Approve macOS permissions when prompted:**
+   - **Microphone:** required for voice capture.
+   - **Screen Recording:** optional; required only if you keep screen-aware check-ins (`nudges.capture_screens = true`) or enable the local Activity Timeline.
+   - **Automation (Spotify / Apple Music):** optional; used to ignore song lyrics while music plays.
+
+## Local models
+
+Model weights are never committed to this repository. They are cached locally under `models/` (Kokoro) and your Hugging Face cache (`~/.cache/huggingface/hub/`).
+
+The base utility model (`mlx-community/Qwen3-VL-4B-Instruct-4bit`) stays loaded for turn-gating, tool routing, and on-device screenshot reading. You can use it for chat as well (0 extra GB) or select a separate conversational model via `ippoko setup`, **Settings → AI Model → Local Voice Model**, or `local_llm.model` in `config.toml`:
+
+| Model | Hugging Face Repo | Vision | Model Size | Est. RAM |
+|---|---|---|---|---|
+| Qwen3-VL 4B *(base / default)* | `mlx-community/Qwen3-VL-4B-Instruct-4bit` | Yes | ~3.1 GB (included in base) | ~5 GB |
+| Qwen3-VL 8B | `mlx-community/Qwen3-VL-8B-Instruct-4bit` | Yes | ~5.8 GB | ~8 GB (+4B util) |
+| Llama 3.1 8B | `mlx-community/Llama-3.1-8B-Instruct-4bit` | Via 4B util | ~4.5 GB | ~7 GB (+4B util) |
+| Qwen3 14B | `mlx-community/Qwen3-14B-4bit` | Via 4B util | ~8.3 GB | ~10 GB (+4B util) |
+| Mistral Small 3.2 24B | `mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit` | Yes | ~13.3 GB | ~15 GB (+4B util) |
+| Qwen3 30B-A3B MoE | `mlx-community/Qwen3-30B-A3B-4bit` | Via 4B util | ~17.2 GB | ~19 GB (+4B util) |
+
+Any compatible Hugging Face MLX repo ID can also be set directly in `config.toml` under `[local_llm] model = "..."`.
+
+## Highlights
+
+- **Natural always-on conversation (`mode = "always_on"`):**
+  - No wake word or stop phrase required (also supports `"session"` and `"wake_word"` modes via the menu bar or `uv run ippoko mode session`).
+  - Local **Qwen3-VL 4B** evaluates every pause on-device (0 cloud tokens): `WAIT` on unfinished thoughts, `BACKCHANNEL` with instant pre-cached Kokoro clips (`"Right..."`, `"Go on."`) during long thoughts, `IGNORE` on music lyrics and ambient chatter, and `SEND` when your thought finishes.
+- **Model-directed listening control:**
+  - Every Voice Hub reply returns structured `listen_mode` (`conversation`, `extended_think`, `confirm`, `standby`), `session_timeout_sec`, `pause_tolerance_sec`, and `checkin_phrase`.
+  - Barge-in interrupts playback the moment you speak (automatically enabled on headphones/AirPods and whenever hardware AEC is active).
+- **Music awareness (`src/ippoko/music.py`):**
+  - Reads live macOS Now Playing from Spotify, Apple Music, `nowplaying-cli`, and browser tabs so song lyrics are ignored and Ippoko can drop an occasional 1-sentence comment on a new track.
+- **Renameable + expressive voices (`src/ippoko/tts.py`):**
+  - Ships with **Dopa** as the default assistant and wake word (chosen for reliable Whisper wake detection), and can be renamed to anything (`uv run ippoko rename Mika --personality cozy_pal --voice cozy`).
+  - Built-in Kokoro voice presets and blends (`ippoko`, `anime`, `anime_warm`, `anime_soft`, `cozy`, `playful`, `bro`).
+- **3-tier routing & optional T3 Code build workers:**
+  - Tier 0 local fast-path (0 tokens), Tier 1 local Voice Hub (or optional low-reasoning cloud hub), Tier 2 async high-reasoning T3 Code build workers watched by `ThreadWatcher`.
+
+## Quick commands
+
+```bash
+# First-run wizard (config, base assets, chat model, native app)
+uv run ippoko setup
+
+# Rename and pick a personality + voice
+uv run ippoko rename Nova --personality cozy_pal --voice cozy
+uv run ippoko voices
+uv run ippoko voice cozy --preview
+
+# Switch listening mode anytime
+uv run ippoko mode always_on
+uv run ippoko mode session
+uv run ippoko mode wake_word
+
+# Dry-run the local turn-gate, Now Playing, router, threads, and stats
+uv run ippoko gate "The first thing is" --in-session
+uv run ippoko gate "Under the bridge downtown is where I drew some blood" --music "Red Hot Chili Peppers - Under the Bridge"
+uv run ippoko music
+uv run ippoko route "in my-web-app, fix the hero spacing"
+uv run ippoko threads --refresh
+uv run ippoko stats
+
+# Manage the macOS LaunchAgent
+uv run ippoko service install --native
+uv run ippoko service status
+uv run ippoko service uninstall
+```
+
+## Voice settings (on-device, 0 cloud tokens)
+
+Say a settings change and Ippoko applies it locally (`src/ippoko/voice_settings.py`): a command grammar handles common phrases immediately, and the local Qwen3-VL 4B parses looser phrasing. Changes apply live and persist to `config.toml`.
+
+| Say | Changes |
+|---|---|
+| “switch model to Claude Opus / Sonnet / GPT / Gemini” | Cloud T3 Code model (fresh Voice Hub thread) |
+| “switch voice to cozy”, “can you sound like a guy”, “different voice” | Voice preset |
+| “switch mode to wake word / session / always on” | Listening mode |
+| “turn the volume up”, “increase volume 25%”, “double the volume”, “set volume to 60” | Mac output volume |
+| “talk faster / slower”, “talk at normal speed” | Speech speed |
+| “set (build) reasoning to high” | Chat or build reasoning level |
+| “switch personality to cozy pal”, “change your name to Nova” | Persona, name, and wake word |
+| “wake me up at 8 tomorrow”, “get me up at 9:30” | Next-morning wake-up time override |
+| “set my alarm for 6:30 every day”, “from now on wake me at 6” | Everyday wake-up time (`[morning_pester]`) |
+| “turn off backchannels / music comments / check-ins / morning pestering” | Feature toggles |
+| “start tracking”, “pause / stop tracking” | Activity timeline (off by default) |
+| “stop listening”, “mute yourself” | Pause mic until push-to-talk or unmute hotkey |
+
+## Standby (wake word only)
+
+Ippoko enters **standby** only when you ask or imply it (`"go to standby"`, `"go quiet"`, `"I wasn't talking to you"`). In standby the mic listens for the wake word only, even in `always_on` mode.
+
+- User-requested standby is **sticky** (`standby_sticky` in `state.json`): scheduled check-ins still speak and open a follow-up window, then return to standby until you say the wake word, use push-to-talk, or explicitly resume conversation (`"you can listen again"`).
+- Saying goodbye, good night, or stepping away ends the session without locking into standby, and pauses check-ins for `standby_quiet_minutes` (30 by default).
+- Wake candidates are verified with an unprompted second Whisper pass so prompt echo or ambient noise does not false-wake, and logged to `data/wake_log.jsonl` (last 300 entries, git-ignored).
+
+## Daytime accountability nudges
+
+Once you are awake, the daemon checks in every `interval_minutes` (35 by default) during working hours (`src/ippoko/nudges.py`, `[nudges]` in `config.toml`) against open items in `data/goals.md` or your current `data/schedule.json` block.
+
+- **Skips** mid-conversation, while muted, within 10 minutes of your last reply, during `quiet_hours`, while snoozed, during standby quiet pauses, and while the screen is locked.
+- **Screen-aware (`screen_reader = "local"` by default):** before a check-in, Ippoko captures each display and analyzes it on-device with Qwen3-VL 4B. Code editors, terminals, localhost dev servers, documents, and music apps count as work or neutral. Tone escalates only on consecutive non-work checks.
+- **Inspect or test:** `uv run ippoko nudge` shows when the next check-in will fire; `uv run ippoko nudge --now [--local] [--silent]` triggers one.
+
+## Activity timeline (off by default, on-device)
+
+When enabled (`"start tracking"` or `[activity] enabled = true`), Ippoko records a local 5-minute summary (`data/activity/YYYY-MM-DD.jsonl`, `0600` file permissions, `0700` folder, git-ignored) of the front app, window title, and a one-line local vision summary.
+
+- Password managers and any app listed in `activity.private_apps` are recorded only as `"Private"` with no title and no screen look.
+- The timeline is never sent to cloud backends or build workers.
+- Inspect today's log with `uv run ippoko activity`.
+
+## Pronunciation fixes
+
+`src/ippoko/pronounce.py` normalizes clock times, ISO dates, numeric ranges, dashed model names, abbreviations, and custom words (`data/pronunciations.json`, plain respelling or `/IPA/`):
+
+```bash
+uv run ippoko pronounce
+uv run ippoko pronounce add Kyiv "Keev"
+uv run ippoko pronounce test "Back at 9:05, e.g. after your resume" --speak
+uv run ippoko pronounce remove Kyiv
+```
+
+## Memory tidy (daily, on-device)
+
+Once per day during idle hours, `src/ippoko/memory_tidy.py` removes placeholders and exact/subset duplicates from `data/memory.md` locally, queues ambiguous updates in `data/memory_review.md`, and keeps backups in `data/memory_backups/`. Run manually with `uv run ippoko memory-tidy --dry-run`.
+
+## Native macOS app (`native/`)
+
+`native/Ippoko.app` is a Swift companion that owns the microphone, speaker, menu bar UI, floating status orb, and global hotkeys, while spawning `ippoko run --bridge` as its Python brain.
+
+- **Hardware echo cancellation:** `AVAudioEngine` with Apple Voice Processing captures the mic and plays Kokoro TTS + chimes through the same audio unit so Ippoko cancels its own voice on MacBook speakers.
+- **Audio worker isolation:** Core Audio runs in a headless `--audio-worker` subprocess so device or AEC switches replace only the audio worker without restarting the menu bar UI or Python brain.
+- **Local code signing:** `native/build_app.sh` creates a local self-signed identity (`Ippoko Local Code Signing`) in a user-only keychain under `~/Library/Application Support/Ippoko/signing/` (`0700`). Stable code signatures stop macOS from re-prompting for Microphone access after every local rebuild. See [SECURITY.md](SECURITY.md) for details.
+- **Global hotkeys** (rebindable in **Settings**, no Accessibility permission required):
+
+  | Default | Action |
+  |---|---|
+  | `⌥Space` | Talk now / interrupt a reply |
+  | `⌥⇧M` | Mute / unmute |
+  | `⌥⇧N` | Cycle listening mode (Always-On → Session → Wake Word) |
+  | `⌥⇧L` | Toggle listening on/off |
+  | `` ⌥` `` (hold) | Hold to talk (works even when listening is off) |
+
+- **Scriptable triggers** (Shortcuts, Raycast, Stream Deck):
+
+  ```bash
+  osascript -l JavaScript -e 'ObjC.import("Foundation"); $.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately("com.ippoko.toggleListening", $(), $(), true)'
+  ```
+
+  Supported names: `com.ippoko.talk`, `com.ippoko.mute`, `com.ippoko.cycleMode`, `com.ippoko.toggleListening`, `com.ippoko.holdToTalk`, `com.ippoko.holdToTalk.release`, `com.ippoko.openSettings`.
+
+- **Build & UI snapshots:**
+  - Build bundle: `zsh native/build_app.sh`
+  - Render UI snapshots: `native/.build/release/IppokoApp --render-ui /tmp/ippoko-ui`
+  - Logs: `data/logs/launchd.stderr.log` and `data/logs/ippoko.log`
+
+## Development & contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for PR rules and verification standards, and [SECURITY.md](SECURITY.md) for vulnerability reporting and privacy details.
+
+```bash
+uv sync --dev
+uv run ruff check src/ tests/
+uv run pytest
+cd native && swift test
+```
+
+## License
+
+BSD 3-Clause. See [LICENSE](LICENSE).

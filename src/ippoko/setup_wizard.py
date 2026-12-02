@@ -1,0 +1,258 @@
+"""Interactive and scriptable first-run setup: config.toml, base voice assets, conversational model, and native app."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Confirm, Prompt
+from rich.table import Table
+
+from ippoko.config import IppokoConfig, ensure_config_file, update_toml_value
+from ippoko.local_llm import cached_mlx_snapshot
+from ippoko.models import (
+    LOCAL_CATALOG,
+    UTILITY_MODEL,
+    LocalModelChoice,
+    current_local_model,
+    find_local_model,
+    repo_disk_size,
+    resolve_local_model,
+)
+from ippoko.tts import KOKORO_MODEL_URL, KOKORO_VOICES_URL
+
+KOKORO_EST_GB = 0.34
+WHISPER_EST_GB = 0.48
+UTILITY_EST_GB = 3.11
+
+
+@dataclass(frozen=True)
+class AssetStatus:
+    name: str
+    kind: str  # "kokoro" | "hf"
+    target: str  # repo id or "kokoro"
+    est_gb: float
+    cached_bytes: int
+
+    @property
+    def cached(self) -> bool:
+        return self.cached_bytes > 0
+
+    @property
+    def download_gb(self) -> float:
+        return 0.0 if self.cached else self.est_gb
+
+    @property
+    def disk_gb(self) -> float:
+        return round(self.cached_bytes / 1e9, 2) if self.cached else self.est_gb
+
+
+def _kokoro_cached_bytes(config: IppokoConfig) -> int:
+    files = (config.models_dir / "kokoro-v1.0.onnx", config.models_dir / "voices-v1.0.bin")
+    if all(p.is_file() and p.stat().st_size > 0 for p in files):
+        return sum(p.stat().st_size for p in files)
+    return 0
+
+
+def _hf_cached_bytes(repo: str, cache_dir: Path | str | None = None) -> int:
+    if cache_dir is None and cached_mlx_snapshot(repo) is None:
+        return 0
+    return repo_disk_size(repo, cache_dir=cache_dir)
+
+
+def base_assets(config: IppokoConfig, *, cache_dir: Path | str | None = None) -> list[AssetStatus]:
+    stt_repo = config.stt.model
+    return [
+        AssetStatus("Kokoro neural TTS", "kokoro", "kokoro", KOKORO_EST_GB, _kokoro_cached_bytes(config)),
+        AssetStatus(f"MLX Whisper STT ({stt_repo.split('/')[-1]})", "hf", stt_repo, WHISPER_EST_GB, _hf_cached_bytes(stt_repo, cache_dir)),
+        AssetStatus("Qwen3-VL 4B (turn-gate, tools & vision)", "hf", UTILITY_MODEL, UTILITY_EST_GB, _hf_cached_bytes(UTILITY_MODEL, cache_dir)),
+    ]
+
+
+def download_kokoro(config: IppokoConfig) -> None:
+    config.models_dir.mkdir(parents=True, exist_ok=True)
+    for filename, url in (("kokoro-v1.0.onnx", KOKORO_MODEL_URL), ("voices-v1.0.bin", KOKORO_VOICES_URL)):
+        dest = config.models_dir / filename
+        if dest.is_file() and dest.stat().st_size > 0:
+            continue
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        urllib.request.urlretrieve(url, tmp)
+        tmp.replace(dest)
+
+
+def download_hf_repo(repo: str) -> None:
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(repo_id=repo)
+
+
+def _fmt_gb(gb: float) -> str:
+    return f"{gb:.1f} GB" if gb >= 1.0 else f"{gb:.2f} GB"
+
+
+def _resolve_model_arg(query: str) -> LocalModelChoice:
+    if found := find_local_model(query) or resolve_local_model(query):
+        return found
+    return LocalModelChoice(id=query, label=query, engine="mlx", repo=query)
+
+
+def _model_table(
+    base_total_gb: float,
+    base_download_gb: float,
+    current_id: str,
+    cached_sizes: dict[str, int],
+) -> Table:
+    table = Table(title="Conversational Local Models (MLX · Apple Silicon)")
+    for col in ("#", "Model", "Vision", "Est. RAM", "Model Size", "Total Disk (incl. Base)", "Status"):
+        table.add_column(col)
+    for idx, choice in enumerate(LOCAL_CATALOG, start=1):
+        is_base = choice.id == UTILITY_MODEL
+        cached_b = cached_sizes.get(choice.id, 0)
+        extra_disk = 0.0 if is_base else (round(cached_b / 1e9, 2) if cached_b else choice.disk_gb)
+        extra_dl = 0.0 if (is_base or cached_b) else choice.disk_gb
+        total_disk = base_total_gb + extra_disk
+        ram_note = f"~{choice.ram_gb} GB" if is_base else f"~{choice.ram_gb + 4} GB (w/ 4B util)"
+        status_parts = []
+        if choice.id == current_id:
+            status_parts.append("current")
+        if is_base:
+            status_parts.append("included in base")
+        elif cached_b:
+            status_parts.append(f"cached ({_fmt_gb(cached_b / 1e9)})")
+        else:
+            status_parts.append(f"+{_fmt_gb(extra_dl)} download")
+        name = choice.label.split(" (", 1)[0]
+        table.add_row(
+            str(idx),
+            name,
+            "yes" if choice.vision else "via 4B util",
+            ram_note,
+            "0 GB extra" if is_base else _fmt_gb(choice.disk_gb),
+            f"{_fmt_gb(total_disk)} ({_fmt_gb(base_download_gb + extra_dl)} to download)",
+            ", ".join(status_parts),
+        )
+    return table
+
+
+def run_setup(
+    config: IppokoConfig,
+    *,
+    console: Console | None = None,
+    model: str | None = None,
+    yes: bool = False,
+    no_download: bool = False,
+    build_native: bool | None = None,
+    cache_dir: Path | str | None = None,
+    download_kokoro_fn: Callable[[IppokoConfig], None] = download_kokoro,
+    download_hf_fn: Callable[[str], None] = download_hf_repo,
+    build_native_fn: Callable[[Path], int] | None = None,
+    prompt_fn: Callable[..., str] = Prompt.ask,
+    confirm_fn: Callable[..., bool] = Confirm.ask,
+) -> int:
+    out = console or Console()
+    cfg_path, created = ensure_config_file(config)
+    out.print(
+        Panel(
+            f"[bold]Config:[/bold] {cfg_path} ({'created from config.example.toml' if created else 'existing'})\n"
+            f"[bold]Models dir:[/bold] {config.models_dir}\n"
+            f"[bold]Data dir:[/bold] {config.data_dir}",
+            title="Ippoko Setup",
+            border_style="blue",
+        )
+    )
+
+    assets = base_assets(config, cache_dir=cache_dir)
+    base_total_gb = sum(a.disk_gb for a in assets)
+    base_dl_gb = sum(a.download_gb for a in assets)
+
+    base_table = Table(title="Base Assets (Required for Local Voice)")
+    for col in ("Component", "Disk Size", "Status"):
+        base_table.add_column(col)
+    for asset in assets:
+        status = f"[green]cached ({_fmt_gb(asset.disk_gb)})[/green]" if asset.cached else f"[yellow]needs download (~{_fmt_gb(asset.est_gb)})[/yellow]"
+        base_table.add_row(asset.name, _fmt_gb(asset.disk_gb), status)
+    out.print(base_table)
+    out.print(f"[dim]Base footprint: ~{_fmt_gb(base_total_gb)} total (~{_fmt_gb(base_dl_gb)} to download).[/dim]\n")
+
+    cached_sizes = {c.id: _hf_cached_bytes(c.repo, cache_dir) for c in LOCAL_CATALOG}
+    current = current_local_model(config)
+    out.print(_model_table(base_total_gb, base_dl_gb, current.id, cached_sizes))
+
+    if model:
+        chosen = _resolve_model_arg(model.strip())
+    elif yes:
+        chosen = current
+    else:
+        default_idx = next((str(i) for i, c in enumerate(LOCAL_CATALOG, 1) if c.id == current.id), "1")
+        raw = prompt_fn(
+            f"Choose conversational model [1-{len(LOCAL_CATALOG)} or Hugging Face MLX repo ID]",
+            default=default_idx,
+        ).strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(LOCAL_CATALOG):
+            chosen = LOCAL_CATALOG[int(raw) - 1]
+        else:
+            chosen = _resolve_model_arg(raw)
+
+    update_toml_value(cfg_path, "local_llm", "model", chosen.id)
+    config.local_llm.model = chosen.id
+    out.print(f"[green]Selected conversational model:[/green] [bold]{chosen.id}[/bold]")
+
+    needs_chat_dl = chosen.id != UTILITY_MODEL and _hf_cached_bytes(chosen.repo, cache_dir) == 0
+    needs_any_dl = any(not a.cached for a in assets) or needs_chat_dl
+    extra_dl_gb = chosen.disk_gb if needs_chat_dl else 0.0
+    total_dl_gb = base_dl_gb + extra_dl_gb
+
+    if not no_download:
+        dl_label = (
+            f"~{_fmt_gb(total_dl_gb)} + custom model"
+            if (needs_chat_dl and chosen.disk_gb == 0.0)
+            else f"~{_fmt_gb(total_dl_gb)} total"
+        )
+        should_dl = True if (yes or not needs_any_dl) else confirm_fn(
+            f"Download missing models now ({dl_label})?", default=True
+        )
+        if should_dl:
+            for asset in assets:
+                if asset.cached:
+                    continue
+                with out.status(f"Downloading {asset.name}..."):
+                    if asset.kind == "kokoro":
+                        download_kokoro_fn(config)
+                    else:
+                        download_hf_fn(asset.target)
+                out.print(f"[green]Ready:[/green] {asset.name}")
+            if needs_chat_dl:
+                with out.status(f"Downloading {chosen.id}..."):
+                    download_hf_fn(chosen.repo)
+                out.print(f"[green]Ready:[/green] {chosen.id}")
+            if not needs_any_dl:
+                out.print("[green]All selected models are already cached on this Mac.[/green]")
+
+    app_bin = config.root_dir / "native" / "Ippoko.app" / "Contents" / "MacOS" / "IppokoApp"
+    build_script = config.root_dir / "native" / "build_app.sh"
+    want_build = build_native
+    if want_build is None and build_script.exists() and shutil.which("swift"):
+        want_build = not app_bin.exists() if yes else confirm_fn(
+            "Build native macOS app (native/Ippoko.app with hardware echo cancellation)?", default=not app_bin.exists()
+        )
+    if want_build and build_script.exists():
+        runner = build_native_fn or (lambda root: subprocess.run(["zsh", str(root / "native" / "build_app.sh")], check=False).returncode)
+        rc = runner(config.root_dir)
+        if rc != 0:
+            out.print("[red]Native build failed; you can retry later with `zsh native/build_app.sh`.[/red]")
+            return 1
+
+    out.print(
+        "\n[bold green]Setup complete.[/bold green]\n"
+        "Next steps:\n"
+        "  • Start in your terminal:      [cyan]uv run ippoko run[/cyan]\n"
+        "  • Install macOS menu bar app:  [cyan]uv run ippoko service install --native[/cyan]\n"
+        "  • Rename or pick a voice:      [cyan]uv run ippoko rename Nova --voice cozy[/cyan]"
+    )
+    return 0

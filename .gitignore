@@ -1,0 +1,72 @@
+# Python virtualenvs, bytecode, caches, and packaging
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Secrets, API keys, and environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.crt
+secrets.*
+*credentials*.json
+
+# macOS and editor artifacts
+.DS_Store
+._*
+.vscode/
+.idea/
+
+# Local personal config (track config.example.toml instead)
+config.toml
+
+# Local audit / scratch notes
+.audit/
+
+# Downloaded local neural models and model weights
+models/
+*.onnx
+*.bin
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.mlmodel
+*.mlpackage/
+*.mlmodelc/
+
+# Logs, audio captures, and screenshot artifacts
+*.log
+*.wav
+*.mp3
+*.m4a
+*.caf
+*.pcm
+*.aiff
+
+# Personal user data, runtime state, logs, and screenshots
+# (goals.md, memory.md, memory_review.md, memory_backups/, context.md,
+# schedule.json, state.json, threads.json, usage.json, wake_log.jsonl,
+# pronunciations.json, reply_schema.json, logs/, screens/, .brain.lock)
+data/*
+!data/*.example.*
+
+# Native Swift app build artifacts
+native/Ippoko.app/
+native/.build/
+native/.swiftpm/
+native/Resources/AppIcon.iconset/

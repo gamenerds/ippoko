@@ -1,0 +1,336 @@
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import tomllib
+from collections.abc import Callable, Iterable
+from dataclasses import field, make_dataclass
+from datetime import datetime, time
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("ippoko.settings")
+
+
+def _default_root() -> Path:
+    env_root = os.environ.get("IPPOKO_HOME")
+    return Path(env_root).expanduser().resolve() if env_root else Path(__file__).resolve().parents[2]
+
+
+_SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
+    "assistant": ("AssistantConfig", dict(name="Dopa", personality="blunt_friend", custom_persona="")),
+    "conversation": ("ConversationConfig", dict(
+        mode="always_on", default_session_timeout_sec=150, checkin_grace_sec=60,
+        standby_reply_window_sec=30, default_pause_tolerance_sec=2.6, max_utterance_seconds=180.0,
+        backchannels_enabled=True, backchannel_min_speech_sec=15.0, backchannel_min_gap_sec=30.0,
+        backchannel_min_pause_sec=3.0, backchannel_volume=0.9, backchannel_pitch_semitones=-1.5,
+        barge_in="auto", use_structured_output=True,
+    )),
+    "local_llm": ("LocalLlmConfig", dict(
+        enabled=True, model="mlx-community/Qwen3-VL-4B-Instruct-4bit", use_for_routing_fallback=True,
+        llama_server_path="", llama_port=8431, llama_ctx_size=12288,
+    )),
+    "music": ("MusicConfig", dict(
+        enabled=True, ignore_lyrics=True, occasional_comments=True, comment_cooldown_minutes=5, comment_chance=0.40,
+    )),
+    "t3": ("T3Config", dict(
+        cli_path="~/.t3/bin/t3", project="~/.t3/scratch", provider="antigravity_gemini", model="gemini-4-neon",
+        chat_thought_level="low", build_thought_level="high", thought_level="", thread_mode="smart",
+        thread_title="Dopa", timeout_seconds=300,
+    )),
+    "routing": ("RoutingConfig", dict(
+        hub_backend="local", async_builds=True, hub_max_turns=25, focus_auto_return_minutes=15, enable_local_fast_path=True,
+        watcher_poll_seconds=15, sleep_start_hour=23, sleep_start_minute=30,
+    )),
+    "audio": ("AudioConfig", dict(
+        input_device="", output_device="", sample_rate=16000, ack_sound="chime", done_sound="tick", cancel_sound="dismiss",
+        thinking_sound="thinking",
+    )),
+    "wake": ("WakeConfig", dict(oww_threshold=0.45, vad_threshold=0.45, detect_bare_ippoko=True, cooldown_seconds=1.8)),
+    "stt": ("SttConfig", dict(
+        fast_model="mlx-community/whisper-small.en-mlx", model="mlx-community/whisper-small.en-mlx",
+        initial_silence_timeout=12.0, stop_phrase="over and out",
+    )),
+    "tts": ("TtsConfig", dict(
+        engine="kokoro", voice_preset="ippoko", kokoro_voice="", kokoro_speed=0.0, macos_voice="Daniel", macos_rate=195,
+    )),
+    "morning_pester": ("MorningPesterConfig", dict(
+        enabled=True, start_hour=7, start_minute=0, end_hour=11, end_minute=30, interval_minutes=5,
+        use_llm=True, escalate_volume=True, min_volume=45, max_volume=80, listen_after_pester=True,
+    )),
+    "checkin": ("CheckinConfig", dict(
+        enabled=True, schedule_reminders=True, use_llm=True, idle_checkin_minutes=60,
+        active_start_hour=8, active_end_hour=22, prevent_idle_sleep=True,
+    )),
+    "nudges": ("NudgeConfig", dict(
+        enabled=True, interval_minutes=35, work_start="09:00", work_end="20:00",
+        days="mon,tue,wed,thu,fri,sat,sun", quiet_hours=[], quiet_after_interaction_minutes=10,
+        not_now_snooze_minutes=20, escalate_after=2, use_llm=True, local_after_unanswered=2,
+        backoff_after_unanswered=4, block_nudges=True, include_frontmost_app=True, standby_quiet_minutes=30,
+        capture_screens=True, screen_reader="local", screenshot_max_px=1280, skip_when_screen_locked=True,
+    )),
+    "memory_tidy": ("MemoryTidyConfig", dict(
+        enabled=True, after_hour=3, idle_minutes=45, use_local_llm=True,
+        protect_days=2, max_removal_fraction=0.25, keep_backups=14,
+    )),
+    "activity": ("ActivityConfig", dict(enabled=False, interval_minutes=5, keep_days=14, private_apps=[])),
+}
+
+_DATA_FILES = {
+    "goals_path": "goals.md", "schedule_path": "schedule.json", "memory_path": "memory.md",
+    "context_path": "context.md", "pronunciations_path": "pronunciations.json",
+    "memory_review_path": "memory_review.md", "memory_backups_dir": "memory_backups",
+    "state_path": "state.json", "screens_dir": "screens", "threads_path": "threads.json",
+    "usage_path": "usage.json", "reply_schema_path": "reply_schema.json", "logs_dir": "logs", "activity_dir": "activity",
+}
+
+
+def _make_section(cls_name: str, defaults: dict[str, Any], ns: dict[str, Any] | None = None) -> type:
+    fields = [
+        (k, list[str], field(default_factory=list)) if isinstance(v, list) else (k, type(v), v)
+        for k, v in defaults.items()
+    ]
+    return make_dataclass(cls_name, fields, namespace=ns)
+
+
+_T3_NS = {
+    "resolved_cli_path": property(lambda self: str(Path(os.environ.get("T3CODE_CLI_PATH") or self.cli_path).expanduser())),
+    "resolved_project": property(
+        lambda self: str(Path(self.project).expanduser()) if self.project.startswith("~") or "/" in self.project or self.project == "." else self.project
+    ),
+}
+
+_SECTION_CLASSES: dict[str, type] = {}
+for _sec, (_cls_name, _defaults) in _SCHEMA.items():
+    _cls = _make_section(_cls_name, _defaults, _T3_NS if _sec == "t3" else None)
+    _SECTION_CLASSES[_sec] = _cls
+    globals()[_cls_name] = _cls
+
+_IPPOKO_NS: dict[str, Any] = {
+    "data_dir": property(lambda self: self.root_dir / "data"),
+    "models_dir": property(lambda self: self.root_dir / "models"),
+    "uses_local_hub": property(lambda self: str(self.routing.hub_backend or "local").strip().lower() != "cloud"),
+    "effective_thread_title": property(
+        lambda self: self.assistant.name.strip() if self.t3.thread_title == "Dopa" and self.assistant.name.strip() else (self.t3.thread_title or self.assistant.name or "Dopa")
+    ),
+    **{attr: property(lambda self, n=fname: self.data_dir / n) for attr, fname in _DATA_FILES.items()},
+}
+
+IppokoConfig: Any = make_dataclass(
+    "IppokoConfig",
+    [
+        ("root_dir", Path, field(default_factory=_default_root)),
+        ("config_file", Path | None, None),
+        ("projects", dict[str, str], field(default_factory=dict)),
+        *[(sec, cls, field(default_factory=cls)) for sec, cls in _SECTION_CLASSES.items()],
+    ],
+    namespace=_IPPOKO_NS,
+)
+
+
+def _sections(config: IppokoConfig) -> dict[str, Any]:
+    return {sec: getattr(config, sec) for sec in _SECTION_CLASSES}
+
+
+def ensure_macos() -> None:
+    if sys.platform != "darwin":
+        raise RuntimeError("Ippoko is macOS (OS X) only.")
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def read_json(path: Path, default: Any) -> Any:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
+def stamp(now: datetime | None = None) -> str:
+    return (now or datetime.now()).isoformat(timespec="seconds")
+
+
+def parse_iso(value: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_hhmm(value: str | None, default: time | None = None) -> time | None:
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(value or ""))
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        return default
+    return time(int(m.group(1)), int(m.group(2)))
+
+
+def fmt_clock(t: time | datetime, *, meridiem: bool = True) -> str:
+    return t.strftime("%I:%M %p" if meridiem else "%I:%M").lstrip("0")
+
+
+def update_toml_value(config_path: Path, section: str, key: str, value: str | bool | int | float) -> None:
+    text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    if isinstance(value, bool):
+        literal = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        literal = repr(value)
+    else:
+        literal = json.dumps(value, ensure_ascii=False)  # a JSON string is also a TOML one, with newlines escaped
+    line = f"{key} = {literal}"
+    m_sec = re.search(rf"(?m)^\[{re.escape(section)}\]\s*$", text)
+    if not m_sec:
+        sep = "\n" if text.endswith("\n") or not text else "\n\n"
+        write_atomic(config_path, f"{text}{sep}[{section}]\n{line}\n")
+        return
+    start = m_sec.end()
+    nxt = re.search(r"(?m)^\[[^\]]+\]\s*$", text[start:])
+    end = start + nxt.start() if nxt else len(text)
+    block = text[start:end]
+    pat = re.compile(rf"(?m)^{re.escape(key)}\s*=\s*.*$")
+    block = pat.sub(lambda _: line, block, count=1) if pat.search(block) else f"\n{line}{block}"
+    write_atomic(config_path, text[:start] + block + text[end:])
+
+
+def ensure_config_file(config: IppokoConfig) -> tuple[Path, bool]:
+    """Ensure `config.toml` exists on disk, seeding it from `config.example.toml` on first run."""
+    path = config.config_file or (config.root_dir / "config.toml")
+    if path.exists():
+        return path, False
+    example = config.root_dir / "config.example.toml"
+    content = example.read_text(encoding="utf-8") if example.exists() else ""
+    write_atomic(path, content)
+    config.config_file = path
+    return path, True
+
+
+def load_config(config_path: str | Path | None = None) -> IppokoConfig:
+    root = _default_root()
+    path = Path(config_path).expanduser().resolve() if config_path else root / "config.toml"
+    cfg = IppokoConfig(root_dir=root, config_file=path)
+    if path.exists():
+        with path.open("rb") as f:
+            raw = tomllib.load(f)
+        for name, section in _sections(cfg).items():
+            for key, value in (raw.get(name) or {}).items():
+                if hasattr(section, key):
+                    setattr(section, key, value)
+        if isinstance(raw.get("projects"), dict):
+            cfg.projects = {str(k).lower().strip(): str(v) for k, v in raw["projects"].items()}
+    for directory in (cfg.data_dir, cfg.models_dir, cfg.logs_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    return cfg
+
+
+Change = tuple[str, str, Any, Any]
+SettingListener = Callable[[list[Change], str], None]
+_lock = threading.RLock()
+
+
+def on_setting_change(config: IppokoConfig, listener: SettingListener) -> None:
+    config.__dict__.setdefault("_setting_listeners", []).append(listener)
+
+
+def _notify(config: IppokoConfig, changes: list[Change], source: str) -> None:
+    for section, key, old, new in changes:
+        log.info("Setting %s.%s: %r -> %r (%s)", section, key, old, new, source or "unknown")
+    for listener in list(config.__dict__.get("_setting_listeners", [])):
+        try:
+            listener(changes, source)
+        except Exception as exc:
+            log.warning("Setting listener failed: %s", exc)
+
+
+def _file_mtime(config: IppokoConfig) -> float | None:
+    try:
+        return config.config_file.stat().st_mtime if config.config_file else None
+    except OSError:
+        return None
+
+
+def _disk_values(config: IppokoConfig) -> dict[tuple[str, str], Any]:
+    on_disk = load_config(config.config_file)
+    return {
+        (name, f.name): getattr(sec, f.name)
+        for name, sec in _sections(on_disk).items()
+        for f in dataclasses.fields(sec)
+    }
+
+
+def _remember_disk(config: IppokoConfig) -> None:
+    if not config.config_file or not config.config_file.exists():
+        return
+    try:
+        config.__dict__["_disk_snapshot"] = _disk_values(config)
+        config.__dict__["_disk_mtime"] = _file_mtime(config)
+    except Exception as exc:
+        log.debug("Could not snapshot config.toml: %s", exc)
+
+
+def set_settings(config: IppokoConfig, changes: Iterable[tuple[str, str, Any]], *, source: str = "") -> bool:
+    applied: list[Change] = []
+    with _lock:
+        sections = _sections(config)
+        for section, key, value in changes:
+            target = sections[section]
+            if not hasattr(target, key):
+                raise AttributeError(f"Unknown setting {section}.{key}")
+            old = getattr(target, key)
+            if old == value:
+                continue
+            setattr(target, key, value)
+            if config.config_file and config.config_file.exists():
+                update_toml_value(config.config_file, section, key, value)
+            applied.append((section, key, old, value))
+        if applied:
+            _remember_disk(config)
+    if applied:
+        _notify(config, applied, source)
+    return bool(applied)
+
+
+def set_setting(config: IppokoConfig, section: str, key: str, value: Any, *, source: str = "") -> bool:
+    return set_settings(config, [(section, key, value)], source=source)
+
+
+def sync_from_disk(config: IppokoConfig, *, source: str = "config.toml edited") -> bool:
+    applied: list[Change] = []
+    with _lock:
+        mtime = _file_mtime(config)
+        if mtime is None:
+            return False
+        if "_disk_snapshot" not in config.__dict__:
+            _remember_disk(config)
+            return False
+        if mtime == config.__dict__.get("_disk_mtime"):
+            return False
+        before = config.__dict__["_disk_snapshot"]
+        try:
+            after = _disk_values(config)
+        except Exception as exc:
+            log.debug("config.toml unreadable right now: %s", exc)
+            return False
+        config.__dict__["_disk_snapshot"], config.__dict__["_disk_mtime"] = after, mtime
+        sections = _sections(config)
+        for (section, key), value in after.items():
+            old = getattr(sections[section], key)
+            if before.get((section, key)) != value and old != value:
+                setattr(sections[section], key, value)
+                applied.append((section, key, old, value))
+    if applied:
+        _notify(config, applied, source)
+    return bool(applied)

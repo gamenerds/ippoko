@@ -1,0 +1,685 @@
+from __future__ import annotations
+
+import contextlib
+import gc
+import logging
+import re
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ippoko.config import IppokoConfig
+from ippoko.llama_server import LlamaServerBackend, is_llama_model_cached
+from ippoko.models import UTILITY_MODEL, LocalModelChoice, current_local_model
+from ippoko.music import NowPlaying, looks_like_music_noise
+from ippoko.screens import SCREEN_READ_PROMPT, parse_screen_reading
+from ippoko.stt import has_resume_listening_evidence
+
+log = logging.getLogger("ippoko.local_llm")
+
+HUB_SLOT, CLASSIFIER_SLOT = 0, 1
+
+
+@dataclass
+class TurnDecision:
+    action: str
+    backchannel: str = "right"
+    reason: str = ""
+
+
+_INCOMPLETE_TAIL_RE = re.compile(
+    r"\b(is|are|was|were|be|been|to|of|for|with|about|into|from|and|but|or|so|because|since|while|if|when|that|which|"
+    r"who|like|um|uh|uhh|umm|well|actually|basically|mean|think|thinking)\s*[,.:;-]*\s*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_END_RE = re.compile(
+    r"\b(?:over\s*(?:and|&|n)?\s*out|over\s+now|that'?s\s+it|that'?s\s+all|go\s+ahead)\s*[.!?]*\s*$", re.IGNORECASE
+)
+_QUESTION_START_RE = re.compile(
+    r"^\s*(?:what|where|when|why|how|who|can\s+you|could\s+you|would\s+you|do\s+you|did\s+you|are\s+you|is\s+there|"
+    r"tell\s+me|check|remind|build|fix|switch|focus)\b",
+    re.IGNORECASE,
+)
+_CONFIRM_REPLY_RE = re.compile(
+    r"^(?:yeah|yep|yes|sure|do\s+it|go\s+ahead|no|nope|nah|cancel|skip|wait)\b", re.IGNORECASE
+)
+
+
+def _fast_heuristic_gate(
+    transcript: str,
+    *,
+    assistant_name: str,
+    in_session: bool,
+    listen_mode: str,
+    pause_sec: float,
+    pause_tolerance_sec: float,
+) -> TurnDecision | None:
+    clean = transcript.strip()
+    if not clean or looks_like_music_noise(clean):
+        return TurnDecision("IGNORE", reason="music/noise artifact")
+    if _EXPLICIT_END_RE.search(clean):
+        return TurnDecision("SEND", reason="explicit end phrase")
+    words = clean.split()
+    if in_session and listen_mode == "confirm" and len(words) <= 4 and _CONFIRM_REPLY_RE.match(clean):
+        return TurnDecision("SEND", reason="short confirmation reply")
+    if _INCOMPLETE_TAIL_RE.search(clean) and pause_sec < max(pause_tolerance_sec * 2.2, 6.0):
+        return TurnDecision("WAIT", reason="incomplete trailing clause")
+    addressed = assistant_name.lower() in clean.lower()
+    if len(words) <= 2 and pause_sec < pause_tolerance_sec and not addressed and not clean.endswith("?"):
+        return TurnDecision("WAIT", reason="brief fragment, waiting for continuation")
+    return None
+
+
+AWAKE_JUDGE_PROMPT = """The assistant is waking the user up in the morning. Read what the user said (speech recognition, may be garbled) and judge whether they have actually gotten up.
+
+Reply with exactly one word:
+up     they clearly say they are out of bed / up / at their desk / showered / dressed
+bed    they say they are still in bed, not up yet, or want to sleep more
+none   anything else: greetings like "good morning", chatting, questions, or unclear
+
+Examples:
+good morning -> none
+good morning Mika, I'm up -> up
+I'm out of bed -> up
+okay okay I'm at my desk now -> up
+I'm not up, I just said good morning -> bed
+I'm still in bed -> bed
+five more minutes -> bed
+sorry, sick morning -> none
+I did not say that I'm up -> bed"""
+
+
+STANDBY_JUDGE_PROMPT = """You guard a voice assistant's "standby" mode (mic closed until its name is said). Standby is ONLY allowed when the user asked for it or implied it.
+Read what the user just said to the assistant (speech recognition, may be garbled) and decide.
+
+Reply with exactly one word:
+quiet   the user asks or implies the assistant should go quiet / stop listening / leave them alone, or says they are talking to someone else (a call, a person in the room, "that wasn't for you")
+talk    anything else, including: answering a check-in, saying they are about to do a task, stepping away for a walk or errand, thanks, goodbye, good night, unclear or out-of-character text
+
+Examples:
+go quiet for a bit -> quiet
+I'm on a call right now -> quiet
+hold on, I'm talking to my mom -> quiet
+leave me alone for a while, I need to focus -> quiet
+that wasn't for you -> quiet
+it's not raining anymore -> talk
+okay I'll walk the dog now -> talk
+the résumé, opening it now -> talk
+thanks Mika -> talk
+good night -> talk
+I'm going to play a game for a bit -> talk"""
+
+
+RESUME_JUDGE_PROMPT = """A voice assistant is in "standby": its mic stays closed until its name is said, because the user asked it to go quiet. Standby lasts across scheduled check-ins, wake-word turns, and the short follow-up windows after it speaks. The user just said something. Decide whether the user is explicitly telling it to leave standby and keep listening without its name.
+
+Reply with exactly one word:
+resume  the user directly tells the assistant to leave standby: go back to conversation, keep listening, listen again, hear me again, stay on, or be always-on / always-listening (even if they also ask a question)
+stay    anything else, including: talking about standby or how it behaves, complaints, questions, tasks or requests, answering a check-in, status updates ("I'm up", "I'm working"), thanks, goodbye, talking to someone else, background chatter, unclear or garbled text
+
+When unsure, reply stay.
+
+Examples:
+go back to conversation mode -> resume
+okay you can keep listening now -> resume
+I'm off the call, you can listen again -> resume
+I'm off the call so you can hear me again, what's next? -> resume
+stop the standby thing -> resume
+go back to always listening -> resume
+the résumé, opening it now -> stay
+yeah I'm working on it -> stay
+I'm up -> stay
+and we have to start with the question -> stay
+tell me a new joke that's really good -> stay
+even though you're in standby, after you answer me you don't just go directly off -> stay
+why do you keep going into standby -> stay
+not now -> stay
+what time is it -> stay
+thanks Mika -> stay"""
+
+BUILD_INTENT_PROMPT = """You decide whether a voice assistant should start a coding job. Read what the user just said (speech recognition, may be garbled) and the assistant's previous line.
+
+The key question: is the user telling THE ASSISTANT to do coding work now?
+Reply "build" ONLY when the user asks or tells the assistant ("you", "can you", or a command like "fix X", "build me Y") to write, fix, build, change or debug code or software. Also "build" when the assistant's previous line offered to fix or build something and the user accepts ("yes", "sure", "do it", "go ahead").
+Reply "chat" for everything else, including:
+- the user talking about what THEY are doing, did or will do ("I'm building", "I'm implementing", "I'm refactoring", "I'm going to write code", "working on the site", "deploying later"), even with coding words
+- status updates and answers to check-ins
+- complaints or questions about the assistant's behaviour
+- words meant for someone else, or instructions the user is dictating to another agent or window
+- plans, schedules, routines, reminders, chat, questions, explanations
+- "yes" when the previous line was not an offer to build or fix code
+If unsure, reply "chat".
+
+If "build" and one of the listed projects is the target, reply build|<project>. Use ippoko for anything about the assistant itself (its name is given): audio, mic, speech, alarm, check-ins, routing, threads, daemon, menubar.
+
+Examples:
+Assistant: How's the website going? / User: I'm resuming building the website and comparing design implementations -> chat
+User: I'm building my website right now -> chat
+User: I'm implementing the checkout flow and refactoring the API -> chat
+User: okay, I'm going to write some code now -> chat
+User: working on the daemon, deploying it later -> chat
+User: in the other window I'm telling Claude: refactor the auth module -> chat
+User: why did you start that thread, I never asked -> chat
+User: why do you keep starting threads when I talk about my work? -> chat
+User: help me build a morning routine -> chat
+User: fix the bug in Ippoko where the mic cuts me off -> build|ippoko
+User: you have to fix it, you keep starting threads when I talk about my work -> build|ippoko
+User: in web app, change the hero spacing -> build|web app
+User: write me a script that renames my photos -> build
+Assistant: Want me to spin up a build to fix the alarm volume? / User: yes -> build|ippoko
+Assistant: Want me to spin up a build to fix the alarm volume? / User: no, later -> chat
+Assistant: Did you drink water? / User: yes -> chat"""
+
+
+TURN_GATE_PROMPT = """You are the turn-taking gate for voice assistant {name}. Classify the live mic transcript as ONE word:
+IGNORE: song lyrics, TV, garbled noise, or chatter NOT directed at {name} (likely when music plays, the room is noisy, or in_session=false).
+WAIT: mid-sentence, trailing thought, or pause_sec < pause_tolerance_sec on a multi-part remark.
+BACKCHANNEL: long story paused midway (ONLY if backchannels_allowed=true).
+SEND: complete question, command, or answer to {name}.
+
+in_session=true, pause=1.5 "The first thing is" -> WAIT
+in_session=true, pause=1.8 "What's on my schedule today?" -> SEND
+in_session=false, music playing "Under the bridge downtown is where I drew some blood" -> IGNORE
+in_session=true, noisy "Often sizeMI Pow Sang Kas rated" -> IGNORE
+in_session=false, music playing "Hey {name}, remind me to call Mom at three" -> SEND
+speech_sec=11, backchannels_allowed=true "I've been putting off the landing page all week because" -> BACKCHANNEL
+
+Reply with ONLY one word."""
+
+_MUSIC_VIBES = {
+    "cute_anime": "cute, upbeat, playfully teasing anime best friend",
+    "cozy_pal": "warm, cozy, chill best friend",
+    "blunt_friend": "sharp, warm, slightly cheeky best friend",
+}
+
+
+def build_intent_user_prompt(
+    text: str, project_names: list[str], last_assistant_line: str = "", assistant_name: str = ""
+) -> str:
+    lines = [f"Projects: {', '.join(project_names[:12]) or '(none)'}"]
+    if assistant_name.strip():
+        lines.append(f"Assistant's name: {assistant_name.strip()}")
+    if last_assistant_line.strip():
+        lines.append(f"Assistant: {last_assistant_line.strip()[:240]}")
+    lines.append(f"User: {text.strip()}")
+    return "\n".join(lines)
+
+
+def parse_build_intent(raw: str) -> tuple[str, str]:
+    answer = raw.strip().strip("`'\"").strip()
+    if not re.match(r"build\b", answer, re.IGNORECASE):
+        return "low", ""
+    proj_hint = ""
+    if "|" in answer:
+        candidate = answer.split("|", 1)[1].splitlines()[0].strip().strip("`'\". ")
+        if candidate and candidate.lower() not in ("none", "scratch", "no project", "unknown"):
+            proj_hint = candidate
+    return "high", proj_hint
+
+
+_MISTRAL_FALLBACK_CHAT_TEMPLATE = (
+    "{{ bos_token }}"
+    "{%- set sys = messages[0]['content'] if messages and messages[0]['role'] == 'system' else '' -%}"
+    "{%- set msgs = messages[1:] if sys else messages -%}"
+    "{%- for m in msgs -%}"
+    "{%- if m['role'] == 'user' -%}[INST] {{ (sys + '\\n\\n' + m['content']) if (loop.first and sys) else m['content'] }} [/INST]"
+    "{%- elif m['role'] == 'assistant' -%}{{ m['content'] }}{{ eos_token }}"
+    "{%- endif -%}{%- endfor -%}"
+)
+
+
+def cached_mlx_snapshot(repo: str) -> Path | None:
+    """Return the local snapshot directory for an MLX repo if completely cached locally."""
+    local = Path(repo)
+    if local.is_dir():
+        return local
+    try:
+        from mlx_vlm.utils import get_model_path
+
+        return get_model_path(repo, local_files_only=True)
+    except Exception:
+        return None
+
+
+def is_local_model_cached(choice: LocalModelChoice) -> bool:
+    if choice.engine == "llama_cpp":
+        return is_llama_model_cached(choice)
+    return cached_mlx_snapshot(choice.repo) is not None
+
+
+class LocalBrain:
+    """
+    Two models. The utility model (`_util_*`, always `UTILITY_MODEL`) takes CLASSIFIER_SLOT requests: turn-taking, routing,
+    tool planning and screenshots. The chat model the user picked takes the rest. Each covers for the other when it could
+    not load, and they share one copy of the weights when the user picked the utility model.
+    """
+
+    def __init__(self, config: IppokoConfig) -> None:
+        self.config = config
+        self._lock = threading.Lock()
+        self._llama_idle = threading.Condition()
+        self._llama_requests = 0
+        self._model = None
+        self._processor = None
+        self._tokenizer = None
+        self._llama: LlamaServerBackend | None = None
+        self._load_failed = False
+        self._prompt_states: dict[str, object] = {}
+        self._util_model = None
+        self._util_processor = None
+        self._util_tokenizer = None
+        self._util_prompt_states: dict[str, object] = {}
+
+    @property
+    def _loaded(self) -> bool:
+        return self._model is not None or self._llama is not None
+
+    def _on_llama(self, slot: int | None) -> bool:
+        return self._llama is not None and (slot != CLASSIFIER_SLOT or self._util_model is None)
+
+    @contextlib.contextmanager
+    def _in_use(self, slot: int | None = CLASSIFIER_SLOT) -> Iterator[bool]:
+        """Keep the loaded models alive for one request; yields False when nothing is loaded.
+
+        MLX requests hold `_lock`. llama-server requests release it so both slots run at once; closing waits for them.
+        """
+        with self._lock:
+            if not self._on_llama(slot):
+                yield self._loaded
+                return
+            with self._llama_idle:
+                self._llama_requests += 1
+        try:
+            yield True
+        finally:
+            with self._llama_idle:
+                self._llama_requests -= 1
+                self._llama_idle.notify_all()
+
+    def warmup(self, *, on_phase: Callable[[str], None] | None = None) -> bool:
+        if not self.config.local_llm.enabled or self._load_failed:
+            return False
+        if self._loaded:
+            return True
+        with self._lock:
+            return self._load_unlocked(on_phase=on_phase) or self._loaded
+
+    def _load_unlocked(self, *, on_phase: Callable[[str], None] | None = None) -> bool:
+        """Load what is missing; True when the chosen chat model is the one that answers."""
+        if not self.config.local_llm.enabled or self._load_failed:
+            return False
+        if self._loaded:
+            return True
+        choice = current_local_model(self.config)
+        shared = choice.id == UTILITY_MODEL
+        if self._util_model is None:
+            try:
+                self._load_utility_unlocked(on_phase=on_phase if shared else None)
+            except Exception as exc:
+                self._close_utility_unlocked()
+                log.warning("Could not load the utility model %s (%s).", UTILITY_MODEL, exc)
+        if not shared:
+            try:
+                self._load_chat_unlocked(choice, on_phase=on_phase)
+                log.info("Local model ready (%s)", choice.label)
+                return True
+            except Exception as exc:
+                self._close_chat_unlocked()
+                log.warning("Could not load local model %s (%s).", choice.label, exc)
+        if self._util_model is None:
+            log.warning("No local model loaded; falling back to heuristics.")
+            self._load_failed = True
+            return False
+        self._model, self._processor, self._tokenizer = self._util_model, self._util_processor, self._util_tokenizer
+        log.info("Local model ready (%s answers chat and tools)", UTILITY_MODEL)
+        return shared
+
+    def _load_utility_unlocked(self, *, on_phase: Callable[[str], None] | None = None) -> None:
+        self._util_model, self._util_processor, self._util_tokenizer = self._load_mlx(UTILITY_MODEL, on_phase=on_phase)
+        self._warm_classifiers_unlocked()
+
+    def _load_chat_unlocked(self, choice: LocalModelChoice, *, on_phase: Callable[[str], None] | None = None) -> None:
+        if choice.engine == "llama_cpp":
+            backend = LlamaServerBackend(self.config, choice)
+            backend.start(on_phase=on_phase)
+            self._llama = backend
+        else:
+            self._model, self._processor, self._tokenizer = self._load_mlx(choice.repo, on_phase=on_phase)
+        self._chat_unlocked([{"role": "user", "content": "Reply OK."}], max_tokens=2, temperature=0.0)
+        if self._util_model is None and self._llama is None:
+            self._warm_classifiers_unlocked()
+
+    def _load_mlx(self, repo: str, *, on_phase: Callable[[str], None] | None = None) -> tuple[Any, Any, Any]:
+        from mlx_vlm import load
+        from mlx_vlm.utils import get_model_path
+
+        model_path = cached_mlx_snapshot(repo)
+        if model_path is None:
+            log.info("Downloading local MLX model (%s)...", repo)
+            if on_phase is not None:
+                on_phase("downloading")
+            model_path = get_model_path(repo)
+        log.info("Loading local MLX model (%s)...", repo)
+        if on_phase is not None:
+            on_phase("warming")
+        model, processor = load(str(model_path))
+        tokenizer = getattr(processor, "tokenizer", processor)
+        if not getattr(tokenizer, "chat_template", None):
+            tokenizer.chat_template = _MISTRAL_FALLBACK_CHAT_TEMPLATE
+        return model, processor, tokenizer
+
+    def _warm_classifiers_unlocked(self) -> None:
+        from ippoko.voice_settings import MODEL_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT
+        from ippoko.wake_schedule import WAKE_REQUEST_PROMPT
+
+        for system_prompt in (MODEL_REQUEST_PROMPT, WAKE_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT, BUILD_INTENT_PROMPT):
+            self._generate_unlocked(system_prompt, "hi", max_tokens=1, cache_prefix=True)
+
+    def _close_chat_unlocked(self) -> None:
+        with self._llama_idle:
+            self._llama_idle.wait_for(lambda: self._llama_requests == 0)
+        llama, self._llama = self._llama, None
+        if llama is not None:
+            llama.stop()
+        if self._model is None:
+            return
+        self._model = self._processor = self._tokenizer = None
+        self._prompt_states.clear()
+        self._free_mlx_memory()
+
+    def _close_utility_unlocked(self) -> None:
+        if self._util_model is None:
+            return
+        self._util_model = self._util_processor = self._util_tokenizer = None
+        self._util_prompt_states.clear()
+        self._free_mlx_memory()
+
+    @staticmethod
+    def _free_mlx_memory() -> None:
+        import mlx.core as mx
+
+        gc.collect()
+        mx.clear_cache()
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_chat_unlocked()
+            self._close_utility_unlocked()
+
+    def reload(self, *, on_phase: Callable[[str], None] | None = None) -> bool:
+        """Swap the chat model for the configured one; False when it could not load (the utility model then chats)."""
+        with self._lock:
+            self._close_chat_unlocked()
+            self._load_failed = False
+            return self._load_unlocked(on_phase=on_phase)
+
+    def _generate_unlocked(
+        self, system_prompt: str, user_prompt: str, *, max_tokens: int = 24, cache_prefix: bool = False
+    ) -> str:
+        return self._chat_unlocked(
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            max_tokens=max_tokens,
+            temperature=0.0,
+            cache_key=system_prompt if cache_prefix else None,
+            slot=CLASSIFIER_SLOT,
+        )
+
+    def _ask(self, system_prompt: str, user_prompt: str, *, max_tokens: int, cache_prefix: bool = True) -> str | None:
+        if not self.warmup():
+            return None
+        with self._in_use() as ready:
+            if not ready:
+                return None
+            return self._generate_unlocked(system_prompt, user_prompt, max_tokens=max_tokens, cache_prefix=cache_prefix)
+
+    def _chat_unlocked(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 384,
+        temperature: float = 0.2,
+        repetition_penalty: float | None = None,
+        json_object: bool = False,
+        cache_key: str | None = None,
+        images: list[str] | None = None,
+        slot: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> str:
+        if self._on_llama(slot):
+            return self._llama.chat(
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                repetition_penalty=repetition_penalty,
+                json_object=json_object,
+                images=images,
+                slot=slot,
+                reasoning_effort=reasoning_effort,
+            )
+        from mlx_vlm import generate
+        from mlx_vlm.generate.common import PromptCacheState
+
+        if self._util_model is not None and (slot == CLASSIFIER_SLOT or self._model is None):
+            model, processor, tokenizer = self._util_model, self._util_processor, self._util_tokenizer
+            prompt_states = self._util_prompt_states
+        else:
+            model, processor, tokenizer = self._model, self._processor, self._tokenizer
+            prompt_states = self._prompt_states
+        assert model is not None and processor is not None and tokenizer is not None
+        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        if json_object:
+            prompt += "{"
+        kwargs: dict[str, Any] = {}
+        if cache_key and not images:
+            kwargs["prompt_cache_state"] = prompt_states.setdefault(cache_key, PromptCacheState())
+        if images:
+            kwargs["image"] = images
+        if repetition_penalty is not None:
+            kwargs.update(repetition_penalty=repetition_penalty, repetition_context_size=512)
+        text = generate(model, processor, prompt, max_tokens=max_tokens, temperature=temperature, **kwargs).text.strip()
+        if json_object and not text.startswith("{"):
+            text = "{" + text
+        return text
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 384,
+        temperature: float = 0.2,
+        repetition_penalty: float | None = None,
+        json_object: bool = False,
+        cache_key: str | None = None,
+        images: list[str] | None = None,
+        slot: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> str | None:
+        if not self.warmup():
+            return None
+        with self._in_use(slot) as ready:
+            if not ready:
+                return None
+            return self._chat_unlocked(
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                repetition_penalty=repetition_penalty,
+                json_object=json_object,
+                cache_key=cache_key,
+                images=images,
+                slot=slot,
+                reasoning_effort=reasoning_effort,
+            )
+
+    def plan_actions(self, system_prompt: str, user_prompt: str) -> str | None:
+        # Not `json_object`: it starts the answer with "{", and Qwen then invents an action instead of closing an empty "{}".
+        return self.chat(
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            max_tokens=200,
+            temperature=0.0,
+            cache_key=system_prompt,
+            slot=CLASSIFIER_SLOT,
+        )
+
+    def _judge(self, system_prompt: str, text: str, yes: str, no: str) -> bool | None:
+        raw = self._ask(system_prompt, text.strip(), max_tokens=3) if text.strip() else None
+        token = re.sub(r"[^a-z]", "", (raw or "").lower())
+        return True if token.startswith(yes) else False if token.startswith(no) else None
+
+    def read_screen(self, image_path: Path) -> tuple[str, str]:
+        if not self.warmup():
+            return "", ""
+        try:
+            with self._in_use() as ready:
+                out = self._read_screen_unlocked(str(image_path)) if ready else ""
+        except Exception as exc:
+            log.warning("Local model couldn't read %s: %s", image_path.name, exc)
+            return "", ""
+        return parse_screen_reading(out)
+
+    def _read_screen_unlocked(self, image: str) -> str:
+        content: Any = SCREEN_READ_PROMPT  # llama-server takes the image separately
+        if not self._on_llama(CLASSIFIER_SLOT):
+            if self._util_model is None and not current_local_model(self.config).vision:
+                return ""
+            content = [{"type": "image"}, {"type": "text", "text": SCREEN_READ_PROMPT}]
+        return self._chat_unlocked(
+            [{"role": "user", "content": content}], max_tokens=70, temperature=0.0, images=[image], slot=CLASSIFIER_SLOT
+        )
+
+    def evaluate_turn(
+        self,
+        transcript: str,
+        *,
+        assistant_name: str,
+        in_session: bool,
+        listen_mode: str = "conversation",
+        last_assistant_line: str = "",
+        speech_sec: float = 0.0,
+        pause_sec: float = 1.0,
+        pause_tolerance_sec: float = 2.6,
+        now_playing: NowPlaying | None = None,
+        backchannels_allowed: bool = True,
+        noisy_environment: bool = False,
+    ) -> TurnDecision:
+        fast = _fast_heuristic_gate(
+            transcript,
+            assistant_name=assistant_name,
+            in_session=in_session,
+            listen_mode=listen_mode,
+            pause_sec=pause_sec,
+            pause_tolerance_sec=pause_tolerance_sec,
+        )
+        if fast is not None:
+            return fast
+
+        def by_pause(send_reason: str, wait_reason: str) -> TurnDecision:
+            if pause_sec >= pause_tolerance_sec:
+                return TurnDecision("SEND", reason=send_reason)
+            return TurnDecision("WAIT", reason=wait_reason)
+
+        if not self.warmup():
+            return by_pause("heuristic pause timeout", "heuristic waiting")
+        music_playing = bool(now_playing and now_playing.playing)
+        addressed = assistant_name.lower() in transcript.lower()
+        music_ctx = (
+            f"Currently playing music on Mac: {now_playing.label} (via {now_playing.app})."
+            if music_playing and now_playing.label
+            else "No music detected playing."
+        )
+        env_ctx = (
+            "Noisy environment detected (cafe/public room background chatter) — ignore nearby strangers or garbled mic noise."
+            if noisy_environment
+            else "Quiet environment."
+        )
+        user_prompt = (
+            f"in_session={str(in_session).lower()}, listen_mode={listen_mode}, addressed_by_name={str(addressed).lower()}, "
+            f"noisy_environment={str(noisy_environment).lower()}, speech_sec={speech_sec:.1f}, pause_sec={pause_sec:.1f}, "
+            f"pause_tolerance_sec={pause_tolerance_sec:.1f}, backchannels_allowed={str(backchannels_allowed).lower()}\n"
+            f"{music_ctx}\n{env_ctx}\nlast_assistant_line: {last_assistant_line[:160] or '(none)'}\ntranscript: {transcript}"
+        )
+        with self._in_use() as ready:
+            if not ready:
+                return by_pause("local model reloading", "local model reloading")
+            raw = self._generate_unlocked(TURN_GATE_PROMPT.format(name=assistant_name), user_prompt, max_tokens=6)
+        token = re.sub(r"[^A-Z]", "", raw.upper())
+        clean = transcript.strip()
+        words = clean.split()
+
+        if token.startswith("IGNORE"):
+            if addressed:
+                return by_pause("addressed by name override", "addressed by name override")
+            if in_session and not music_playing and not noisy_environment:
+                reason = "in-session reply (gate said IGNORE, no music playing)"
+                return by_pause(reason, reason)
+            return TurnDecision("IGNORE", reason="local_llm: background/music")
+        if token.startswith("BACKCHANNEL") and backchannels_allowed:
+            return TurnDecision(
+                "BACKCHANNEL",
+                backchannel="go_on" if speech_sec >= 30.0 else "right",
+                reason="local_llm: brain-dump backchannel",
+            )
+        if token.startswith(("BACKCHANNEL", "WAIT")):
+            backchannel = token.startswith("BACKCHANNEL")
+            if pause_sec >= max(pause_tolerance_sec * 2.5, 6.5) and (len(words) >= 3 or in_session):
+                if not (in_session or addressed):
+                    return TurnDecision("IGNORE", reason="unaddressed ambient talk, never judged complete")
+                return TurnDecision(
+                    "SEND", reason="extended silence flush" + (" after backchannel-wait" if backchannel else "")
+                )
+            return TurnDecision(
+                "WAIT",
+                reason="local_llm: backchannel suppressed -> wait" if backchannel else "local_llm: mid-thought pause",
+            )
+        if token.startswith("SEND"):
+            crisp = clean.endswith("?") or (len(words) <= 10 and (addressed or bool(_QUESTION_START_RE.search(clean))))
+            if listen_mode == "confirm":
+                required_pause = 0.85
+            else:
+                required_pause = max(1.5, pause_tolerance_sec * 0.6) if crisp else pause_tolerance_sec
+            if pause_sec < required_pause:
+                return TurnDecision("WAIT", reason=f"holding for full pause ({pause_sec:.1f}s/{required_pause:.1f}s)")
+            return TurnDecision("SEND", reason="local_llm: complete turn")
+        return by_pause(f"fallback send ({raw!r})", f"fallback wait ({raw!r})")
+
+    def judge_awake(self, text: str) -> bool | None:
+        return self._judge(AWAKE_JUDGE_PROMPT, text, "up", "bed")
+
+    def judge_standby_request(self, text: str) -> bool | None:
+        return self._judge(STANDBY_JUDGE_PROMPT, text, "quiet", "talk")
+
+    def judge_resume_request(self, text: str) -> bool | None:
+        if not has_resume_listening_evidence(text):
+            return False
+        return self._judge(RESUME_JUDGE_PROMPT, text, "resume", "stay")
+
+    def judge_memory_pair(self, older: str, newer: str) -> str:
+        from ippoko.memory_tidy import MEMORY_PAIR_PROMPT
+
+        if not older.strip() or not newer.strip():
+            return ""
+        return self._ask(MEMORY_PAIR_PROMPT, f"A: {older.strip()}\nB: {newer.strip()}", max_tokens=3) or ""
+
+    def classify_setting(self, system_prompt: str, text: str, *, max_tokens: int = 12) -> str:
+        return self._ask(system_prompt, text, max_tokens=max_tokens) or ""
+
+    def classify_route(self, text: str, project_names: list[str], *, last_assistant_line: str = "") -> tuple[str, str]:
+        if not text.strip() or not self.config.local_llm.use_for_routing_fallback:
+            return "low", ""
+        user_prompt = build_intent_user_prompt(text, project_names, last_assistant_line, self.config.assistant.name)
+        return parse_build_intent(self._ask(BUILD_INTENT_PROMPT, user_prompt, max_tokens=8) or "")
+
+    def generate_music_comment(self, now_playing: NowPlaying, *, assistant_name: str, personality: str) -> str:
+        if not now_playing.label:
+            return ""
+        sys_prompt = (
+            f"You are {assistant_name}, a {_MUSIC_VIBES.get(personality, 'warm, witty best friend')}. "
+            "The user just put on a song while working. Drop ONE super short, casual, natural 1-sentence remark "
+            "(under 14 words, no emojis, no quotes, no hashtags) like: "
+            "'Never a bad day for some Red Hot Chili Peppers, huh?' or 'Ooh, solid focus vibes right here.'"
+        )
+        raw = self._ask(sys_prompt, f"Now playing: {now_playing.label}", max_tokens=28, cache_prefix=False)
+        if raw is None:
+            return f"Never a bad day for some {now_playing.artist}, huh?" if now_playing.artist else ""
+        return raw.strip().strip('"').strip("'").splitlines()[0].strip()[:140]
