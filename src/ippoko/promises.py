@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta
 
 from ippoko.config import IppokoConfig, fmt_clock, parse_hhmm, parse_iso, stamp
 from ippoko.memory import IppokoState, MemoryStore
-from ippoko.nudges import should_nudge
+from ippoko.nudges import is_work_time, next_work_time, should_nudge
 from ippoko.wake_schedule import LATEST, _spoken_numbers, _time_was_said, ask_local, first_line, wake_pending, wake_window
 
 log = logging.getLogger("ippoko.promises")
@@ -109,6 +109,22 @@ def honor_reply_promises(
     return until
 
 
+def _checkins_off_note(config: IppokoConfig, state: IppokoState, now: datetime) -> str:
+    if not (config.nudges.enabled and config.checkin.enabled) or is_work_time(config, now):
+        return ""
+    holds = (parse_iso(ts) for ts in (state.snoozed_until, state.nudge_snoozed_until, state.standby_quiet_until))
+    resume = next_work_time(config, max([now, *(h for h in holds if h)]))
+    start, end = parse_hhmm(config.nudges.work_start, time(9, 0)), parse_hhmm(config.nudges.work_end, time(20, 0))
+    note = f"automatic check-ins are off right now because they only run {fmt_clock(start)} to {fmt_clock(end)}"
+    if config.nudges.quiet_hours:
+        note += f", except quiet hours {', '.join(map(str, config.nudges.quiet_hours))}"
+    if resume is None:
+        return note
+    days = (resume.date() - now.date()).days
+    day = {0: "today", 1: "tomorrow"}.get(days, f"{resume:%A}")
+    return f"{note}; they resume {day} at {fmt_clock(resume)}"
+
+
 def describe_proactive_schedule(config: IppokoConfig, state: IppokoState, now: datetime) -> str:
     part = ""
     today = now.date()
@@ -132,6 +148,7 @@ def describe_proactive_schedule(config: IppokoConfig, state: IppokoState, now: d
         due = should_nudge(config, state, now).due_at
         if due is not None and now < due <= now + timedelta(hours=3):
             part = f"next automatic check-in around {fmt_clock(due)}"
+    part = "; ".join(p for p in (part, _checkins_off_note(config, state, now)) if p)
     if not part:
         return ""
     return f"[Daemon schedule (runs on its own): {part}. If you promise a break or a time, set `quiet_until` so it holds until then.]"

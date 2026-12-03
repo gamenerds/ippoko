@@ -40,6 +40,16 @@ def is_work_time(config: IppokoConfig, now: datetime) -> bool:
     return in_hours and not in_quiet_hours(config, now)
 
 
+def next_work_time(config: IppokoConfig, after: datetime) -> datetime | None:
+    """The first moment from `after` on, within a week, when check-ins may run."""
+    if is_work_time(config, after):
+        return after
+    ends = [str(spec).split("-")[-1] for spec in config.nudges.quiet_hours or []]
+    edges = {dt_time(0, 0), parse_hhmm(config.nudges.work_start, dt_time(9, 0)), *(parse_hhmm(e, dt_time(0, 0)) for e in ends)}
+    starts = (datetime.combine(after.date() + timedelta(days=d), t) for d in range(8) for t in sorted(edges))
+    return next((at for at in starts if at > after and is_work_time(config, at)), None)
+
+
 _PLACEHOLDER = re.compile(r"^\(.*\)$|Tell Ippoko|Confirm your top", re.IGNORECASE)
 _LONG_TERM_HEADING = re.compile(r"long[- ]term|north star|\bwhy\b|mission", re.IGNORECASE)
 _WHY_HEADING = re.compile(r"\bwhy\b", re.IGNORECASE)

@@ -6,7 +6,7 @@ from datetime import datetime
 
 import pytest
 
-from helpers import FakeBrain
+from helpers import FakeBrain, at
 from ippoko.memory import MemoryStore
 from ippoko.nudges import should_nudge
 from ippoko.promises import describe_proactive_schedule, honor_reply_promises, interpret_hold_answer, resolve_hold_time
@@ -119,5 +119,44 @@ def test_describe_schedule_tells_the_hub_about_the_alarm(morning_env) -> None:
     assert "held until 7:00 AM" in describe_proactive_schedule(cfg, memory.load_state(), MORNING)
     with memory.edit_state() as s:
         s.awake_confirmed_date = "2026-11-30"
-    # Awake, outside work hours (09:00-20:00 by default) -> nothing to say
-    assert describe_proactive_schedule(cfg, memory.load_state(), MORNING) == ""
+    # Awake, before work hours (09:00-20:00 by default)
+    assert "resume today at 9:00 AM" in describe_proactive_schedule(cfg, memory.load_state(), MORNING)
+
+
+def _awake_note(env, now: datetime) -> str:
+    cfg, memory, _ = env
+    with memory.edit_state() as s:
+        s.awake_confirmed_date = now.date().isoformat()
+    return describe_proactive_schedule(cfg, memory.load_state(), now)
+
+
+def test_after_hours_the_hub_knows_why_there_are_no_check_ins(morning_env) -> None:
+    """The real 2026-12-02 bug: asked at 11:44 PM why it hadn't checked in, the hub had no idea."""
+    line = _awake_note(morning_env, at(23, 44))
+    assert "9:00 AM to 8:00 PM" in line and "resume tomorrow at 9:00 AM" in line
+    assert "accountability check-in" not in line.lower(), "the local hub would take the turn for a check-in"
+
+
+def test_after_midnight_the_note_has_both_the_alarm_and_the_check_ins(morning_env) -> None:
+    cfg, memory, _ = morning_env
+    line = describe_proactive_schedule(cfg, memory.load_state(), at(0, 30))
+    assert "alarm starts at 6:30 AM" in line and "resume today at 9:00 AM" in line
+
+
+def test_check_in_resume_time_respects_days_quiet_hours_and_holds(morning_env) -> None:
+    cfg, memory, _ = morning_env
+    cfg.nudges.quiet_hours = ["12:30-13:15"]
+    assert "resume today at 1:15 PM" in _awake_note(morning_env, at(12, 45))
+    cfg.nudges.days = "mon,thu"
+    assert "resume Thursday at 9:00 AM" in _awake_note(morning_env, at(21))
+    cfg.nudges.days = "mon,tue"
+    with memory.edit_state() as s:
+        s.nudge_snoozed_until = at(10, 30, days=1).isoformat()
+    assert "resume tomorrow at 10:30 AM" in _awake_note(morning_env, at(21))
+
+
+def test_no_resume_note_during_work_hours_or_with_check_ins_off(morning_env) -> None:
+    cfg, _, _ = morning_env
+    assert "resume" not in _awake_note(morning_env, at(14))
+    cfg.checkin.enabled = False
+    assert _awake_note(morning_env, at(23, 44)) == ""
