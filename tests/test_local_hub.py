@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
 import ippoko.daemon as daemon_mod
 from helpers import NO_AUDIO, FakeBrain, say_turn, wait_for
 from ippoko.config import IppokoConfig, load_config
-from ippoko.local_hub import LocalVoiceHub, apply_file_updates, build_local_hub_system_prompt, parse_hub_json
-from ippoko.local_llm import LocalBrain
+from ippoko.local_hub import LocalVoiceHub, apply_file_updates, build_local_hub_system_prompt, parse_hub_json, speakable
+from ippoko.local_llm import HUB_SLOT, LocalBrain
 from ippoko.memory import MemoryStore
 from ippoko.pronounce import Pronouncer
 from ippoko.registry import ThreadRegistry, TrackedThread
@@ -280,6 +281,9 @@ def test_hub_samples_away_from_repeat_loops(tmp_path: Path) -> None:
     cfg = IppokoConfig(root_dir=tmp_path)
     cfg.assistant.personality = "cute_anime"
     assert "catchphrase" in build_local_hub_system_prompt(cfg)
+    cfg.t3.provider, cfg.t3.model = "claudeAgent", "claude-opus-5-5"
+    prompt = build_local_hub_system_prompt(cfg)
+    assert "You run on Qwen3-VL 4B, local" in prompt and "Builds run on Claude Opus 5.5, not you" in prompt
 
     brain = FakeChatBrain([])
     LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain).send("hey", now=NOW)
@@ -402,7 +406,7 @@ def test_system_prompt_is_short_and_keeps_every_key_and_rule(tmp_path: Path, mon
     for personality in ("blunt_friend", "cute_anime", "cozy_pal"):
         cfg.assistant.personality = personality
         prompt = build_local_hub_system_prompt(cfg)
-        assert len(prompt) <= 2650, (personality, len(prompt))
+        assert len(prompt) <= 2700, (personality, len(prompt))
     for needle in (
         "speak", "listen_mode", "session_timeout_sec", "pause_tolerance_sec", "checkin_phrase", "awake_confirmed",
         "quiet_until", "screen_activity", "escalate_build", "file_updates", "Never reuse", "catchphrase", "web app",
@@ -533,3 +537,33 @@ def test_context_header_mentions_wake_pesters_only_until_the_user_is_up(tmp_path
     mem.confirm_awake(NOW)
     header = mem.build_context_header(NOW)
     assert "Awake confirmed today: yes" in header and "Wake pesters" not in header
+
+
+@pytest.mark.parametrize(
+    ("raw", "said"),
+    [  # shapes real models produced
+        ('{volume:"down", "speak":"Okay.\n\nQuieter now.","listen_mode":"conversation"}[TOOL_CALLS]\n</s>\n[TOOL_CALLS]', "Okay.\n\nQuieter now."),
+        ('{"speak": "Here you go.” }', "Here you go."),
+        ('{"speak": "Want more?” }  \n{"listen_mode": "conversation"}', "Want more?"),
+        ('{"speak": "Hi..." *soft tone* "...again?",\n"listen_mode": "confirm"\n}\n\n*leans in*', 'Hi..." *soft tone* "...again?'),
+        ('{"speak": "Cut off at the token lim', "Cut off at the token lim"),
+        ('Just plain words. {"listen_mode": "conversation"}', "Just plain words."),
+        ('{"speak": "Sure. {\\"listen_mode\\": \\"standby\\"}", "listen_mode": "conversation"}', "Sure."),
+        ('Plain words.</s>[INST] next', "Plain words."),
+        ('{"listen_mode": "conversation"}', "Sorry, I lost my train of thought. Say that again?"),
+        ("Just plain words.", "Just plain words."),
+    ],
+)
+def test_broken_json_is_never_spoken(tmp_path: Path, raw: str, said: str) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    brain = MagicMock()
+    brain.chat.side_effect = lambda _messages, **kw: raw if kw.get("slot") == HUB_SLOT else "still not json"
+    brain.plan_actions.return_value = "{}"
+    hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
+    assert hub.send("hello").reply == said
+
+
+def test_speakable_keeps_ordinary_text() -> None:
+    for text in ("Volume: up a bit!", 'She said "speak up", so I did.', "Use {braces} freely."):
+        assert speakable(text) == text

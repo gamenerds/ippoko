@@ -19,7 +19,7 @@ import pytest
 import ippoko.daemon as daemon_mod
 import ippoko.native_host as native_host_mod
 from helpers import FakeBrain, feed, frame, make_daemon, say_turn, synth_phrase, wait_for
-from ippoko.audio import is_virtual_device, select_input_device
+from ippoko.audio import is_virtual_device, play_sound, select_input_device
 from ippoko.bridge import NativeBridge, get_active_bridge
 from ippoko.config import IppokoConfig, load_config, on_setting_change, update_toml_value
 from ippoko.daemon import DaemonState
@@ -298,11 +298,18 @@ def test_native_bridge_protocol() -> None:
     while b"\n" not in buf:
         buf += ctrl_conn.recv(65536)
     msg = json.loads(buf.split(b"\n", 1)[0])
-    assert msg["type"] == "play_pcm" and msg["sample_rate"] == 24000
+    assert msg["type"] == "play_pcm" and msg["sample_rate"] == 24000 and msg["speech"] is True
     assert np.allclose(np.frombuffer(base64.b64decode(msg["b64_f32"]), dtype="<f4"), clip)
     assert not done.wait(0.2), "play() returned before playback_done"
     send(ctrl_conn, {"type": "playback_done", "id": msg["id"]})
     assert done.wait(3), "play() never unblocked"
+
+    # A chime is marked so the avatar doesn't mouth it
+    threading.Thread(target=play_sound, args=("chime",), daemon=True).start()
+    buf = b""
+    while b"\n" not in buf:
+        buf += ctrl_conn.recv(1 << 20)
+    assert json.loads(buf.split(b"\n", 1)[0])["speech"] is False
 
     # Kokoro TTS routes through the bridge: one play_pcm per sentence, speak() waits for the last one
     tts = SpeechSynthesizer(IppokoConfig(root_dir=short))

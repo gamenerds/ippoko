@@ -671,7 +671,7 @@ def test_ui_push_is_event_driven_and_never_repeats(daemon_env) -> None:
 
 
 @pytest.mark.parametrize(
-    ("act", "heard"), [("trigger_manual_listen", ("finish this thought", "user_sent")), ("cancel_listening", ("", "user_cancelled"))]
+    ("act", "heard"), [("trigger_manual_listen", ("finish this thought", "user_sent")), ("cancel_turn", ("", "user_cancelled"))]
 )
 def test_orb_click_sends_and_right_click_cancels_what_it_is_hearing(daemon_env, act: str, heard: tuple[str, str]) -> None:
     """Clicking the orb on "Hearing you..." sends what it heard so far; right-click drops it as if nothing was said."""
@@ -763,6 +763,7 @@ def test_standby_respects_local_gate_ignore_even_during_quiet_lull(daemon_env) -
 def test_standby_reply_window_caps_timeout_when_noisy(daemon_env) -> None:
     d = daemon_env.d
     d.set_mode("wake_word", source="test")
+    d.config.conversation.standby_reply_window_sec = 30
     d._noise_floor = AmbientNoiseFloor()
     for _ in range(100):
         d._noise_floor.observe(0.011)

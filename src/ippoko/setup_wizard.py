@@ -17,14 +17,15 @@ from rich.table import Table
 from ippoko.config import IppokoConfig, ensure_config_file, update_toml_value
 from ippoko.local_llm import cached_mlx_snapshot
 from ippoko.models import (
-    LOCAL_CATALOG,
     UTILITY_MODEL,
     LocalModelChoice,
     current_local_model,
     find_local_model,
+    local_catalog,
     repo_disk_size,
     resolve_local_model,
 )
+from ippoko.smart_turn import SMART_TURN_EST_GB, download_smart_turn_model, smart_turn_model_path
 from ippoko.tts import KOKORO_MODEL_URL, KOKORO_VOICES_URL
 
 KOKORO_EST_GB = 0.34
@@ -35,8 +36,8 @@ UTILITY_EST_GB = 3.11
 @dataclass(frozen=True)
 class AssetStatus:
     name: str
-    kind: str  # "kokoro" | "hf"
-    target: str  # repo id or "kokoro"
+    kind: str  # "kokoro" | "smart_turn" | "hf"
+    target: str  # repo id, "kokoro", or "smart_turn"
     est_gb: float
     cached_bytes: int
 
@@ -60,6 +61,11 @@ def _kokoro_cached_bytes(config: IppokoConfig) -> int:
     return 0
 
 
+def _smart_turn_cached_bytes(config: IppokoConfig) -> int:
+    path = smart_turn_model_path(config)
+    return path.stat().st_size if path.is_file() and path.stat().st_size > 0 else 0
+
+
 def _hf_cached_bytes(repo: str, cache_dir: Path | str | None = None) -> int:
     if cache_dir is None and cached_mlx_snapshot(repo) is None:
         return 0
@@ -68,11 +74,24 @@ def _hf_cached_bytes(repo: str, cache_dir: Path | str | None = None) -> int:
 
 def base_assets(config: IppokoConfig, *, cache_dir: Path | str | None = None) -> list[AssetStatus]:
     stt_repo = config.stt.model
-    return [
+    assets = [
         AssetStatus("Kokoro neural TTS", "kokoro", "kokoro", KOKORO_EST_GB, _kokoro_cached_bytes(config)),
+    ]
+    if config.smart_turn.enabled:
+        assets.append(
+            AssetStatus(
+                "Smart Turn v3 (acoustic turn-end)",
+                "smart_turn",
+                "smart_turn",
+                SMART_TURN_EST_GB,
+                _smart_turn_cached_bytes(config),
+            )
+        )
+    assets.extend([
         AssetStatus(f"MLX Whisper STT ({stt_repo.split('/')[-1]})", "hf", stt_repo, WHISPER_EST_GB, _hf_cached_bytes(stt_repo, cache_dir)),
         AssetStatus("Qwen3-VL 4B (turn-gate, tools & vision)", "hf", UTILITY_MODEL, UTILITY_EST_GB, _hf_cached_bytes(UTILITY_MODEL, cache_dir)),
-    ]
+    ])
+    return assets
 
 
 def download_kokoro(config: IppokoConfig) -> None:
@@ -84,6 +103,10 @@ def download_kokoro(config: IppokoConfig) -> None:
         tmp = dest.with_suffix(dest.suffix + ".part")
         urllib.request.urlretrieve(url, tmp)
         tmp.replace(dest)
+
+
+def download_smart_turn(config: IppokoConfig) -> None:
+    download_smart_turn_model(smart_turn_model_path(config))
 
 
 def download_hf_repo(repo: str) -> None:
@@ -103,6 +126,7 @@ def _resolve_model_arg(query: str) -> LocalModelChoice:
 
 
 def _model_table(
+    choices: tuple[LocalModelChoice, ...],
     base_total_gb: float,
     base_download_gb: float,
     current_id: str,
@@ -111,13 +135,13 @@ def _model_table(
     table = Table(title="Conversational Local Models (MLX · Apple Silicon)")
     for col in ("#", "Model", "Vision", "Est. RAM", "Model Size", "Total Disk (incl. Base)", "Status"):
         table.add_column(col)
-    for idx, choice in enumerate(LOCAL_CATALOG, start=1):
+    for idx, choice in enumerate(choices, start=1):
         is_base = choice.id == UTILITY_MODEL
         cached_b = cached_sizes.get(choice.id, 0)
         extra_disk = 0.0 if is_base else (round(cached_b / 1e9, 2) if cached_b else choice.disk_gb)
         extra_dl = 0.0 if (is_base or cached_b) else choice.disk_gb
         total_disk = base_total_gb + extra_disk
-        ram_note = f"~{choice.ram_gb} GB" if is_base else f"~{choice.ram_gb + 4} GB (w/ 4B util)"
+        ram_note = f"~{choice.ram_gb} GB" if is_base else f"~{choice.ram_gb + 4} GB (w/ 4B util)" if choice.ram_gb else "unknown"
         status_parts = []
         if choice.id == current_id:
             status_parts.append("current")
@@ -126,14 +150,14 @@ def _model_table(
         elif cached_b:
             status_parts.append(f"cached ({_fmt_gb(cached_b / 1e9)})")
         else:
-            status_parts.append(f"+{_fmt_gb(extra_dl)} download")
-        name = choice.label.split(" (", 1)[0]
+            status_parts.append(f"+{_fmt_gb(extra_dl)} download" if extra_dl else "not downloaded")
+        name = choice.label
         table.add_row(
             str(idx),
             name,
-            "yes" if choice.vision else "via 4B util",
+            "unknown" if not choice.ram_gb else "yes" if choice.vision else "via 4B util",
             ram_note,
-            "0 GB extra" if is_base else _fmt_gb(choice.disk_gb),
+            "0 GB extra" if is_base else _fmt_gb(extra_disk) if extra_disk else "unknown",
             f"{_fmt_gb(total_disk)} ({_fmt_gb(base_download_gb + extra_dl)} to download)",
             ", ".join(status_parts),
         )
@@ -150,6 +174,7 @@ def run_setup(
     build_native: bool | None = None,
     cache_dir: Path | str | None = None,
     download_kokoro_fn: Callable[[IppokoConfig], None] = download_kokoro,
+    download_smart_turn_fn: Callable[[IppokoConfig], None] = download_smart_turn,
     download_hf_fn: Callable[[str], None] = download_hf_repo,
     build_native_fn: Callable[[Path], int] | None = None,
     prompt_fn: Callable[..., str] = Prompt.ask,
@@ -180,22 +205,23 @@ def run_setup(
     out.print(base_table)
     out.print(f"[dim]Base footprint: ~{_fmt_gb(base_total_gb)} total (~{_fmt_gb(base_dl_gb)} to download).[/dim]\n")
 
-    cached_sizes = {c.id: _hf_cached_bytes(c.repo, cache_dir) for c in LOCAL_CATALOG}
+    choices = local_catalog(config)
+    cached_sizes = {c.id: _hf_cached_bytes(c.repo, cache_dir) for c in choices}
     current = current_local_model(config)
-    out.print(_model_table(base_total_gb, base_dl_gb, current.id, cached_sizes))
+    out.print(_model_table(choices, base_total_gb, base_dl_gb, current.id, cached_sizes))
 
     if model:
         chosen = _resolve_model_arg(model.strip())
     elif yes:
         chosen = current
     else:
-        default_idx = next((str(i) for i, c in enumerate(LOCAL_CATALOG, 1) if c.id == current.id), "1")
+        default_idx = next((str(i) for i, c in enumerate(choices, 1) if c.id == current.id), "1")
         raw = prompt_fn(
-            f"Choose conversational model [1-{len(LOCAL_CATALOG)} or Hugging Face MLX repo ID]",
+            f"Choose conversational model [1-{len(choices)} or Hugging Face MLX repo ID]",
             default=default_idx,
         ).strip()
-        if raw.isdigit() and 1 <= int(raw) <= len(LOCAL_CATALOG):
-            chosen = LOCAL_CATALOG[int(raw) - 1]
+        if raw.isdigit() and 1 <= int(raw) <= len(choices):
+            chosen = choices[int(raw) - 1]
         else:
             chosen = _resolve_model_arg(raw)
 
@@ -224,6 +250,8 @@ def run_setup(
                 with out.status(f"Downloading {asset.name}..."):
                     if asset.kind == "kokoro":
                         download_kokoro_fn(config)
+                    elif asset.kind == "smart_turn":
+                        download_smart_turn_fn(config)
                     else:
                         download_hf_fn(asset.target)
                 out.print(f"[green]Ready:[/green] {asset.name}")

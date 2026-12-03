@@ -10,9 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ippoko.cancel import check_cancelled, is_cancellable, stop_generation_when_cancelled
 from ippoko.config import IppokoConfig
 from ippoko.llama_server import LlamaServerBackend, is_llama_model_cached
-from ippoko.models import UTILITY_MODEL, LocalModelChoice, current_local_model
+from ippoko.models import UTILITY_MODEL, LocalModelChoice, current_local_model, is_complete_mlx_snapshot
 from ippoko.music import NowPlaying, looks_like_music_noise
 from ippoko.screens import SCREEN_READ_PROMPT, parse_screen_reading
 from ippoko.stt import has_resume_listening_evidence
@@ -55,6 +56,7 @@ def _fast_heuristic_gate(
     listen_mode: str,
     pause_sec: float,
     pause_tolerance_sec: float,
+    smart_turn_complete: bool = False,
 ) -> TurnDecision | None:
     clean = transcript.strip()
     if not clean or looks_like_music_noise(clean):
@@ -67,7 +69,13 @@ def _fast_heuristic_gate(
     if _INCOMPLETE_TAIL_RE.search(clean) and pause_sec < max(pause_tolerance_sec * 2.2, 6.0):
         return TurnDecision("WAIT", reason="incomplete trailing clause")
     addressed = assistant_name.lower() in clean.lower()
-    if len(words) <= 2 and pause_sec < pause_tolerance_sec and not addressed and not clean.endswith("?"):
+    if (
+        len(words) <= 2
+        and pause_sec < pause_tolerance_sec
+        and not addressed
+        and not clean.endswith("?")
+        and not (smart_turn_complete and in_session)
+    ):
         return TurnDecision("WAIT", reason="brief fragment, waiting for continuation")
     return None
 
@@ -174,15 +182,19 @@ Assistant: Did you drink water? / User: yes -> chat"""
 
 TURN_GATE_PROMPT = """You are the turn-taking gate for voice assistant {name}. Classify the live mic transcript as ONE word:
 IGNORE: song lyrics, TV, garbled noise, or chatter NOT directed at {name} (likely when music plays, the room is noisy, or in_session=false).
-WAIT: mid-sentence, trailing thought, or pause_sec < pause_tolerance_sec on a multi-part remark.
+WAIT: the last sentence is cut off before it ends, or trails off.
 BACKCHANNEL: long story paused midway (ONLY if backchannels_allowed=true).
-SEND: complete question, command, or answer to {name}.
+SEND: the last sentence is finished: a question, command, statement, or reply to {name}. The caller handles pause length.
 
-in_session=true, pause=1.5 "The first thing is" -> WAIT
-in_session=true, pause=1.8 "What's on my schedule today?" -> SEND
+in_session=true "The first thing is" -> WAIT
+in_session=true "I was going to call her but I" -> WAIT
+in_session=true "What's on my schedule today?" -> SEND
+in_session=true "I finished the laundry and now I'm making lunch." -> SEND
+in_session=true "Yeah, that sounds nice." -> SEND
 in_session=false, music playing "Under the bridge downtown is where I drew some blood" -> IGNORE
 in_session=true, noisy "Often sizeMI Pow Sang Kas rated" -> IGNORE
-in_session=false, music playing "Hey {name}, remind me to call Mom at three" -> SEND
+in_session=false, music playing "Hey {name}, remind me to call Mom at three." -> SEND
+in_session=false, music playing "{name}, what time is it?" -> SEND
 speech_sec=11, backchannels_allowed=true "I've been putting off the landing page all week because" -> BACKCHANNEL
 
 Reply with ONLY one word."""
@@ -237,9 +249,10 @@ def cached_mlx_snapshot(repo: str) -> Path | None:
     try:
         from mlx_vlm.utils import get_model_path
 
-        return get_model_path(repo, local_files_only=True)
+        path = get_model_path(repo, local_files_only=True)
     except Exception:
         return None
+    return path if is_complete_mlx_snapshot(path) else None
 
 
 def is_local_model_cached(choice: LocalModelChoice) -> bool:
@@ -265,6 +278,7 @@ class LocalBrain:
         self._tokenizer = None
         self._llama: LlamaServerBackend | None = None
         self._load_failed = False
+        self.downloading = ""  # the repo being downloaded right now
         self._prompt_states: dict[str, object] = {}
         self._util_model = None
         self._util_processor = None
@@ -359,7 +373,11 @@ class LocalBrain:
             log.info("Downloading local MLX model (%s)...", repo)
             if on_phase is not None:
                 on_phase("downloading")
-            model_path = get_model_path(repo)
+            self.downloading = repo
+            try:
+                model_path = get_model_path(repo)
+            finally:
+                self.downloading = ""
         log.info("Loading local MLX model (%s)...", repo)
         if on_phase is not None:
             on_phase("warming")
@@ -446,6 +464,7 @@ class LocalBrain:
         slot: int | None = None,
         reasoning_effort: str | None = None,
     ) -> str:
+        check_cancelled()
         if self._on_llama(slot):
             return self._llama.chat(
                 messages,
@@ -477,7 +496,15 @@ class LocalBrain:
             kwargs["image"] = images
         if repetition_penalty is not None:
             kwargs.update(repetition_penalty=repetition_penalty, repetition_context_size=512)
-        text = generate(model, processor, prompt, max_tokens=max_tokens, temperature=temperature, **kwargs).text.strip()
+        if is_cancellable():
+            kwargs["logits_processors"] = [stop_generation_when_cancelled]
+        try:
+            text = generate(model, processor, prompt, max_tokens=max_tokens, temperature=temperature, **kwargs).text.strip()
+        except BaseException:
+            # Stopped midway (cancelled, or out of GPU memory), the KV cache no longer matches the tokens recorded for it.
+            if cache_key:
+                prompt_states.pop(cache_key, None)
+            raise
         if json_object and not text.startswith("{"):
             text = "{" + text
         return text
@@ -562,6 +589,8 @@ class LocalBrain:
         now_playing: NowPlaying | None = None,
         backchannels_allowed: bool = True,
         noisy_environment: bool = False,
+        standby: bool = False,
+        smart_turn_complete: bool = False,
     ) -> TurnDecision:
         fast = _fast_heuristic_gate(
             transcript,
@@ -570,6 +599,7 @@ class LocalBrain:
             listen_mode=listen_mode,
             pause_sec=pause_sec,
             pause_tolerance_sec=pause_tolerance_sec,
+            smart_turn_complete=smart_turn_complete,
         )
         if fast is not None:
             return fast
@@ -583,19 +613,21 @@ class LocalBrain:
             return by_pause("heuristic pause timeout", "heuristic waiting")
         music_playing = bool(now_playing and now_playing.playing)
         addressed = assistant_name.lower() in transcript.lower()
+        # The background only matters for IGNORE, which hearing the name rules out; then the model just judges "finished or not".
+        background = not addressed
         music_ctx = (
             f"Currently playing music on Mac: {now_playing.label} (via {now_playing.app})."
-            if music_playing and now_playing.label
+            if background and music_playing and now_playing.label
             else "No music detected playing."
         )
         env_ctx = (
             "Noisy environment detected (cafe/public room background chatter) — ignore nearby strangers or garbled mic noise."
-            if noisy_environment
+            if background and noisy_environment
             else "Quiet environment."
         )
         user_prompt = (
             f"in_session={str(in_session).lower()}, listen_mode={listen_mode}, addressed_by_name={str(addressed).lower()}, "
-            f"noisy_environment={str(noisy_environment).lower()}, speech_sec={speech_sec:.1f}, pause_sec={pause_sec:.1f}, "
+            f"noisy_environment={str(background and noisy_environment).lower()}, speech_sec={speech_sec:.1f}, pause_sec={pause_sec:.1f}, "
             f"pause_tolerance_sec={pause_tolerance_sec:.1f}, backchannels_allowed={str(backchannels_allowed).lower()}\n"
             f"{music_ctx}\n{env_ctx}\nlast_assistant_line: {last_assistant_line[:160] or '(none)'}\ntranscript: {transcript}"
         )
@@ -610,7 +642,7 @@ class LocalBrain:
         if token.startswith("IGNORE"):
             if addressed:
                 return by_pause("addressed by name override", "addressed by name override")
-            if in_session and not music_playing and not noisy_environment:
+            if in_session and not music_playing and not noisy_environment and not standby:
                 reason = "in-session reply (gate said IGNORE, no music playing)"
                 return by_pause(reason, reason)
             return TurnDecision("IGNORE", reason="local_llm: background/music")
@@ -633,6 +665,8 @@ class LocalBrain:
                 reason="local_llm: backchannel suppressed -> wait" if backchannel else "local_llm: mid-thought pause",
             )
         if token.startswith("SEND"):
+            if smart_turn_complete:
+                return TurnDecision("SEND", reason="local_llm+smart_turn: complete turn")
             crisp = clean.endswith("?") or (len(words) <= 10 and (addressed or bool(_QUESTION_START_RE.search(clean))))
             if listen_mode == "confirm":
                 required_pause = 0.85

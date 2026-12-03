@@ -1,0 +1,50 @@
+{
+  "characters": [
+    {
+      "id": "shino",
+      "name": "Shino",
+      "framing": { "above": 0.26, "below": 0.31 },
+      "outfits": [
+        { "id": "school", "name": "School Uniform", "model": "shino/school.vrm", "preview": "shino/school.png" },
+        { "id": "coat", "name": "Tailored Coat", "model": "shino/coat.vrm", "preview": "shino/coat.png" },
+        { "id": "hoodie", "name": "Cozy Hoodie", "model": "shino/hoodie.vrm", "preview": "shino/hoodie.png" },
+        { "id": "track", "name": "Track Jacket", "model": "shino/track.vrm", "preview": "shino/track.png" },
+        { "id": "stage", "name": "Stage Jacket", "model": "shino/stage.vrm", "preview": "shino/stage.png" },
+        { "id": "apron", "name": "Apron Dress", "model": "shino/apron.vrm", "preview": "shino/apron.png" }
+      ]
+    },
+    {
+      "id": "darkness",
+      "name": "Darkness",
+      "framing": { "above": 0.27, "below": 0.35 },
+      "outfits": [
+        { "id": "coat", "name": "Gothic Coat", "model": "darkness/coat.vrm", "preview": "darkness/coat.png" }
+      ]
+    },
+    {
+      "id": "vita",
+      "name": "Vita",
+      "framing": { "above": 0.28, "below": 0.32 },
+      "outfits": [
+        { "id": "cyber", "name": "Cyber Suit", "model": "vita/cyber.vrm", "preview": "vita/cyber.png" }
+      ]
+    },
+    {
+      "id": "victoria",
+      "name": "Victoria Rubin",
+      "framing": { "above": 0.27, "below": 0.42 },
+      "outfits": [
+        { "id": "dress", "name": "Frilled Dress", "model": "victoria/dress.vrm", "preview": "victoria/dress.png" }
+      ]
+    },
+    {
+      "id": "fumiriya",
+      "name": "Sakurada Fumiriya",
+      "framing": { "above": 0.28, "below": 0.33 },
+      "outfits": [
+        { "id": "school", "name": "School Vest", "model": "fumiriya/school.vrm", "preview": "fumiriya/school.png" },
+        { "id": "hoodie", "name": "White Hoodie", "model": "fumiriya/hoodie.vrm", "preview": "fumiriya/hoodie.png" }
+      ]
+    }
+  ]
+}

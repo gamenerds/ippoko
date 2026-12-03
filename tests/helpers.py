@@ -136,10 +136,13 @@ def make_daemon(config: IppokoConfig | None = None, **attrs) -> IppokoDaemon:
     )
     d._muted, d._listening_enabled, d._in_session, d._session_checkin_sent = False, True, False, False
     d._session_last_activity = time.monotonic()
+    d._heard_user_voice = False
+    d._turn_cancel = threading.Event()
     d._state, d._on_state, d._on_reply, d._on_transcript = DaemonState.IDLE, None, None, None
     d.bridge, d._input_name, d._output_idx, d._last_assistant_line = None, "Mic", None, ""
     d._listen_ctrl = ListenControl(listen_mode="conversation")
     d.wake, d.tts, d.registry, d.music, d.t3, d.local_brain = (MagicMock() for _ in range(6))
+    d.smart_turn = None
     d.music.current.return_value = MagicMock(playing=False, label="")
     d.local_brain.classify_setting.return_value = "none"
     for name, value in attrs.items():

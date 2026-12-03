@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self' blob: data:; img-src 'self' blob: data:">
+<title>Ippoko avatar</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+  body { -webkit-mask-image: linear-gradient(to bottom, #000 90%, transparent); }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #previous { opacity: 0; pointer-events: none; }
+</style>
+<canvas id="stage"></canvas>
+<canvas id="previous"></canvas>
+<script src="avatar.js"></script>

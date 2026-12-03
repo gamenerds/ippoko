@@ -22,17 +22,23 @@ def _default_root() -> Path:
     return Path(env_root).expanduser().resolve() if env_root else Path(__file__).resolve().parents[2]
 
 
+DEFAULT_VOICE_PRESET = "playful"
+
 _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
     "assistant": ("AssistantConfig", dict(name="Dopa", personality="blunt_friend", custom_persona="")),
     "conversation": ("ConversationConfig", dict(
         mode="always_on", default_session_timeout_sec=150, checkin_grace_sec=60,
-        standby_reply_window_sec=30, default_pause_tolerance_sec=2.6, max_utterance_seconds=180.0,
+        standby_reply_window_sec=10, default_pause_tolerance_sec=2.6, max_utterance_seconds=180.0,
         backchannels_enabled=True, backchannel_min_speech_sec=15.0, backchannel_min_gap_sec=30.0,
         backchannel_min_pause_sec=3.0, backchannel_volume=0.9, backchannel_pitch_semitones=-1.5,
         barge_in="auto", use_structured_output=True,
     )),
+    "smart_turn": ("SmartTurnConfig", dict(
+        enabled=True, model_path="", min_pause_sec=1.5, extended_think_min_pause_sec=2.0,
+        complete_threshold=0.60, incomplete_threshold=0.30,
+    )),
     "local_llm": ("LocalLlmConfig", dict(
-        enabled=True, model="mlx-community/Qwen3-VL-4B-Instruct-4bit", use_for_routing_fallback=True,
+        enabled=True, model="mlx-community/Qwen3-VL-4B-Instruct-4bit", model_choices=[], use_for_routing_fallback=True,
         llama_server_path="", llama_port=8431, llama_ctx_size=12288,
     )),
     "music": ("MusicConfig", dict(
@@ -57,7 +63,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
         initial_silence_timeout=12.0, stop_phrase="over and out",
     )),
     "tts": ("TtsConfig", dict(
-        engine="kokoro", voice_preset="ippoko", kokoro_voice="", kokoro_speed=0.0, macos_voice="Daniel", macos_rate=195,
+        engine="kokoro", voice_preset=DEFAULT_VOICE_PRESET, kokoro_voice="", kokoro_speed=0.0, macos_voice="Daniel", macos_rate=195,
     )),
     "morning_pester": ("MorningPesterConfig", dict(
         enabled=True, start_hour=7, start_minute=0, end_hour=11, end_minute=30, interval_minutes=5,

@@ -70,3 +70,6 @@ native/Ippoko.app/
 native/.build/
 native/.swiftpm/
 native/Resources/AppIcon.iconset/
+
+# Avatar renderer dependencies (the built page in native/Resources/Avatars/renderer is tracked)
+node_modules/

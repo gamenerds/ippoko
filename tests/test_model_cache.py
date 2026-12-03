@@ -61,10 +61,10 @@ def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_disk_sizes_cover_shared_partial_and_missing_models(hub: Path, tmp_path: Path) -> None:
-    assert local_model_disk_sizes() == {
+    assert local_model_disk_sizes(LOCAL_CATALOG) == {
         ACTIVE.id: 5000 + 40, PLAIN.id: 3020 + 40, SHARED.id: 7400 + 40, PARTIAL.id: 900, TWIN.id: 400 + 40, MISSING.id: 0,
     }  # 40: refs/main
-    assert set(local_model_disk_sizes(tmp_path / "no-such-cache").values()) == {0}
+    assert set(local_model_disk_sizes(LOCAL_CATALOG, tmp_path / "no-such-cache").values()) == {0}
 
 
 def test_sizes_ignore_links_that_leave_the_cache(hub: Path, tmp_path: Path) -> None:
@@ -72,7 +72,7 @@ def test_sizes_ignore_links_that_leave_the_cache(hub: Path, tmp_path: Path) -> N
     outside.write_bytes(b"x" * 9999)
     (_repo(hub, PLAIN) / "blobs" / "evil").symlink_to(outside)
     (_repo(hub, PLAIN) / "blobs" / "dangling").symlink_to(tmp_path / "gone")
-    assert local_model_disk_sizes()[PLAIN.id] == 3060
+    assert local_model_disk_sizes(LOCAL_CATALOG)[PLAIN.id] == 3060
     delete_local_model_cache(PLAIN)
     assert outside.exists() and not _repo(hub, PLAIN).exists()
 
@@ -81,7 +81,7 @@ def test_delete_frees_the_weights_even_from_the_shared_store(hub: Path) -> None:
     """huggingface_hub 2.x keeps weights in `hub/blobs`; removing only the repo folder would free a few KB of links."""
     assert delete_local_model_cache(SHARED) == 7000 + 40
     assert not _repo(hub, SHARED).exists()
-    sizes = local_model_disk_sizes()
+    sizes = local_model_disk_sizes(LOCAL_CATALOG)
     assert sizes[SHARED.id] == 0 and sizes[TWIN.id] == 440, "a file another model uses stays"
     assert not (hub / "blobs" / "bb" / ("b" * 64)).exists() and (hub / "blobs" / "cc" / ("c" * 64)).exists()
     assert delete_local_model_cache(TWIN) == 440, "its last user frees it"

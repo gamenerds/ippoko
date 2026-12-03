@@ -16,7 +16,7 @@ import sounddevice as sd
 
 from ippoko.audio import resample_audio
 from ippoko.bridge import get_active_bridge
-from ippoko.config import IppokoConfig
+from ippoko.config import DEFAULT_VOICE_PRESET, IppokoConfig
 from ippoko.pronounce import Pronouncer, has_phonemes, plain_text, to_phonemes
 
 log = logging.getLogger("ippoko.tts")
@@ -122,7 +122,7 @@ def split_sentences(text: str, pronounce: Callable[[str], str] | None = None) ->
 
 
 def resolve_voice_settings(config: IppokoConfig) -> tuple[str, float, str]:
-    preset = VOICE_PRESETS.get((config.tts.voice_preset or "ippoko").lower().strip(), VOICE_PRESETS["ippoko"])
+    preset = VOICE_PRESETS.get((config.tts.voice_preset or "").lower().strip(), VOICE_PRESETS[DEFAULT_VOICE_PRESET])
     custom = config.tts.kokoro_voice.strip()
     speed = float(config.tts.kokoro_speed) if config.tts.kokoro_speed > 0 else preset.speed
     if not custom:

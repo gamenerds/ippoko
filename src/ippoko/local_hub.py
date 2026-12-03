@@ -11,9 +11,11 @@ from typing import TYPE_CHECKING, Any
 
 from ippoko.activity import asks_about_day, timeline_for_local_hub
 from ippoko.audio import adjust_macos_volume
+from ippoko.cancel import TurnCancelled, check_cancelled
 from ippoko.config import IppokoConfig, parse_hhmm, write_atomic, write_json_atomic
 from ippoko.local_llm import CLASSIFIER_SLOT, HUB_SLOT
 from ippoko.memory import MemoryStore
+from ippoko.models import current as current_model
 from ippoko.models import current_local_model
 from ippoko.pronounce import Pronouncer
 from ippoko.registry import ThreadRegistry
@@ -481,8 +483,36 @@ def _extract_balanced_object(text: str) -> str | None:
     return None
 
 
+_REPLY_KEY = (
+    r"(?:speak|listen_mode|session_timeout_sec|pause_tolerance_sec|checkin_phrase|volume|awake_confirmed|quiet_until"
+    r"|screen_activity|escalate_build|file_updates)"
+)
+_CONTROL_TOKEN = re.compile(r"</?s>|\[/?(?:INST|TOOL_CALLS|AVAILABLE_TOOLS|SYSTEM_PROMPT)\]|<\|[a-z_]+\|>")
+_UNQUOTED_KEY = re.compile(rf"([{{,]\s*)({_REPLY_KEY})(\s*:)")
+_SPEAK_START = re.compile(r"""["“”]?\bspeak["“”]?\s*:\s*["“”]""")
+_SPEAK_END = re.compile(rf"""["“”]\s*(?:,\s*["“”]?{_REPLY_KEY}["“”]?\s*:|\}}|$)""")
+_JSON_TAIL = re.compile(rf"""(?:```(?:json)?\s*)?\{{\s*["“”]?{_REPLY_KEY}["“”]?\s*:.*""", re.DOTALL)
+_LOST_REPLY = "Sorry, I lost my train of thought. Say that again?"
+
+
+def _before_control_tokens(text: str) -> str:
+    """What the model said before it ran past the end of its turn."""
+    return next((part.strip() for part in _CONTROL_TOKEN.split(text) if part.strip()), "")
+
+
+def speakable(text: str) -> str:
+    """The words to say from a reply that may be, or end in, broken JSON. Never returns the JSON itself."""
+    text = _before_control_tokens(text)
+    if start := _SPEAK_START.search(text):
+        rest = text[start.end():]
+        end = _SPEAK_END.search(rest)
+        text = (rest[: end.start()] if end else rest).replace("\\n", "\n").replace('\\"', '"')
+    text = _JSON_TAIL.sub("", text).strip()
+    return _LOST_REPLY if not text or text.startswith("{") else text
+
+
 def parse_hub_json(raw: str) -> dict[str, Any] | None:
-    text = (raw or "").strip()
+    text = _before_control_tokens(raw or "")
     if not text:
         return None
     fenced = re.match(r"^```(?:json)?\s*\n(.*?)\n```\s*$", text, re.DOTALL | re.IGNORECASE)
@@ -492,9 +522,10 @@ def parse_hub_json(raw: str) -> dict[str, Any] | None:
     if (balanced := _extract_balanced_object(text)) and balanced != text:
         candidates.append(balanced)
     for cand in candidates:
-        for attempt in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+        no_trailing_commas = re.sub(r",\s*([}\]])", r"\1", cand)
+        for attempt in (cand, no_trailing_commas, _UNQUOTED_KEY.sub(r'\1"\2"\3', no_trailing_commas)):
             try:
-                parsed = json.loads(attempt)
+                parsed = json.loads(attempt, strict=False)  # models put real line breaks inside strings
             except json.JSONDecodeError:
                 continue
             if isinstance(parsed, dict):
@@ -513,8 +544,7 @@ def build_local_hub_system_prompt(config: IppokoConfig) -> str:
     custom = config.assistant.custom_persona.strip()
     extra_style = f"\nExtra personality notes: {custom}" if custom else ""
     projects = _known_project_aliases(config)
-    model_label = current_local_model(config).label.split(" (")[0]
-    return f"""You are {name}, Mac voice assistant & ADHD friend ({model_label}).
+    return f"""You are {name}, Mac voice assistant & ADHD friend. You run on {current_local_model(config).label}, local. Builds run on {current_model(config).label}, not you (memory.md may be stale).
 {style}{extra_style}
 1-3 sentences (schedules longer), no markdown/URLs. Never reuse lines/catchphrases. [Now playing]: light mention.
 Commands/complaints/questions: handle ONLY that until resolved; never call it stalling/deflection or add a work/morning/guilt push.
@@ -867,6 +897,7 @@ class LocalVoiceHub:
             turns_since_nudge = 0 if nudging else self._turns_since_nudge + 1
             pacing_note = _PACING_NOTE if 0 < turns_since_nudge <= NUDGE_COOLDOWN_TURNS else ""
             plan = None if proactive else self._plan_actions(spoken_text, time_header)
+            check_cancelled()
             results = self._execute_plan(plan, now) if plan else []
             done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
             timeline = timeline_for_local_hub(self.config, now) if not proactive and asks_about_day(spoken_text) else ""
@@ -880,15 +911,19 @@ class LocalVoiceHub:
                 {"role": "user", "content": "\n\n".join(user_blocks)},
             ]
 
-            raw = self.brain.chat(
-                messages,
-                max_tokens=420,
-                temperature=0.6,
-                repetition_penalty=1.10,
-                json_object=True,
-                cache_key=system_prompt,
-                slot=HUB_SLOT,
-            )
+            try:
+                raw = self.brain.chat(
+                    messages,
+                    max_tokens=420,
+                    temperature=0.6,
+                    repetition_penalty=1.10,
+                    json_object=True,
+                    cache_key=system_prompt,
+                    slot=HUB_SLOT,
+                )
+            except TurnCancelled:
+                self._warm_hash = ""  # its KV cache went with it; the next turn warms it again while the user talks
+                raise
             if raw is None:
                 raise RuntimeError("Local Voice Hub model is unavailable. Check [local_llm] in config.toml.")
             self._warm_hash = _digest(system_content)
@@ -905,6 +940,7 @@ class LocalVoiceHub:
                 )
                 out = parse_hub_json(repaired or "")
 
+            check_cancelled()
             if plan is None and out is not None:
                 apply_file_updates(out.get("file_updates"), self.config, self.memory, self.registry, now=now)
             actions = out if plan is None else plan
@@ -912,7 +948,7 @@ class LocalVoiceHub:
             escalate = None if plan is None and (proactive or timeline) else _escalate_build_from_output(actions)
 
             speak, listen = _listen_control_from_output(out, self.config)
-            reply_text = raw.strip() if speak is None else speak
+            reply_text = speakable(raw if speak is None else speak) if speak != "" else ""
             volume = _volume_from_output(actions)
             # Keep `volume` in the history: a model that sees itself say "louder" without it copies that.
             remembered = {"speak": reply_text, "listen_mode": listen.listen_mode, **({"volume": volume} if volume else {})}

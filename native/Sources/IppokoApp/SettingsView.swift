@@ -35,7 +35,7 @@ struct SettingsView: View, AppControls {
                     levelMeter(.green).frame(width: 140, height: 6)
                 }
             }
-            section("AI Model", footer: "Local Voice Model runs conversation and personality on this Mac; switching reloads it and starts a fresh Voice Hub conversation. Qwen3-VL 4B always handles Mac tools, turn-gating and vision. Build Model runs T3 Code coding threads; builds already running keep their model. You can also just say “switch to Sonnet”.") {
+            section("AI Model", footer: "Local Voice Model runs conversation and personality on this Mac; switching reloads it and starts a fresh Voice Hub conversation. Qwen3-VL 4B always handles Mac tools, turn-gating and vision, so it is always loaded and the RAM of any other model you pick comes on top. Build Model runs T3 Code coding threads; builds already running keep their model. You can also just say “switch to Sonnet”.") {
                 localModelPicker("Local Voice Model")
                 if !state.localModels.isEmpty { localModelStorage }
                 modelPicker("Build Model")
@@ -54,6 +54,12 @@ struct SettingsView: View, AppControls {
                     Text(state.personalityDetail).font(.caption).foregroundStyle(.secondary)
                 }
                 personaEditor
+            }
+            if let catalog = AvatarAssets.catalog {
+                section("Avatar", footer: "Stands on the floating status orb. Click to talk, right-click to cancel, drag to move. Drawn on this Mac, offline.") {
+                    toggle("Show avatar", "\(name) blinks, nods while you talk, and lip-syncs replies. Also turns on the floating status orb.", avatar)
+                    AvatarPicker(catalog: catalog, look: avatarLook).disabled(!state.avatarVisible)
+                }
             }
             section("Listening") {
                 modePicker("Mode")
@@ -112,7 +118,7 @@ struct SettingsView: View, AppControls {
         }
         .onChange(of: state.customPersona) { old, new in if trimmedPersona == old { personaDraft = new } }  // keep unsaved edits
         .onChange(of: state.assistantName) { _, newValue in if recording == nil { nameDraft = newValue } }
-        .alert(modelToDelete.map { "Delete \($0.shortLabel) (\(LocalModelOption.formatBytes($0.sizeBytes))) from disk?" } ?? "",
+        .alert(modelToDelete.map { "Delete \($0.label) (\(LocalModelOption.formatBytes($0.sizeBytes))) from disk?" } ?? "",
                isPresented: $confirmingDelete, presenting: modelToDelete) { m in
             Button("Delete", role: .destructive) { app.deleteLocalModel(m) }
             Button("Cancel", role: .cancel) {}
@@ -147,37 +153,58 @@ struct SettingsView: View, AppControls {
     }
 
     private var localModelStorage: some View {
-        let total = state.localModels.reduce(0) { $0 + $1.sizeBytes }
-        return VStack(alignment: .leading, spacing: 6) {
-            if total > 0 {
-                Text("Downloaded models: \(LocalModelOption.formatBytes(total)) on disk").font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            TimelineView(.periodic(from: .now, by: 2)) { _ in
+                Text("\(LocalModelOption.formatBytes(AppMemory.footprint())) of RAM in use by the whole app right now")
             }
+            .font(.caption).foregroundStyle(.secondary)
+            .help("This app plus its Python backend and audio worker, GPU memory included")
+            localModelColumns(ram: "RAM est.", disk: "On disk") { Text("Model") } trailing: { Text("") }
+                .font(.caption).foregroundStyle(.secondary)
             ForEach(state.localModels) { localModelRow($0) }
+            localModelColumns(ram: "", disk: LocalModelOption.formatBytes(state.localModels.reduce(0) { $0 + $1.sizeBytes })) {
+                Text("Total on disk")
+            } trailing: { Text("") }
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
+    private func localModelColumns(ram: String, disk: String, @ViewBuilder name: () -> some View, @ViewBuilder trailing: () -> some View) -> some View {
+        HStack(spacing: 6) {
+            name()
+            Spacer(minLength: 4)
+            Text(ram).frame(width: 56, alignment: .trailing)
+            Text(disk).frame(width: 64, alignment: .trailing)
+            trailing().frame(width: 16)
+        }
+        .monospacedDigit()
+    }
+
     private func localModelRow(_ m: LocalModelOption) -> some View {
-        let active = m.id == state.localModelId, cached = m.sizeBytes > 0, deleting = state.deletingLocalModelIds.contains(m.id)
-        return HStack(spacing: 6) {
-            Text(m.shortLabel).lineLimit(1).foregroundStyle(cached ? .primary : .secondary)
-            if active { badge("Active", .green) }
-            if m.isUtility { badge("Tools & Vision", .indigo) }
-            Spacer()
-            Text(deleting ? "Deleting…" : (cached ? LocalModelOption.formatBytes(m.sizeBytes) : "Not downloaded"))
-                .foregroundStyle(.secondary).monospacedDigit()
-            Button {
-                modelToDelete = m
-                confirmingDelete = true
-            } label: {
-                Image(systemName: "trash").frame(width: 16)
+        let active = m.id == state.localModelId, deleting = state.deletingLocalModelIds.contains(m.id)
+        let download = state.localModelDownload.flatMap { $0.id == m.id ? $0 : nil }
+        let disk = deleting ? "Deleting…" : m.downloaded ? LocalModelOption.formatBytes(m.sizeBytes) : m.sizeBytes > 0 || download != nil ? "Partial" : "—"
+        return VStack(alignment: .leading, spacing: 1) {
+            localModelColumns(ram: m.ramGb > 0 ? "~\(m.ramGb) GB" : "—", disk: disk) {
+                Text(m.title).lineLimit(1).foregroundStyle(m.downloaded ? .primary : .secondary).help(m.id)
+                if active { badge("Active", .green) }
+                if m.isUtility { badge("Tools & Vision", .indigo) }
+            } trailing: {
+                Button {
+                    modelToDelete = m
+                    confirmingDelete = true
+                } label: {
+                    Image(systemName: "trash").frame(width: 16)
+                }
+                .buttonStyle(.borderless)
+                .disabled(m.isUtility || active || deleting || download != nil || !state.backendConnected)
+                .help(m.isUtility ? "Used for Mac tools, vision, and turn-gating" : active ? "Switch to another model before deleting" : "Delete \(m.label) from disk")
+                .accessibilityLabel("Delete \(m.label)")
+                .opacity(m.sizeBytes > 0 ? 1 : 0)  // keeps the columns aligned
+                .accessibilityHidden(m.sizeBytes == 0)
+                .allowsHitTesting(m.sizeBytes > 0)
             }
-            .buttonStyle(.borderless)
-            .disabled(m.isUtility || active || deleting || !state.backendConnected)
-            .help(m.isUtility ? "Used for Mac tools, vision, and turn-gating" : active ? "Switch to another model before deleting" : "Delete \(m.shortLabel) from disk")
-            .accessibilityLabel("Delete \(m.shortLabel)")
-            .opacity(cached ? 1 : 0)  // keeps the size column aligned
-            .accessibilityHidden(!cached)
-            .allowsHitTesting(cached)
+            if let download { Text(download.text).font(.caption).foregroundStyle(.secondary).monospacedDigit() }
         }
         .font(.callout)
     }

@@ -21,6 +21,8 @@ default_session_timeout_sec = 150
 checkin_grace_sec = 60
 # Default pause before evaluating turn end (the hub can dynamically override this per turn)
 default_pause_tolerance_sec = 2.6
+# In wake_word mode, how long you can stay silent after a reply before the mic closes (talking never counts against it)
+standby_reply_window_sec = 10
 # Maximum continuous utterance duration before auto-sending
 max_utterance_seconds = 180.0
 # Play instant 0ms pre-cached Kokoro backchannels ("Mm-hmm", "Right...") during long thoughts
@@ -37,6 +39,21 @@ barge_in = "auto"
 # Let the Voice Hub return structured JSON (`listen_mode`, `session_timeout_sec`, `pause_tolerance_sec`, `checkin_phrase`) via T3 --output-schema
 use_structured_output = true
 
+[smart_turn]
+# First-stage acoustic turn-end detector (Pipecat Smart Turn v3 int8 ONNX, ~8.7 MB, BSD 2-Clause).
+# Runs on raw 16 kHz audio (~12 ms on CPU) to skip Whisper + Qwen3-VL on mid-thought pauses and send confident in-session turns fast.
+# Qwen3-VL 4B still handles ambient always-on speech, music, noisy rooms, backchannels, and ambiguous pauses.
+enabled = true
+# Optional custom path to a smart-turn-v3*.onnx file ("" = auto-download to models/smart-turn-v3.2-cpu.onnx)
+model_path = ""
+# How long you can pause before a finished-sounding sentence is sent (the second applies after check-ins and open-ended questions).
+# Lower = snappier replies, higher = more room to think between sentences.
+min_pause_sec = 1.5
+extended_think_min_pause_sec = 2.0
+# >= complete_threshold: confident turn end; < incomplete_threshold: still mid-thought (skip Whisper + Qwen3-VL until the pause tolerance runs out)
+complete_threshold = 0.60
+incomplete_threshold = 0.30
+
 [local_llm]
 enabled = true
 # The model that talks: Voice Hub chat, wake-up pestering and check-ins (0 cloud tokens). Qwen3-VL 4B (~5 GB RAM) is always
@@ -49,6 +66,9 @@ enabled = true
 #   "mlx-community/Qwen3-14B-4bit"                           Qwen3 14B, MLX (~8.3 GB disk, ~10 GB RAM, text only)
 #   "mlx-community/Qwen3-30B-A3B-4bit"                       Qwen3 30B-A3B MoE, MLX (~17.2 GB disk, ~19 GB RAM, text only)
 model = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
+# Your own picker list of Hugging Face MLX repo IDs, replacing the one above ([] = built-in list). Qwen3-VL 4B and the model in use always show.
+# Each entry is "org/repo" or "Any Name (note) = org/repo".
+model_choices = []
 # The local model alone decides when speech launches a build thread (no keyword triggers).
 use_for_routing_fallback = true
 # GGUF models only: llama-server binary ("" = auto-detect Homebrew / PATH), preferred port, context size
@@ -129,7 +149,7 @@ max_listen_seconds = 180.0
 # "kokoro" (instant local neural voice with presets & blending) | "mlx_audio" (optional Qwen3-TTS/cloning) | "say" (macOS fallback)
 engine = "kokoro"
 # Voice presets: "ippoko" | "anime" | "anime_warm" | "anime_soft" | "cozy" | "playful" | "bro"
-voice_preset = "ippoko"
+voice_preset = "playful"
 # Optional explicit Kokoro voice or blend override, e.g. "af_sky:0.65+jf_nezumi:0.35" (leave "" to use voice_preset)
 kokoro_voice = ""
 kokoro_speed = 0.0

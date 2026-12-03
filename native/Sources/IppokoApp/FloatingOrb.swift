@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import IppokoAvatarCore
 import SwiftUI
 
 struct FloatingOrbView: View {
@@ -24,13 +25,30 @@ struct FloatingOrbView: View {
         case ("muted", _): return "Muted"
         case ("downloading", _): return "Downloading..."
         case ("starting", _): return "Warming up..."
-        case (_, "wake_word"): return state.liveModeLabel
+        case (_, "wake_word"): return "Standby"
         case (_, "always_on"): return "Always-On"
         default: return "Say \u{201C}\(state.assistantName)\u{201D}"
         }
     }
 
     var body: some View {
+        VStack(spacing: -4) {
+            if state.avatarVisible, let catalog = AvatarAssets.catalog {
+                AvatarView(catalog: catalog, look: catalog.look(state.avatarLook),
+                           activity: AvatarActivity(daemonState: state.daemonState, pttHeld: state.pttHeld),
+                           speech: state.avatarSpeech.eraseToAnyPublisher())
+                    .frame(width: AvatarView.size.width, height: AvatarView.size.height)
+                    .overlay(Color.clear.contentShape(Rectangle()).gesture(clickOrDrag))
+                    .accessibilityHidden(true)
+            }
+            pill
+        }
+        // Wide enough for nearly every status, so the avatar doesn't shift when the text changes
+        .frame(minWidth: state.avatarVisible ? 210 : nil)
+        .padding(Self.margin)
+    }
+
+    private var pill: some View {
         HStack(spacing: 8) {
             ZStack {
                 Circle()
@@ -60,8 +78,12 @@ struct FloatingOrbView: View {
                                         lineWidth: 1.2))
         .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
         .contentShape(Capsule())
-        // One gesture decides click vs drag, so a slightly shaky click is never swallowed by a competing drag
-        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+        .gesture(clickOrDrag)
+    }
+
+    /// One gesture decides click vs drag, so a slightly shaky click is never swallowed by a competing drag.
+    private var clickOrDrag: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .onChanged { v in
                 if !dragging && hypot(v.translation.width, v.translation.height) >= 6 { dragging = true }
                 if dragging { onDragChanged() }
@@ -69,8 +91,7 @@ struct FloatingOrbView: View {
             .onEnded { _ in
                 if dragging { onDragEnded() } else { onTap() }
                 dragging = false
-            })
-        .padding(Self.margin)
+            }
     }
 
     static let margin: CGFloat = 6
@@ -198,7 +219,7 @@ final class FloatingOrbController {
         applyPlacement()
 
         resizeSub = Publishers.MergeMany(state.$toast.changed, state.$daemonState.changed, state.$pttHeld.changed,
-                                         state.$assistantName.changed, state.$lastSpoken.changed)
+                                         state.$assistantName.changed, state.$lastSpoken.changed, state.$showAvatar.changed)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.fitToContent()

@@ -190,11 +190,11 @@ class NativeBridge:
             except OSError:
                 pass
 
-    def enqueue_pcm(self, samples: np.ndarray, sample_rate: int) -> str:
+    def enqueue_pcm(self, samples: np.ndarray, sample_rate: int, *, speech: bool = True) -> str:
         pid = uuid.uuid4().hex
         audio = np.ascontiguousarray(samples, dtype="<f4").reshape(-1)
         b64 = base64.b64encode(audio.tobytes()).decode("ascii")
-        self.send({"type": "play_pcm", "id": pid, "sample_rate": int(sample_rate), "b64_f32": b64})
+        self.send({"type": "play_pcm", "id": pid, "sample_rate": int(sample_rate), "b64_f32": b64, "speech": speech})
         return pid
 
     def wait_done(self, pid: str, timeout: float, stop_event: threading.Event | None = None) -> bool:
@@ -208,17 +208,19 @@ class NativeBridge:
             self._done_ids.discard(pid)
             return True
 
-    def play(self, samples: np.ndarray, sample_rate: int, *, blocking: bool = True, stop_event: threading.Event | None = None) -> None:
-        self.play_clips([(samples, sample_rate)], blocking=blocking, stop_event=stop_event)
+    def play(
+        self, samples: np.ndarray, sample_rate: int, *, blocking: bool = True, stop_event: threading.Event | None = None, speech: bool = True
+    ) -> None:
+        self.play_clips([(samples, sample_rate)], blocking=blocking, stop_event=stop_event, speech=speech)
 
     def play_clips(
-        self, clips: Iterable[tuple[np.ndarray, int]], *, blocking: bool = True, stop_event: threading.Event | None = None
+        self, clips: Iterable[tuple[np.ndarray, int]], *, blocking: bool = True, stop_event: threading.Event | None = None, speech: bool = True
     ) -> None:
         last_id, queued_sec, started = None, 0.0, 0.0
         for samples, rate in clips:
             if samples.size == 0:
                 continue
-            last_id = self.enqueue_pcm(samples, rate)
+            last_id = self.enqueue_pcm(samples, rate, speech=speech)
             started = started or time.monotonic()
             queued_sec += samples.size / float(rate)
         if blocking and last_id is not None:

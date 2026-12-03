@@ -126,8 +126,8 @@ def label_screens(sizes: list[tuple[int, int] | None], builtin: set[tuple[int, i
 
 CAPTURE_PROMPT_EXPLANATION = (
     "That popup is just macOS re-checking my screenshot access for check-ins. Click Allow if you want me to "
-    "know what you're working on when I check in with you. The screenshot is processed by local or cloud model "
-    "(to tell me what's on the screen) depending on your settings, but is not stored or shared with anyone else."
+    "know what you're working on when I check in with you. The screenshot is sent to the local model only "
+    "(to tell me what's on the screen), so it never leaves this computer."
 )
 PROMPT_LOG_PREDICATE = 'process == "replayd" AND eventMessage CONTAINS "SCAlert showAlert"'
 PROMPT_APPEAR_SEC = 6.0

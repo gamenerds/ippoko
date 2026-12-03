@@ -1,5 +1,7 @@
+import Combine
 import Foundation
 import IppokoAudioCore
+import IppokoAvatarCore
 import SwiftUI
 
 struct ModelOption: Identifiable, Equatable, Decodable {
@@ -19,24 +21,19 @@ struct ModelOption: Identifiable, Equatable, Decodable {
 }
 
 struct LocalModelOption: Identifiable, Equatable, Decodable {
-    let id: String, label: String, engine: String
-    var sizeBytes: Int64 = 0
-    var isUtility: Bool = false
-    private enum CodingKeys: String, CodingKey { case id, label, engine, sizeBytes, isUtility }
-    init(id: String, label: String, engine: String, sizeBytes: Int64 = 0, isUtility: Bool = false) {
-        (self.id, self.label, self.engine, self.sizeBytes, self.isUtility) = (id, label, engine, sizeBytes, isUtility)
-    }
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        label = try c.decode(String.self, forKey: .label)
-        engine = try c.decode(String.self, forKey: .engine)
-        sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes) ?? 0
-        isUtility = try c.decodeIfPresent(Bool.self, forKey: .isUtility) ?? false
-    }
+    let id: String, label: String, note: String, quality: String, engine: String
+    let sizeBytes: Int64
+    /// Estimated RAM with this model loaded; 0 = unknown.
+    let ramGb: Int
+    let downloaded: Bool, isUtility: Bool
 
-    /// The label without its trailing "(MLX · ~5 GB)" estimate, for places that show the real size.
-    var shortLabel: String { label.replacingOccurrences(of: #" \((MLX|GGUF)[^)]*\)$"#, with: "", options: .regularExpression) }
+    var title: String { note.isEmpty ? label : "\(label) (\(note))" }
+
+    /// The utility model is loaded anyway, so picking it to chat adds nothing.
+    var menuTitle: String {
+        let ram = isUtility ? "0 GB RAM" : ramGb > 0 ? "+\(ramGb) GB RAM" : ""
+        return "\(label) (\([engine == "mlx" ? "MLX" : "GGUF", ram, quality].filter { !$0.isEmpty }.joined(separator: ", ")))"
+    }
 
     static func formatBytes(_ bytes: Int64) -> String {
         let f = ByteCountFormatter()
@@ -44,6 +41,15 @@ struct LocalModelOption: Identifiable, Equatable, Decodable {
         f.isAdaptive = false  // three significant digits: "13.3 GB", not "13.31 GB"
         f.zeroPadsFractionDigits = true
         return f.string(fromByteCount: bytes)
+    }
+}
+
+struct LocalModelDownload: Equatable {
+    let id: String, sizeBytes: Int64, totalBytes: Int64
+
+    var text: String {
+        let done = LocalModelOption.formatBytes(totalBytes > 0 ? min(sizeBytes, totalBytes) : sizeBytes)
+        return totalBytes > 0 ? "Downloading… \(done) of \(LocalModelOption.formatBytes(totalBytes))" : "Downloading… \(done)"
     }
 }
 
@@ -66,7 +72,7 @@ final class AppState: ObservableObject {
     @Published var mode = "always_on"
     @Published var liveMode = ""
     @Published var liveLabel = ""
-    @Published var voicePreset = "ippoko"
+    @Published var voicePreset = "playful"
     @Published var personality = "blunt_friend"
     @Published var customPersona = ""
     @Published var focusLabel = "Voice Hub (LOW)"
@@ -92,13 +98,19 @@ final class AppState: ObservableObject {
     @Published var modelKey = ""
     @Published var localModels: [LocalModelOption] = []
     @Published var localModelId = ""
+    @Published var localModelDownload: LocalModelDownload?
     @Published var deletingLocalModelIds: Set<String> = []
     @Published var micOptions: [AudioDeviceInfo] = []
     @Published var preferredMicUID = AppState.stored("preferredMicUID", "") { didSet { Self.persist(preferredMicUID, "preferredMicUID") } }
     @Published var audioLevel: Float = 0
     @Published var backendConnected = false
     @Published var restarting = false
-    @Published var showFloatingOrb = AppState.stored("showFloatingOrb", false) { didSet { Self.persist(showFloatingOrb, "showFloatingOrb") } }
+    @Published var showFloatingOrb = AppState.stored("showFloatingOrb", true) { didSet { Self.persist(showFloatingOrb, "showFloatingOrb") } }
+    @Published var showAvatar = AppState.stored("showAvatar", true) { didSet { Self.persist(showAvatar, "showAvatar") } }
+    /// The worn `AvatarCatalog.Look`, as its key.
+    @Published var avatarLook = AppState.stored("avatarLook", "") { didSet { Self.persist(avatarLook, "avatarLook") } }
+    /// Ippoko's own speech as it is played, for the avatar's lips.
+    let avatarSpeech = PassthroughSubject<AvatarSpeech, Never>()
     @Published var lastTranscript = ""
     @Published var lastReply = ""
     @Published var lastSpoken = AppState.stored("lastSpoken", "") { didSet { Self.persist(lastSpoken, "lastSpoken") } }
@@ -204,6 +216,9 @@ final class AppState: ObservableObject {
         let symbols = ["muted": "mic.slash.fill", "off": "mic.slash"].merging(Self.idleSymbols) { $1 }
         return symbols[effectiveLiveMode] ?? (liveOverridesMode ? "bubble.left.and.bubble.right.fill" : "sparkles")
     }
+
+    /// The avatar stands on the orb, so it only shows with it.
+    var avatarVisible: Bool { showAvatar && showFloatingOrb && AvatarAssets.catalog != nil }
 
     var stateSymbol: String {
         switch daemonState {

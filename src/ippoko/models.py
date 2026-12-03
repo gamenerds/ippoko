@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from ippoko.config import IppokoConfig, set_settings
+
+log = logging.getLogger("ippoko.models")
 
 
 @dataclass(frozen=True)
@@ -96,6 +100,7 @@ class LocalModelChoice:
     label: str
     engine: Literal["mlx", "llama_cpp"]
     repo: str
+    note: str = ""  # shown in parentheses after the label
     vision: bool = True
     disk_gb: float = 0.0
     ram_gb: int = 0
@@ -110,7 +115,8 @@ class LocalModelChoice:
 LOCAL_CATALOG: tuple[LocalModelChoice, ...] = (
     LocalModelChoice(
         id=UTILITY_MODEL,
-        label="Qwen3-VL 4B (MLX · ~5 GB RAM)",
+        label="Qwen3-VL 4B",
+        note="always loaded",
         engine="mlx",
         repo=UTILITY_MODEL,
         disk_gb=3.1,
@@ -119,7 +125,7 @@ LOCAL_CATALOG: tuple[LocalModelChoice, ...] = (
     ),
     LocalModelChoice(
         id="mlx-community/Qwen3-VL-8B-Instruct-4bit",
-        label="Qwen3-VL 8B (MLX · ~8 GB RAM)",
+        label="Qwen3-VL 8B",
         engine="mlx",
         repo="mlx-community/Qwen3-VL-8B-Instruct-4bit",
         disk_gb=5.8,
@@ -128,7 +134,7 @@ LOCAL_CATALOG: tuple[LocalModelChoice, ...] = (
     ),
     LocalModelChoice(
         id="mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit",
-        label="Mistral Small 3.2 24B (MLX · ~15 GB RAM)",
+        label="Mistral Small 3.2 24B",
         engine="mlx",
         repo="mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit",
         disk_gb=13.3,
@@ -137,7 +143,7 @@ LOCAL_CATALOG: tuple[LocalModelChoice, ...] = (
     ),
     LocalModelChoice(
         id="mlx-community/Llama-3.1-8B-Instruct-4bit",
-        label="Llama 3.1 8B (MLX · ~7 GB RAM)",
+        label="Llama 3.1 8B",
         engine="mlx",
         repo="mlx-community/Llama-3.1-8B-Instruct-4bit",
         vision=False,
@@ -147,7 +153,7 @@ LOCAL_CATALOG: tuple[LocalModelChoice, ...] = (
     ),
     LocalModelChoice(
         id="mlx-community/Qwen3-14B-4bit",
-        label="Qwen3 14B (MLX · ~10 GB RAM)",
+        label="Qwen3 14B",
         engine="mlx",
         repo="mlx-community/Qwen3-14B-4bit",
         vision=False,
@@ -157,7 +163,7 @@ LOCAL_CATALOG: tuple[LocalModelChoice, ...] = (
     ),
     LocalModelChoice(
         id="mlx-community/Qwen3-30B-A3B-4bit",
-        label="Qwen3 30B-A3B MoE (MLX · ~19 GB RAM)",
+        label="Qwen3 30B-A3B MoE",
         engine="mlx",
         repo="mlx-community/Qwen3-30B-A3B-4bit",
         vision=False,
@@ -172,9 +178,44 @@ def find_local_model(model_id: str) -> LocalModelChoice | None:
     return next((c for c in LOCAL_CATALOG if c.id == model_id), None)
 
 
+_REPO_NOISE = re.compile(r"(?i)[-_](instruct|it|chat|mlx|optiq|dwq|hf|[bf]+p?16|q\d|\d-?bit|2[3-9](0[1-9]|1[0-2])|mixed(_\d)*)(?=[-_]|$)")
+
+
+def _repo_name(repo: str) -> str:
+    """A readable name for a repo: "org/Foo-12B-Instruct-mlx-4Bit" -> "Foo 12B"."""
+    return re.sub(r"[-_]+", " ", _REPO_NOISE.sub("", repo.split("/")[-1])).strip()
+
+
+def _model_choices(config: IppokoConfig) -> dict[str, str]:
+    """Repo ID -> name for each `model_choices` entry, written as "repo", "Name = repo" or "Name (note) = repo"."""
+    entries = (entry.rpartition("=") for entry in config.local_llm.model_choices)
+    return {repo.strip(): name.strip() for name, _, repo in entries}
+
+
+def _local_model(config: IppokoConfig, model_id: str) -> LocalModelChoice:
+    if built_in := find_local_model(model_id):
+        return built_in
+    name, _, note = (_model_choices(config).get(model_id) or _repo_name(model_id)).partition("(")
+    return LocalModelChoice(id=model_id, label=name.strip(), note=note.strip(" )"), engine="mlx", repo=model_id)
+
+
+def chat_quality(choice: LocalModelChoice) -> str:
+    """A rough rating for conversation, from the parameter count in the model's name ("" = no count there)."""
+    size = re.search(r"(?i)\b(\d+(?:\.\d+)?)B\b", choice.label) or re.search(r"(?i)\b(\d+(?:\.\d+)?)B\b", choice.repo)
+    if not size:
+        return ""
+    billions = float(size[1])
+    return "bad" if billions < 7 else "less bad" if billions < 12 else "decent" if billions < 20 else "good"
+
+
 def current_local_model(config: IppokoConfig) -> LocalModelChoice:
-    m = config.local_llm.model
-    return find_local_model(m) or LocalModelChoice(id=m, label=m, engine="mlx", repo=m)
+    return _local_model(config, config.local_llm.model)
+
+
+def local_catalog(config: IppokoConfig) -> tuple[LocalModelChoice, ...]:
+    """The models to offer: the user's `model_choices` or the built-in list, always with the utility model and the one in use."""
+    ids = _model_choices(config) or [c.id for c in LOCAL_CATALOG]
+    return tuple(_local_model(config, i) for i in dict.fromkeys((UTILITY_MODEL, *ids, config.local_llm.model)))
 
 
 def _hf_cache_dir(cache_dir: Path | str | None = None) -> Path:
@@ -209,9 +250,48 @@ def _cached_files(repo_dir: Path) -> dict[Path, int]:
     return files
 
 
-def local_model_disk_sizes(cache_dir: Path | str | None = None) -> dict[str, int]:
+_download_sizes: dict[str, int] = {}
+_MLX_FILES = (".json", ".jsonl", ".safetensors", ".py", ".model", ".tiktoken", ".txt", ".jinja")  # what mlx_vlm downloads
+
+
+def known_download_size(repo: str) -> int:
+    return _download_sizes.get(repo, 0)
+
+
+def fetch_download_size(repo: str) -> int:
+    """Total bytes of an MLX repo's download, asked from Hugging Face once; 0 when it can't be reached."""
+    if repo not in _download_sizes:
+        from huggingface_hub import HfApi
+
+        try:
+            files = HfApi().model_info(repo, files_metadata=True, timeout=5).siblings or []
+        except Exception as exc:
+            log.debug("No download size for %s: %s", repo, exc)
+            return 0
+        _download_sizes[repo] = sum(f.size or 0 for f in files if f.rfilename.endswith(_MLX_FILES))
+    return _download_sizes[repo]
+
+
+def local_model_disk_sizes(choices: Iterable[LocalModelChoice], cache_dir: Path | str | None = None) -> dict[str, int]:
     root = _hf_cache_dir(cache_dir)
-    return {c.id: sum(_cached_files(_repo_dir(c, root)).values()) for c in LOCAL_CATALOG}
+    return {c.id: sum(_cached_files(_repo_dir(c, root)).values()) for c in choices}
+
+
+def is_complete_mlx_snapshot(path: Path) -> bool:
+    """Whether a snapshot folder can be loaded; huggingface_hub also calls one with a lone README "cached"."""
+    if not (path / "config.json").is_file():
+        return False
+    # Judged by file names, as "model-00001-of-00002.safetensors": some repos ship an index that names shards they don't have.
+    names = [f.name for f in path.glob("*.safetensors") if f.is_file()]
+    totals = [int(m[1]) for name in names if (m := re.search(r"-of-(\d+)\.safetensors$", name))]
+    return bool(names) and len(totals) >= max(totals, default=0)
+
+
+def is_downloaded(choice: LocalModelChoice, cache_dir: Path | str | None = None) -> bool:
+    repo_dir = _repo_dir(choice, _hf_cache_dir(cache_dir))
+    if choice.engine == "llama_cpp":
+        return any(repo_dir.glob(f"snapshots/*/{choice.gguf_file}"))
+    return any(is_complete_mlx_snapshot(p) for p in repo_dir.glob("snapshots/*"))
 
 
 def delete_local_model_cache(choice: LocalModelChoice, *, cache_dir: Path | str | None = None) -> int:

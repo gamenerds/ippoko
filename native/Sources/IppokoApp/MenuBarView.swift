@@ -1,4 +1,5 @@
 import AppKit
+import IppokoAvatarCore
 import SwiftUI
 
 extension Binding {
@@ -73,6 +74,13 @@ struct MenuBarView: View, AppControls {
             Divider()
             switchRow("Hardware Echo Cancel (AEC)", "Mic: \(state.micName)" + (state.outputName.isEmpty ? "" : " · Out: \(state.outputName)"), isOn: aec)
             switchRow("Floating Status Orb", isOn: orb)
+            if let catalog = AvatarAssets.catalog {
+                switchRow("Avatar", "Stands on the status orb", isOn: avatar)
+                if state.avatarVisible {
+                    pickerRow("Character", characterPicker(catalog))
+                    if catalog.look(state.avatarLook).character.outfits.count > 1 { pickerRow("Outfit", outfitPicker(catalog)) }
+                }
+            }
             Divider()
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
@@ -138,6 +146,21 @@ extension AppControls {
     var listening: Binding<Bool> { Binding(state.listeningEnabled, set: app.setListening) }
     var aec: Binding<Bool> { Binding(state.aecEnabled, set: app.setAEC) }
     var orb: Binding<Bool> { Binding(state.showFloatingOrb, set: app.setOrb) }
+    var avatar: Binding<Bool> { Binding(state.avatarVisible, set: app.setAvatar) }
+    var avatarLook: Binding<String> { Binding(AvatarAssets.catalog?.look(state.avatarLook).key ?? "") { state.avatarLook = $0 } }
+
+    func characterPicker(_ catalog: AvatarCatalog) -> some View {
+        let current = catalog.look(state.avatarLook).character.id
+        return Picker("", selection: Binding(current) { if $0 != current { state.avatarLook = catalog.look($0).key } }) {
+            ForEach(catalog.characters) { Text($0.name).tag($0.id) }
+        }
+    }
+
+    func outfitPicker(_ catalog: AvatarCatalog) -> some View {
+        Picker("", selection: avatarLook) {
+            ForEach(catalog.look(state.avatarLook).character.looks) { Text($0.outfit.name).tag($0.key) }
+        }
+    }
 
     func modePicker(_ title: String = "") -> some View {
         Picker(title, selection: Binding(state.mode) { app.send("set_mode", ["mode": $0]) }) {
@@ -172,7 +195,7 @@ extension AppControls {
     func localModelPicker(_ title: String = "") -> some View {
         Picker(title, selection: Binding(state.localModelId, set: app.selectLocalModel)) {
             if state.localModels.isEmpty { Text(state.localModelId.isEmpty ? "Loading…" : state.localModelId).tag(state.localModelId) }
-            ForEach(state.localModels) { Text($0.label).tag($0.id) }
+            ForEach(state.localModels) { Text($0.menuTitle).tag($0.id) }
         }
         .disabled(!state.backendConnected && state.localModels.isEmpty)
     }

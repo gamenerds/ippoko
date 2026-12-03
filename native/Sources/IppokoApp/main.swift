@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Combine
 import IppokoAudioCore
+import IppokoAvatarCore
 import SwiftUI
 
 private struct BackendMessage: Decodable {
@@ -13,9 +14,10 @@ private struct BackendMessage: Decodable {
     var id: String?, sampleRate: Double?, b64F32: String?
     var models: [ModelOption]?
     var localModels: [LocalModelOption]?
+    var sizeBytes: Int64?, totalBytes: Int64?
     var state, detail, assistantName, mode, liveMode, liveLabel, voice, focus, music, model, localModel: String?
     var personality, customPersona: String?
-    var muted, listening, musicComments: Bool?
+    var muted, listening, musicComments, speech: Bool?
     var wake: Wake?
     var usage: UsageCounts?
     var text, emoji: String?
@@ -68,6 +70,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var sigtermSource: DispatchSourceSignal?
     private var modeSeen = false
+    private var speechTimeline = SpeechTimeline()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard SingleInstance.claim() else {
@@ -84,6 +87,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         audioEngine = AudioWorkerHost()
         bridge = BridgeServer(ippokoRoot: ippokoRoot)
         observeNowPlaying()
+        if let catalog = AvatarAssets.catalog { appState.avatarLook = catalog.startupLook(saved: appState.avatarLook) }
         orbController = FloatingOrbController(state: appState, onTap: { [weak self] in self?.talkOrInterrupt() },
                                               onRightClick: { [weak self] in self?.send("cancel_listening") })
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -123,7 +127,10 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             let q = visible ? (level * 20).rounded() / 20 : 0
             if q != self.appState.audioLevel { self.appState.audioLevel = q }
         }
-        audioEngine.onPlaybackDone = { [weak self] id in self?.send("playback_done", ["id": id]) }
+        audioEngine.onPlaybackDone = { [weak self] id in
+            self?.send("playback_done", ["id": id])
+            DispatchQueue.main.async { self?.avatarFinishedClip(id) }
+        }
         audioEngine.onInputDead = { [weak self] in
             guard let self else { return }
             self.appState.flash("Mic not working", seconds: 6)
@@ -320,13 +327,13 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         guard let m = appState.localModels.first(where: { $0.id == id }), id != appState.localModelId else { return }
         appState.localModelId = id
         send("set_local_model", ["id": id])
-        appState.flash("Local model: \(m.label)")
+        appState.flash("Local model: \(m.title)")
     }
 
     func deleteLocalModel(_ model: LocalModelOption) {
         appState.deletingLocalModelIds.insert(model.id)
         send("delete_local_model", ["id": model.id])
-        appState.flash("Deleting \(model.shortLabel)…")
+        appState.flash("Deleting \(model.label)…")
     }
 
     func selectPersonality(_ key: String) {
@@ -357,6 +364,12 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     func setOrb(_ show: Bool) {
         appState.showFloatingOrb = show
         orbController.setVisible(show)
+    }
+
+    /// The avatar needs the orb below it, so showing one shows both.
+    func setAvatar(_ show: Bool) {
+        appState.showAvatar = show
+        if show && !appState.showFloatingOrb { setOrb(true) }
     }
 
     func setListening(_ on: Bool) {
@@ -432,12 +445,26 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             }
             var samples = [Float](repeating: 0, count: raw.count / MemoryLayout<Float>.size)
             _ = samples.withUnsafeMutableBytes { raw.copyBytes(to: $0) }
-            audioEngine.playPCM(id: id, sampleRate: msg.sampleRate ?? 24000, samples: samples)
+            let rate = msg.sampleRate ?? 24000
+            audioEngine.playPCM(id: id, sampleRate: rate, samples: samples)
+            guard rate.isFinite, rate > 0 else { return }
+            let frames = msg.speech == false ? nil : LipFrames(samples: samples, sampleRate: rate)
+            DispatchQueue.main.async { [weak self] in self?.avatarStartsClip(id, frames, duration: Double(samples.count) / rate) }
         case "stop_playback":
             audioEngine.stopPlayback()
         default:
             DispatchQueue.main.async { [weak self] in self?.apply(msg) }
         }
+    }
+
+    /// `frames` is nil for a chime, which takes its turn in the queue without moving the mouth.
+    private func avatarStartsClip(_ id: String, _ frames: LipFrames?, duration: TimeInterval) {
+        let delay = speechTimeline.enqueue(id: id, duration: duration, now: ProcessInfo.processInfo.systemUptime)
+        if let frames { appState.avatarSpeech.send(.clip(frames, delay: delay)) }
+    }
+
+    private func avatarFinishedClip(_ id: String) {
+        if speechTimeline.finished(id: id, now: ProcessInfo.processInfo.systemUptime) { appState.avatarSpeech.send(.stopped) }
     }
 
     private func apply(_ msg: BackendMessage) {
@@ -447,6 +474,8 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             s.models = msg.models ?? []
             s.localModels = msg.localModels ?? s.localModels
             s.deletingLocalModelIds = []
+        case "local_model_download":
+            s.localModelDownload = msg.id?.nonEmpty.map { LocalModelDownload(id: $0, sizeBytes: msg.sizeBytes ?? 0, totalBytes: msg.totalBytes ?? 0) }
         case "transcript": if let text = msg.text { s.lastTranscript = text }
         case "reply": if let text = msg.text { s.lastReply = text }
         case "spoke":
@@ -665,6 +694,7 @@ func renderUISnapshots(to dir: String) {
         s.mode = mode
         s.daemonState = daemon
         s.liveMode = live
+        s.showAvatar = false  // WebKit content can't be cached into a bitmap; --render-avatar covers it
         extra(s)
         return s
     }
@@ -680,6 +710,9 @@ func renderUISnapshots(to dir: String) {
         $0.wakeOnceTime = "09:00"
         $0.wakeOnceLabel = "tomorrow"
         $0.audioLevel = 0.35
+        $0.showFloatingOrb = true
+        $0.showAvatar = true
+        $0.avatarLook = "shino/stage"
         $0.models = [
             ModelOption(provider: "claudeAgent", model: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", group: "Claude"),
             ModelOption(provider: "claudeAgent", model: "claude-opus-5-5", label: "Claude Opus 5.5", group: "Claude"),
@@ -689,10 +722,12 @@ func renderUISnapshots(to dir: String) {
         ]
         $0.modelKey = "claudeAgent/claude-sonnet-5-5"
         $0.localModels = [
-            LocalModelOption(id: "mlx-community/Qwen3-VL-4B-Instruct-4bit", label: "Qwen3-VL 4B (MLX · ~5 GB RAM)", engine: "mlx", sizeBytes: 3_109_732_071, isUtility: true),
-            LocalModelOption(id: "mlx-community/Qwen3-VL-8B-Instruct-4bit", label: "Qwen3-VL 8B (MLX · ~8 GB RAM)", engine: "mlx", sizeBytes: 5_775_002_175),
-            LocalModelOption(id: "mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit", label: "Mistral Small 3.2 24B (MLX · ~15 GB RAM)", engine: "mlx"),
+            LocalModelOption(id: "mlx-community/Qwen3-VL-4B-Instruct-4bit", label: "Qwen3-VL 4B", note: "always loaded", quality: "bad", engine: "mlx", sizeBytes: 3_109_732_071, ramGb: 5, downloaded: true, isUtility: true),
+            LocalModelOption(id: "mlx-community/Qwen3-VL-8B-Instruct-4bit", label: "Qwen3-VL 8B", note: "", quality: "less bad", engine: "mlx", sizeBytes: 5_775_002_175, ramGb: 8, downloaded: true, isUtility: false),
+            LocalModelOption(id: "mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit", label: "Mistral Small 3.2 24B", note: "custom note", quality: "good", engine: "mlx", sizeBytes: 4_210_000_000, ramGb: 15, downloaded: false, isUtility: false),
+            LocalModelOption(id: "mlx-community/Qwen3-14B-4bit", label: "Qwen3 14B", note: "", quality: "decent", engine: "mlx", sizeBytes: 0, ramGb: 10, downloaded: false, isUtility: false),
         ]
+        $0.localModelDownload = LocalModelDownload(id: $0.localModels[2].id, sizeBytes: 4_210_000_000, totalBytes: 13_300_000_000)
         $0.localModelId = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
         $0.micOptions = CoreAudioHelper.physicalInputs()
     }
@@ -707,7 +742,7 @@ func renderUISnapshots(to dir: String) {
     let alwaysOn = state(name: "Mika", daemon: "listening", live: "always_on")
     func render(_ name: String, _ view: some View) {
         let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
-        host.frame = NSRect(origin: .zero, size: name == "settings" ? NSSize(width: 540, height: 1500) : host.fittingSize)
+        host.frame = NSRect(origin: .zero, size: name == "settings" ? NSSize(width: 540, height: 2000) : host.fittingSize)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
@@ -736,6 +771,9 @@ if CommandLine.arguments.contains("--audio-worker") {
 if let idx = CommandLine.arguments.firstIndex(of: "--render-ui"), idx + 1 < CommandLine.arguments.count {
     renderUISnapshots(to: CommandLine.arguments[idx + 1])
     exit(0)
+}
+if let idx = CommandLine.arguments.firstIndex(of: "--render-avatar"), idx + 1 < CommandLine.arguments.count {
+    AvatarRenderCheck.run(to: CommandLine.arguments[idx + 1])
 }
 let delegate = IppokoAppDelegate()
 NSApplication.shared.delegate = delegate

@@ -6,7 +6,7 @@ An always-on, natural-conversation macOS voice assistant and ADHD accountability
 
 - **macOS 14 (Sonoma) or newer** on **Apple Silicon** (M1/M2/M3/M4)
 - **RAM:** 16 GB+ unified memory recommended (8 GB works with the 4B base model; larger chat models run alongside the 4B utility worker)
-- **Disk:** ~3.9 GB for base assets (Kokoro TTS + Whisper STT + Qwen3-VL 4B), plus the size of any separate conversational model you choose
+- **Disk:** ~3.9 GB for base assets (Kokoro TTS + Smart Turn v3 + Whisper STT + Qwen3-VL 4B), plus the size of any separate conversational model you choose
 - **Tools:** [uv](https://docs.astral.sh/uv/) (manages Python 3.12 automatically) and Xcode Command Line Tools (`xcode-select --install`, for Swift 6 to build `native/Ippoko.app`)
 - **Optional:** [T3 Code](https://github.com/pingdotgg/t3code) CLI (`~/.t3/bin/t3`) only if you want background coding workers or cloud Voice Hub mode (`routing.hub_backend = "cloud"`). Everyday voice chat runs 100% locally by default.
 
@@ -26,7 +26,7 @@ An always-on, natural-conversation macOS voice assistant and ADHD accountability
    uv run ippoko setup
    ```
 
-   `ippoko setup` creates `config.toml` from `config.example.toml`, checks which base models are already cached on your Mac (Kokoro TTS ~0.34 GB, MLX Whisper ~0.48 GB, Qwen3-VL 4B ~3.1 GB), lets you pick a conversational MLX model with total disk usage shown up front, downloads only what is missing, and optionally builds `native/Ippoko.app`.
+   `ippoko setup` creates `config.toml` from `config.example.toml`, checks which base models are already cached on your Mac (Kokoro TTS ~0.34 GB, Smart Turn v3 ~9 MB, MLX Whisper ~0.48 GB, Qwen3-VL 4B ~3.1 GB), lets you pick a conversational MLX model with total disk usage shown up front, downloads only what is missing, and optionally builds `native/Ippoko.app`.
 
 3. **Start Ippoko:**
 
@@ -49,7 +49,7 @@ An always-on, natural-conversation macOS voice assistant and ADHD accountability
 
 ## Local models
 
-Model weights are never committed to this repository. They are cached locally under `models/` (Kokoro) and your Hugging Face cache (`~/.cache/huggingface/hub/`).
+Model weights are never committed to this repository. They are cached locally under `models/` (Kokoro & Smart Turn v3 ONNX) and your Hugging Face cache (`~/.cache/huggingface/hub/`).
 
 The base utility model (`mlx-community/Qwen3-VL-4B-Instruct-4bit`) stays loaded for turn-gating, tool routing, and on-device screenshot reading. You can use it for chat as well (0 extra GB) or select a separate conversational model via `ippoko setup`, **Settings → AI Model → Local Voice Model**, or `local_llm.model` in `config.toml`:
 
@@ -62,13 +62,13 @@ The base utility model (`mlx-community/Qwen3-VL-4B-Instruct-4bit`) stays loaded 
 | Mistral Small 3.2 24B | `mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit` | Yes | ~13.3 GB | ~15 GB (+4B util) |
 | Qwen3 30B-A3B MoE | `mlx-community/Qwen3-30B-A3B-4bit` | Via 4B util | ~17.2 GB | ~19 GB (+4B util) |
 
-Any compatible Hugging Face MLX repo ID can also be set directly in `config.toml` under `[local_llm] model = "..."`.
+Any compatible Hugging Face MLX repo ID can also be set directly in `config.toml` under `[local_llm] model = "..."`. To choose which models Settings and `ippoko setup` offer, list them in `model_choices` in the same section, as `"org/repo"` or `"Any Name (note) = org/repo"`.
 
 ## Highlights
 
 - **Natural always-on conversation (`mode = "always_on"`):**
   - No wake word or stop phrase required (also supports `"session"` and `"wake_word"` modes via the menu bar or `uv run ippoko mode session`).
-  - Local **Qwen3-VL 4B** evaluates every pause on-device (0 cloud tokens): `WAIT` on unfinished thoughts, `BACKCHANNEL` with instant pre-cached Kokoro clips (`"Right..."`, `"Go on."`) during long thoughts, `IGNORE` on music lyrics and ambient chatter, and `SEND` when your thought finishes.
+  - **Smart Turn v3** (~9 MB int8 ONNX, ~12 ms on CPU) detects acoustic turn ends directly on raw 16 kHz audio — skipping Whisper and the LLM on mid-thought pauses and sending confident quiet in-session replies immediately, while **Qwen3-VL 4B** handles ambient chatter, music lyrics, noisy rooms, ambiguous pauses, and `BACKCHANNEL` clips (`"Right..."`, `"Go on."`) during long thoughts.
 - **Model-directed listening control:**
   - Every Voice Hub reply returns structured `listen_mode` (`conversation`, `extended_think`, `confirm`, `standby`), `session_timeout_sec`, `pause_tolerance_sec`, and `checkin_phrase`.
   - Barge-in interrupts playback the moment you speak (automatically enabled on headphones/AirPods and whenever hardware AEC is active).
@@ -76,7 +76,7 @@ Any compatible Hugging Face MLX repo ID can also be set directly in `config.toml
   - Reads live macOS Now Playing from Spotify, Apple Music, `nowplaying-cli`, and browser tabs so song lyrics are ignored and Ippoko can drop an occasional 1-sentence comment on a new track.
 - **Renameable + expressive voices (`src/ippoko/tts.py`):**
   - Ships with **Dopa** as the default assistant and wake word (chosen for reliable Whisper wake detection), and can be renamed to anything (`uv run ippoko rename Mika --personality cozy_pal --voice cozy`).
-  - Built-in Kokoro voice presets and blends (`ippoko`, `anime`, `anime_warm`, `anime_soft`, `cozy`, `playful`, `bro`).
+  - Built-in Kokoro voice presets and blends (`ippoko`, `anime`, `anime_warm`, `anime_soft`, `cozy`, `playful`, `bro`). `playful` is the default.
 - **3-tier routing & optional T3 Code build workers:**
   - Tier 0 local fast-path (0 tokens), Tier 1 local Voice Hub (or optional low-reasoning cloud hub), Tier 2 async high-reasoning T3 Code build workers watched by `ThreadWatcher`.
 
@@ -174,6 +174,8 @@ Once per day during idle hours, `src/ippoko/memory_tidy.py` removes placeholders
 
 - **Hardware echo cancellation:** `AVAudioEngine` with Apple Voice Processing captures the mic and plays Kokoro TTS + chimes through the same audio unit so Ippoko cancels its own voice on MacBook speakers.
 - **Audio worker isolation:** Core Audio runs in a headless `--audio-worker` subprocess so device or AEC switches replace only the audio worker without restarting the menu bar UI or Python brain.
+- **Orb clicks:** Click to talk, or to send what Ippoko has heard so far. Right-click while it's listening or thinking to drop the turn. A build that has already started keeps running, and a note or volume change already made stays.
+- **Avatar (on by default):** A cel-shaded 3D character (bust only) stands on the floating status orb. Turn it off in **Settings → Avatar → Show avatar** or the menu bar popover. It blinks, nods while you talk, and lip-syncs Ippoko's replies. The first launch picks one of Shino's outfits at random and keeps it. Switch any time in Settings or the menu bar popover. The characters are Shino (School Uniform, Tailored Coat, Cozy Hoodie, Track Jacket, Stage Jacket or Apron Dress), Darkness, Vita, Victoria Rubin and Sakurada Fumiriya (School Vest or White Hoodie). The character doesn't change the voice or personality. It renders offline and never uses a camera; the mouth follows playback, not the mic. Adding outfits and characters: [native/Avatar/README.md](native/Avatar/README.md).
 - **Local code signing:** `native/build_app.sh` creates a local self-signed identity (`Ippoko Local Code Signing`) in a user-only keychain under `~/Library/Application Support/Ippoko/signing/` (`0700`). Stable code signatures stop macOS from re-prompting for Microphone access after every local rebuild. See [SECURITY.md](SECURITY.md) for details.
 - **Global hotkeys** (rebindable in **Settings**, no Accessibility permission required):
 
@@ -196,6 +198,7 @@ Once per day during idle hours, `src/ippoko/memory_tidy.py` removes placeholders
 - **Build & UI snapshots:**
   - Build bundle: `zsh native/build_app.sh`
   - Render UI snapshots: `native/.build/release/IppokoApp --render-ui /tmp/ippoko-ui`
+  - Check and capture the avatar: `native/.build/release/IppokoApp --render-avatar /tmp/ippoko-avatar`
   - Logs: `data/logs/launchd.stderr.log` and `data/logs/ippoko.log`
 
 ## Development & contributing
@@ -211,4 +214,4 @@ cd native && swift test
 
 ## License
 
-BSD 3-Clause. See [LICENSE](LICENSE).
+BSD 3-Clause. See [LICENSE](LICENSE). The bundled avatar models are CC0 and their renderer is MIT; see [native/Resources/Avatars/LICENSES.md](native/Resources/Avatars/LICENSES.md).

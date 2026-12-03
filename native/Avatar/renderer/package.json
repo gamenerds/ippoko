@@ -1,0 +1,15 @@
+{
+  "name": "ippoko-avatar-renderer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/avatar.js --bundle --minify --format=iife --target=safari17 --legal-comments=inline --outfile=../../Resources/Avatars/renderer/avatar.js"
+  },
+  "dependencies": {
+    "@pixiv/three-vrm": "3.4.4",
+    "three": "0.180.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.10"
+  }
+}

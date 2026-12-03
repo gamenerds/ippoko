@@ -31,6 +31,7 @@ from ippoko.audio import (
     send_macos_notification,
 )
 from ippoko.bridge import NativeBridge
+from ippoko.cancel import TurnCancelled, cancellable, check_cancelled
 from ippoko.config import IppokoConfig, ensure_macos, on_setting_change, set_setting, sync_from_disk
 from ippoko.file_watch import FileWatcher
 from ippoko.local_llm import LocalBrain, is_local_model_cached
@@ -42,6 +43,7 @@ from ippoko.promises import describe_proactive_schedule, honor_reply_promises
 from ippoko.registry import ThreadRegistry
 from ippoko.router import route_utterance
 from ippoko.scheduler import STANDBY_MODE_NOTE, ProactiveScheduler, restore_wake_volume
+from ippoko.smart_turn import SMART_TURN_TAIL_FRAMES, SmartTurnDetector, has_trailing_incomplete_cue
 from ippoko.stt import (
     WhisperEngine,
     contains_wake_word,
@@ -66,6 +68,10 @@ log = logging.getLogger("ippoko.daemon")
 LIVE_LISTEN_KEYS = (
     "muted", "off", "conversation", "extended_think", "confirm", "always_on", "session", "wake_word",
 )
+CLEAR_VOICE_HOLD_FRAMES = 12  # ~1s: the dips between words are still the user talking, not the room
+# How many clear-voice frames in one turn make it the user talking: ~0.4s, or ~3s where a nearby stranger is likely
+USER_VOICE_FRAMES, USER_VOICE_FRAMES_NOISY = 5, 38
+
 _SESSION_LABELS = {
     "conversation": "In conversation — just talk",
     "extended_think": "Take your time — still listening",
@@ -150,6 +156,7 @@ class IppokoDaemon:
         self.local_brain = LocalBrain(config)
         self.t3 = T3CodeClient(config, self.memory, self.registry, local_brain=self.local_brain)
         self.whisper = WhisperEngine(config.stt)
+        self.smart_turn = SmartTurnDetector(config)
         self._noise_floor = AmbientNoiseFloor()
         self.wake = self._wake_detector(config.assistant.name)
         self.music = MusicMonitor(settings=config.music)
@@ -172,6 +179,8 @@ class IppokoDaemon:
         self._proactive_queue: queue.Queue[tuple[str, bool, str | None]] = queue.Queue()
         self._in_session = self._session_checkin_sent = False
         self._session_last_activity = 0.0
+        self._turn_cancel = threading.Event()
+        self._heard_user_voice = False
         self._listen_ctrl = self._default_ctrl()
         self._last_assistant_line = ""
         self._file_watch: FileWatcher | None = None
@@ -262,9 +271,13 @@ class IppokoDaemon:
             self.trigger_manual_listen()
         self.tts.stop()
 
-    def cancel_listening(self) -> None:
+    def cancel_turn(self) -> None:
+        """Right-click on the orb: forget what is being said, or stop thinking about what was just said."""
         if self._state == DaemonState.RECORDING:
             self._turn_end_request = "cancel"
+        elif self._state in (DaemonState.TRANSCRIBING, DaemonState.THINKING) and not self._turn_cancel.is_set():
+            self._turn_cancel.set()
+            self._play(self.config.audio.cancel_sound)  # now: a model still reading its prompt takes a moment to stop
 
     def ptt_start(self) -> None:
         if not self._muted:
@@ -282,7 +295,7 @@ class IppokoDaemon:
         return set_local_model(self.config, choice, source="app")
 
     def _local_model_phase(self, choice: LocalModelChoice) -> Callable[[str], None]:
-        short = choice.label.split(" (", 1)[0]
+        short = choice.label
 
         def report(phase: str) -> None:
             if phase == "downloading":
@@ -436,7 +449,7 @@ class IppokoDaemon:
         def pulse() -> None:
             wait = pulse_after
             for _ in range(max_pulses):
-                if done.wait(wait) or self._stop_event.is_set() or self._state != DaemonState.THINKING:
+                if done.wait(wait) or self._stop_event.is_set() or self._turn_cancel.is_set() or self._state != DaemonState.THINKING:
                     return
                 self._play("thinking_pulse")
                 wait = pulse_every
@@ -544,6 +557,10 @@ class IppokoDaemon:
     def _vad(self, frame: np.ndarray) -> float:
         return self.wake.speech_prob(f32_to_i16(frame))
 
+    def _is_clear_voice(self, level: float, prob: float) -> bool:
+        """Someone talking close to the mic, well above the room (not distant chatter)."""
+        return level >= self._speech_rms_threshold(0.020, ratio=2.6, cap=0.060) and prob >= max(0.55, self.config.wake.vad_threshold)
+
     def _is_user_speech_frame(self, frame: np.ndarray) -> bool:
         return rms(frame) >= self._speech_rms_threshold() and self._vad(frame) >= self.config.wake.vad_threshold
 
@@ -598,8 +615,7 @@ class IppokoDaemon:
             level = rms(frame)
             prob = self._vad(frame) if level >= self._speech_rms_threshold() else 0.0
             soft_speech.append(prob >= vad_threshold)
-            clear = level >= self._speech_rms_threshold(0.020, ratio=2.6, cap=0.060) and prob >= max(0.55, vad_threshold)
-            streak = streak + 1 if clear else 0
+            streak = streak + 1 if self._is_clear_voice(level, prob) else 0
             if streak >= 4:
                 log.info("Barge-in detected — stopping TTS and capturing user.")
                 self.tts.stop()
@@ -673,7 +689,8 @@ class IppokoDaemon:
         if self._is_noisy_environment():
             timeout = min(timeout, 12)
         pause = ctrl.pause_tolerance_sec if ctrl else conv.default_pause_tolerance_sec
-        self._open_session(ListenControl(listen_mode="conversation", session_timeout_sec=timeout, pause_tolerance_sec=pause))
+        mode = ctrl.listen_mode if ctrl is not None and ctrl.listen_mode in ("extended_think", "confirm") else "conversation"
+        self._open_session(ListenControl(listen_mode=mode, session_timeout_sec=timeout, pause_tolerance_sec=pause))
 
     def _reply_window(self, ctrl: ListenControl | None = None, *, otherwise_open: bool = True) -> None:
         if self.config.conversation.mode == "wake_word":
@@ -723,6 +740,7 @@ class IppokoDaemon:
         self._stop_event.clear()
         self._set_state(DaemonState.STARTING, "Warming up audio & voice...")
         self.whisper.warmup()
+        self.smart_turn.warmup(auto_download=True)
         self.tts.ensure_kokoro_loaded(auto_download=True)
         if self.config.conversation.backchannels_enabled:
             self.tts.warmup_backchannels()
@@ -861,6 +879,8 @@ class IppokoDaemon:
         self, *, prefix_audio: np.ndarray, play_ack: bool, triggered_by_wake: bool, push_to_talk: bool = False
     ) -> np.ndarray | None:
         with self._busy_lock:
+            was_in_session = self._in_session
+            self._turn_cancel.clear()
             self._set_state(DaemonState.RECORDING, "Push-to-talk — release to send" if push_to_talk else "Listening...")
             if play_ack:
                 self._play(self.config.audio.ack_sound)
@@ -873,6 +893,10 @@ class IppokoDaemon:
                 )
                 push_to_talk = reason in ("push_to_talk", "user_sent")
             if not user_text:
+                level = logging.INFO if self._in_session or triggered_by_wake else logging.DEBUG
+                log.log(level, "Turn ended with nothing to send (%s, clear voice heard: %s).", reason, self._heard_user_voice)
+                if self._heard_user_voice and reason not in ("self_echo", "user_cancelled"):
+                    self._session_last_activity = time.monotonic()  # they were talking: the silence timer starts over
                 if triggered_by_wake and reason.startswith("ignored"):
                     log.info("Wake word, but what followed was background audio (%s): no conversation opened.", reason)
                     self._in_session = self._session_checkin_sent = False
@@ -894,7 +918,18 @@ class IppokoDaemon:
                 return None
             with contextlib.suppress(Exception):
                 self.memory.mark_user_interaction()
-            return self._respond(cleaned, reason, push_to_talk=push_to_talk)
+            try:
+                with cancellable(self._turn_cancel):
+                    check_cancelled()
+                    return self._respond(cleaned, reason, push_to_talk=push_to_talk)
+            except TurnCancelled:
+                log.info("Thinking cancelled from the orb (%r).", cleaned)
+                # As if it had not been said: a reply window that was open starts over, standby stays standby
+                self._in_session = was_in_session
+                self._session_last_activity = time.monotonic()
+                self._reset_mic()
+                self._set_idle_state()
+                return None
 
     def _heard(self, cleaned: str, reason: str, *, play_done: bool = True) -> None:
         if play_done:
@@ -934,6 +969,7 @@ class IppokoDaemon:
         if self._state in (DaemonState.RECORDING, DaemonState.TRANSCRIBING):
             self._set_state(DaemonState.THINKING, "Thinking...")
         commands = parse_settings(cleaned, self.config, self.local_brain)
+        check_cancelled()
         if commands:
             self._heard(cleaned, reason)
             return self._handle_settings_commands(commands)
@@ -987,6 +1023,9 @@ class IppokoDaemon:
         try:
             with contextlib.nullcontext() if local else self._thinking_feedback():
                 t3_reply = self.t3.execute_route(decision, extra_context="\n".join(n for n in notes if n))
+            if t3_reply.launched_async:
+                self._turn_cancel.clear()  # too late: the build is running, so say so
+            check_cancelled()
             thread_id, ctrl = t3_reply.thread_id, t3_reply.listen_control
             silent_standby = ctrl.listen_mode == "standby" and not t3_reply.reply
             reply_text = "" if silent_standby else (t3_reply.reply or "Done.")
@@ -1147,8 +1186,14 @@ class IppokoDaemon:
         frames = [prefix_audio.astype(np.float32, copy=True)] if prefix_audio.size else []
         prefix_sec = prefix_audio.size / SAMPLE_RATE
         has_speech = prefix_audio.size >= int(SAMPLE_RATE * 0.4)
+        heard_post_wake_speech = not (triggered_by_wake and prefix_audio.size > 0)
         started_at = speech_started_at = last_speech_at = time.monotonic()
-        last_gate_check_at = last_backchannel_at = 0.0
+        last_llm_check_at = float("-inf")
+        speech_frames = len(frames)  # how many of `frames` run up to the last speech heard
+        st_checked, st_prob = False, None  # Smart Turn's one verdict on the current pause
+        last_backchannel_at = 0.0
+        clear_voice_hold = clear_voice_frames = 0
+        self._heard_user_voice = False
         cached_transcript = ""
         woken_patient = triggered_by_wake and conv.mode in ("session", "always_on")
         initial_wait = float(self._listen_ctrl.session_timeout_sec if woken_patient else stt.initial_silence_timeout)
@@ -1156,6 +1201,9 @@ class IppokoDaemon:
         now_playing = self.music.current(max_age_sec=10.0) if self.config.music.ignore_lyrics else None
         name = self.assistant_name
         in_convo = self._in_session or triggered_by_wake
+        st = getattr(self, "smart_turn", None)
+        st_cfg = self.config.smart_turn
+        use_smart_turn = st is not None and st.available
         self._turn_end_request = None
 
         def orb_request(transcript: str = "") -> tuple[str, str] | None:
@@ -1201,27 +1249,86 @@ class IppokoDaemon:
             frames.append(frame)
             if elapsed < chime_guard_sec:
                 continue
-            level = self._observe_ambient(frame)
-            threshold = self._speech_rms_threshold(0.010)
+            level, threshold = rms(frame), self._speech_rms_threshold(0.010)
             loud = max(0.032, threshold * 2.2)
-            if level >= threshold and (self._vad(frame) >= self.config.wake.vad_threshold or level >= loud):
+            prob = self._vad(frame) if level >= threshold else 0.0
+            # The user's own voice is not room noise: counting it raised the threshold until they were cut off mid-sentence.
+            if self._is_clear_voice(level, prob):
+                clear_voice_hold = CLEAR_VOICE_HOLD_FRAMES
+                clear_voice_frames += 1
+                needed = USER_VOICE_FRAMES_NOISY if self._is_noisy_environment() else USER_VOICE_FRAMES
+                self._heard_user_voice = self._heard_user_voice or clear_voice_frames >= needed
+            elif clear_voice_hold:
+                clear_voice_hold -= 1
+            else:
+                self._observe_ambient(frame)
+            if level >= threshold and (prob >= self.config.wake.vad_threshold or level >= loud):
                 if not has_speech:
                     has_speech, speech_started_at = True, now
-                last_speech_at = now
+                heard_post_wake_speech = True
+                last_speech_at, speech_frames = now, len(frames)
+                last_llm_check_at, st_checked, st_prob = float("-inf"), False, None
                 continue
             if not has_speech:
                 continue
 
             pause_sec = now - last_speech_at
             speech_sec = last_speech_at - speech_started_at + prefix_sec
-            min_pause = 0.85 if self._listen_ctrl.listen_mode == "confirm" else 1.45
-            if pause_sec < min_pause or now - last_gate_check_at < 0.85:
+            listen_mode = self._listen_ctrl.listen_mode
+            llm_min_pause = 0.85 if listen_mode == "confirm" else 1.45
+            long_pause_limit = max(pause_tol * 3.5, 12.0)
+
+            potential_bc = (
+                conv.backchannels_enabled
+                and now - last_backchannel_at >= conv.backchannel_min_gap_sec
+                and speech_sec >= conv.backchannel_min_speech_sec
+                and pause_sec >= conv.backchannel_min_pause_sec
+            )
+
+            if use_smart_turn:
+                if listen_mode == "confirm":
+                    st_min_pause = min(float(st_cfg.min_pause_sec), llm_min_pause)
+                elif listen_mode == "extended_think":
+                    st_min_pause = float(st_cfg.extended_think_min_pause_sec)
+                else:
+                    st_min_pause = float(st_cfg.min_pause_sec)
+                if triggered_by_wake and not heard_post_wake_speech:
+                    st_min_pause = max(st_min_pause, chime_guard_sec + 0.55)
+                if pause_sec < st_min_pause:
+                    continue
+                if not st_checked:
+                    st_checked = True
+                    st_pred = st.predict(np.concatenate(frames[: speech_frames + SMART_TURN_TAIL_FRAMES]))
+                    if st_pred is not None:
+                        st_prob = st_pred.probability
+                        log.debug("SmartTurn p=%.2f (%.0fms, pause=%.1fs, speech=%.1fs)",
+                                  st_prob, st_pred.latency_ms, pause_sec, speech_sec)
+            if (
+                st_prob is not None and st_prob < float(st_cfg.incomplete_threshold)
+                and pause_sec < pause_tol and not potential_bc
+            ):
                 continue
-            last_gate_check_at = now
+            smart_turn_complete = st_prob is not None and st_prob >= float(st_cfg.complete_threshold)
+            if (pause_sec < llm_min_pause and not smart_turn_complete) or now - last_llm_check_at < 0.85:
+                continue
             audio = np.concatenate(frames)
             if audio.size < int(SAMPLE_RATE * 0.35):
                 continue
-            transcript = self.whisper.transcribe(audio, fast=True, initial_prompt=wake_prompt(name))
+
+            last_llm_check_at = now
+            music_playing = bool(now_playing and now_playing.playing)
+            # In a conversation, a clear close voice is the user: their words are never thrown away as background chatter.
+            user_voice = in_convo and self._heard_user_voice
+            noisy = self._is_noisy_environment() and not user_voice
+            can_fast_send = (
+                smart_turn_complete
+                and in_convo
+                and not noisy
+                and not music_playing
+                and not potential_bc
+            )
+
+            transcript = self.whisper.transcribe(audio, fast=not can_fast_send, initial_prompt=wake_prompt(name))
             if not transcript and in_convo and pause_sec >= 1.6 and speech_sec >= 0.6:
                 transcript = self.whisper.transcribe(audio, fast=False)
             cached_transcript = transcript
@@ -1238,18 +1345,43 @@ class IppokoDaemon:
                 return "", "self_echo"
             if split_at_stop_phrase(transcript, stt.stop_phrase)[0]:
                 return transcript, "stop_phrase"
+            if triggered_by_wake and not strip_leading_wake_word(transcript, name):
+                log.debug("Heard wake word only (%r); waiting for request.", transcript)
+                del frames[: speech_frames + SMART_TURN_TAIL_FRAMES]  # keep the rest: it may hold the request's soft onset
+                speech_frames, prefix_sec, has_speech = 0, 0.0, False
+                heard_post_wake_speech = True
+                cached_transcript = ""
+                continue
 
-            addressed = self._in_session or triggered_by_wake
+            addressed = in_convo
             allow_bc = (
                 conv.backchannels_enabled and now - last_backchannel_at >= conv.backchannel_min_gap_sec
                 and speech_sec >= conv.backchannel_min_speech_sec and pause_sec >= conv.backchannel_min_pause_sec
                 and (addressed or contains_wake_word(transcript, name))
             )
+            trailing_incomplete = False
+            if can_fast_send and not allow_bc:
+                if has_trailing_incomplete_cue(transcript):
+                    trailing_incomplete = True
+                    log.debug(
+                        "SmartTurn [HOLD] (p=%.2f, pause=%.1fs): trailing filler/connective in %r",
+                        st_prob or 0.0, pause_sec, transcript,
+                    )
+                    if pause_sec < llm_min_pause:
+                        continue
+                else:
+                    log.debug(
+                        "SmartTurn [SEND] (p=%.2f, pause=%.1fs, speech=%.1fs): %r",
+                        st_prob or 0.0, pause_sec, speech_sec, transcript,
+                    )
+                    return transcript, f"smart_turn:{st_prob:.2f}"
+
             gate = self.local_brain.evaluate_turn(
-                transcript, assistant_name=name, in_session=addressed, listen_mode=self._listen_ctrl.listen_mode,
+                transcript, assistant_name=name, in_session=addressed, listen_mode=listen_mode,
                 last_assistant_line=self._last_assistant_line, speech_sec=speech_sec, pause_sec=pause_sec,
                 pause_tolerance_sec=pause_tol, now_playing=now_playing, backchannels_allowed=allow_bc,
-                noisy_environment=self._is_noisy_environment() or conv.mode == "wake_word",
+                noisy_environment=noisy, standby=conv.mode == "wake_word" and not user_voice,
+                smart_turn_complete=smart_turn_complete and not trailing_incomplete,
             )
             log.debug("TurnGate [%s] (pause=%.1fs, speech=%.1fs): %r (%s)", gate.action, pause_sec, speech_sec, transcript,
                       gate.reason)
@@ -1259,7 +1391,7 @@ class IppokoDaemon:
                 log.log(loudness, "Ignored (%s): %r", gate.reason, transcript)
                 return "", f"ignored:{gate.reason}"
             if gate.action == "SEND":
-                if stt.model != stt.fast_model:
+                if stt.model != stt.fast_model and not can_fast_send:
                     return self._transcribe_final(audio) or transcript, gate.reason
                 return transcript, gate.reason
             if gate.action == "BACKCHANNEL":
@@ -1268,7 +1400,8 @@ class IppokoDaemon:
                 time.sleep(0.12)
                 self._drain_audio()
                 last_speech_at = time.monotonic()
-            elif pause_sec >= max(pause_tol * 3.5, 12.0):
+                last_llm_check_at = float("-inf")
+            elif pause_sec >= long_pause_limit:
                 if in_convo or (contains_wake_word(transcript, name) and len(transcript.split()) >= 4):
                     return transcript, "long_pause_flush"
                 return "", "abandoned_fragment"

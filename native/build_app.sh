@@ -13,6 +13,7 @@ mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp "$(swift build -c release --show-bin-path)/IppokoApp" "$CONTENTS/MacOS/IppokoApp"
 [[ -f Resources/AppIcon.icns ]] || swift make_icon.swift
 cp Resources/AppIcon.icns "$CONTENTS/Resources/AppIcon.icns"
+cp -R Resources/Avatars "$CONTENTS/Resources/Avatars"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

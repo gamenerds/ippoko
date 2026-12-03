@@ -10,6 +10,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +19,7 @@ from huggingface_hub import constants as hf_constants
 import ippoko.daemon as daemon_mod
 import ippoko.llama_server as llama_mod
 import ippoko.local_llm as local_llm_mod
+import ippoko.models as models_mod
 from helpers import make_daemon, make_host, wait_for
 from ippoko.config import IppokoConfig, load_config, on_setting_change, sync_from_disk
 from ippoko.daemon import DaemonState
@@ -405,15 +407,128 @@ def test_native_host_lists_reports_and_switches_local_models(tmp_path: Path, mon
     host._send_model_catalog()
     payload = host.bridge.send.call_args[0][0]
     assert payload["type"] == "model_catalog"
-    assert [m["id"] for m in payload["local_models"]] == [QWEN4, QWEN8, MISTRAL24, LLAMA8, QWEN14, QWEN30]
-    assert payload["local_models"][2] == {"id": MISTRAL24, "label": find_local_model(MISTRAL24).label, "engine": "mlx", "size_bytes": 0,
-                                          "is_utility": False}
+    assert [m["id"] for m in payload["local_models"]] == [QWEN4, LLAMA8, QWEN8, QWEN14, MISTRAL24, QWEN30]
+    assert payload["local_models"][4] == {"id": MISTRAL24, "label": "Mistral Small 3.2 24B", "note": "", "quality": "good", "engine": "mlx",
+                                          "size_bytes": 0, "ram_gb": 15, "downloaded": False, "is_utility": False}
     assert host._meta()["local_model"] == QWEN4
 
     host._on_message({"type": "set_local_model", "id": MISTRAL24})
     d.switch_local_model.assert_called_once_with(find_local_model(MISTRAL24))
     host._on_message({"type": "set_local_model", "id": "not/a-model"})
     d.switch_local_model.assert_called_once()
+
+
+def test_app_always_lists_the_model_in_use(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.local_llm.model = "someone/My-Chat-Model-4bit"
+    host = make_host(cfg, MagicMock())
+    monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    host._send_model_catalog()
+    listed = host.bridge.send.call_args[0][0]["local_models"]
+    assert [m["id"] for m in listed] == [QWEN4, LLAMA8, QWEN8, QWEN14, MISTRAL24, QWEN30, cfg.local_llm.model]
+    assert listed[-1]["label"] == "My Model"
+
+
+def test_custom_models_get_readable_names_and_ram(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.local_llm.model_choices = ["My Pick (Spicy) = a/Some-Long-Repo-4bit", "b/Foo-Small-3.2-24B-Instruct-2506-MLX-mixed_3_4", "c/Offline-12B-mlx-4Bit"]
+    cfg.local_llm.model = "a/Some-Long-Repo-4bit"
+    host = make_host(cfg, MagicMock())
+    monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setattr(models_mod, "_download_sizes", {})
+    repos = {"a/Some-Long-Repo-4bit": 8_900_000_000, "b/Foo-Small-3.2-24B-Instruct-2506-MLX-mixed_3_4": 11_800_000_000}
+
+    def model_info(_api, repo: str, **_kw):  # noqa: ANN001, ANN202
+        if repo not in repos:
+            raise OSError("offline")
+        return SimpleNamespace(siblings=[SimpleNamespace(rfilename="m.safetensors", size=repos[repo]), SimpleNamespace(rfilename="demo.mp4", size=10**10)])
+
+    monkeypatch.setattr("huggingface_hub.HfApi.model_info", model_info)
+    host._refresh_local_models()
+    rows = [(m["label"], m["note"], m["ram_gb"]) for m in host.bridge.send.call_args[0][0]["local_models"]]
+    assert rows == [("Qwen3-VL 4B", "always loaded", 5), ("My Pick", "Spicy", 11), ("Foo Small 3.2 24B", "", 14), ("Offline 12B", "", 0)]
+    assert current_local_model(cfg).label == "My Pick"
+
+
+def test_app_sees_download_progress_until_it_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    hub = tmp_path / "hub"
+    monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(hub))
+    monkeypatch.setattr(models_mod, "_download_sizes", {QWEN8: 500})
+    partial = hub / f"models--{QWEN8.replace('/', '--')}" / "blobs"
+    partial.mkdir(parents=True)
+    (partial / "x.incomplete").write_bytes(b"w" * 120)
+    brain = LocalBrain(cfg)
+    host = make_host(cfg, MagicMock(local_brain=brain))
+
+    def download(_repo: str, *, local_files_only: bool = False) -> Path:
+        if local_files_only:
+            raise FileNotFoundError
+        assert host._report_download("") == QWEN8
+        raise OSError("connection lost")
+
+    monkeypatch.setattr("mlx_vlm.utils.get_model_path", download)
+    with pytest.raises(OSError, match="connection lost"):
+        brain._load_mlx(QWEN8)
+    host.bridge.send.assert_called_once_with({"type": "local_model_download", "id": QWEN8, "size_bytes": 120, "total_bytes": 500})
+    assert host._report_download(QWEN8) == ""
+    assert [c.args[0]["type"] for c in host.bridge.send.call_args_list[1:]] == ["local_model_download", "model_catalog"]
+    assert host.bridge.send.call_args_list[1].args[0]["id"] == ""
+
+
+def test_chat_quality_follows_model_size() -> None:
+    names = ["Qwen3-VL 4B", "Qwen3-VL 8B", "Foo 12B R1", "Qwen3 14B", "Mistral Small 3.2 24B", "Qwen3 30B-A3B MoE", "Mystery"]
+    ratings = [models_mod.chat_quality(LocalModelChoice(id="a/b", label=n, engine="mlx", repo="a/b")) for n in names]
+    assert ratings == ["bad", "less bad", "decent", "decent", "good", "good", ""]
+    assert models_mod.chat_quality(LocalModelChoice(id="a/b", label="Mine", engine="mlx", repo="a/Foo-12B-4bit")) == "decent"
+
+
+def test_a_partial_snapshot_does_not_count_as_downloaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A folder with only a README made Ippoko skip the download and fail to load the model."""
+    monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(tmp_path))
+    choice = find_local_model(QWEN8)
+    snapshot = tmp_path / f"models--{QWEN8.replace('/', '--')}" / "snapshots" / "abc"
+    snapshot.mkdir(parents=True)
+    monkeypatch.setattr("mlx_vlm.utils.get_model_path", lambda *_a, **_k: snapshot)
+
+    def cached() -> bool:
+        assert models_mod.is_downloaded(choice) == (local_llm_mod.cached_mlx_snapshot(QWEN8) is not None)
+        return models_mod.is_downloaded(choice)
+
+    (snapshot / "README.md").write_text("hi")
+    assert not cached()
+    (snapshot / "config.json").write_text("{}")
+    assert not cached()
+    (snapshot / "model-00001-of-00002.safetensors").write_bytes(b"w")
+    assert not cached(), "one shard is still missing"
+    (snapshot / "model-00002-of-00002.safetensors").write_bytes(b"w")
+    assert cached()
+
+    for shard in snapshot.glob("*.safetensors"):
+        shard.unlink()
+    (snapshot / "model.safetensors").write_bytes(b"w")
+    (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors"}}))
+    assert cached(), "Qwen3-VL 4B's index names shards its repo doesn't have"
+
+
+def test_model_choices_replace_the_built_in_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('[local_llm]\nmodel = "a/One"\nmodel_choices = ["a/One", "b/Two"]\n', encoding="utf-8")
+    cfg = load_config(str(cfg_path))
+    d = MagicMock()
+    host = make_host(cfg, d)
+    hub = tmp_path / "hub"
+    monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(hub))
+    (hub / "models--b--Two").mkdir(parents=True)
+    (hub / "models--b--Two" / "w").write_bytes(b"w" * 70)
+    host._send_model_catalog()
+    listed = host.bridge.send.call_args[0][0]["local_models"]
+    assert [(m["id"], m["size_bytes"]) for m in listed] == [(QWEN4, 0), ("a/One", 0), ("b/Two", 70)]
+
+    host._on_message({"type": "set_local_model", "id": "b/Two"})
+    assert d.switch_local_model.call_args[0][0].repo == "b/Two"
+    host._on_message({"type": "delete_local_model", "id": "b/Two"})
+    assert wait_for(lambda: not (hub / "models--b--Two").exists())
 
 
 @pytest.fixture()
@@ -439,7 +554,7 @@ def test_app_switch_reloads_once_and_returns_to_listening(switch_daemon, monkeyp
     d.t3.reset_thread.assert_called_once()
     d.t3.invalidate_local_hub_cache.assert_called_once()
     d.t3.prewarm_local_hub.assert_called_once_with(background=True)
-    short = find_local_model(MISTRAL24).label.split(" (", 1)[0]
+    short = find_local_model(MISTRAL24).label
     assert (DaemonState.STARTING, f"Warming up {short}...") in states
     assert MISTRAL24 in cfg_path.read_text(encoding="utf-8")
     assert sync_from_disk(cfg) is False, "our own write is not seen as an external edit"
@@ -462,7 +577,7 @@ def test_app_switch_to_uncached_model_shows_downloading_then_warming(
     d.local_brain.reload.side_effect = fake_reload
     assert d.switch_local_model(find_local_model(LLAMA8)) is True
     assert wait_for(lambda: states[-1][0] == DaemonState.IDLE)
-    short = find_local_model(LLAMA8).label.split(" (", 1)[0]
+    short = find_local_model(LLAMA8).label
     dl_idx = states.index((DaemonState.DOWNLOADING, f"Downloading {short}..."))
     warm_idx = states.index((DaemonState.STARTING, f"Warming up {short}..."))
     assert dl_idx < warm_idx < len(states) - 1
@@ -529,6 +644,8 @@ def test_cached_mlx_snapshot_uses_get_model_path_local_only(tmp_path: Path, monk
 
     monkeypatch.setattr(mlx_vlm.utils, "get_model_path", fake_get_model_path)
     assert local_llm_mod.cached_mlx_snapshot("org/missing") is None
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"w")
     assert local_llm_mod.cached_mlx_snapshot("org/cached") == tmp_path
     assert seen == [("org/missing", True), ("org/cached", True)]
 

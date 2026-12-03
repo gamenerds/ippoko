@@ -184,7 +184,7 @@ def play_sound(sound_name: str, *, output_device: int | None = None, blocking: b
     wav = _chime(sound_name)
     bridge = get_active_bridge()
     if bridge is not None:
-        bridge.play(wav, _CHIME_RATE, blocking=blocking)
+        bridge.play(wav, _CHIME_RATE, blocking=blocking, speech=False)  # a chime must not move the avatar's mouth
         return
 
     def _play() -> None:

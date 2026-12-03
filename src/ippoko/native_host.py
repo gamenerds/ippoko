@@ -13,12 +13,18 @@ from ippoko.config import IppokoConfig, parse_hhmm, set_setting
 from ippoko.daemon import DaemonState, IppokoDaemon
 from ippoko.models import (
     CATALOG,
-    LOCAL_CATALOG,
     UTILITY_MODEL,
+    LocalModelChoice,
+    chat_quality,
     current_local_model,
     delete_local_model_cache,
+    fetch_download_size,
     find_local_model,
+    is_downloaded,
+    known_download_size,
+    local_catalog,
     local_model_disk_sizes,
+    repo_disk_size,
 )
 from ippoko.models import current as current_model
 from ippoko.models import find as find_model
@@ -104,10 +110,42 @@ class NativeHost:
 
     def _send_model_catalog(self) -> None:
         models = [{"provider": c.provider, "model": c.model, "label": c.label, "group": c.provider_label} for c in CATALOG]
-        sizes = local_model_disk_sizes()
-        local_models = [{"id": c.id, "label": c.label, "engine": c.engine, "size_bytes": sizes.get(c.id, 0),
-                         "is_utility": c.id == UTILITY_MODEL} for c in LOCAL_CATALOG]
+        choices = local_catalog(self.config)
+        sizes = local_model_disk_sizes(choices)
+        local_models = []
+        for c in choices:
+            size, downloaded = sizes.get(c.id, 0), is_downloaded(c)
+            weights = known_download_size(c.repo) or (size if downloaded else 0)
+            ram = c.ram_gb or (round(weights / 1e9 + 2) if weights else 0)  # weights plus context and buffers; 0 = unknown
+            local_models.append({"id": c.id, "label": c.label, "note": c.note, "quality": chat_quality(c), "engine": c.engine, "size_bytes": size, "ram_gb": ram,
+                                 "downloaded": downloaded, "is_utility": c.id == UTILITY_MODEL})
+        local_models.sort(key=lambda m: m["ram_gb"] or float("inf"))  # unknown last
         self.bridge.send({"type": "model_catalog", "models": models, "local_models": local_models})
+
+    def _refresh_local_models(self) -> None:
+        self._send_model_catalog()
+        unsized = [c.repo for c in local_catalog(self.config) if not find_local_model(c.id) and not known_download_size(c.repo)]
+        if any([fetch_download_size(repo) for repo in unsized]):
+            self._send_model_catalog()
+
+    def _report_download(self, previous: str) -> str:
+        """Tell the app how far the running model download is; returns its repo ("" = none)."""
+        repo = self.daemon.local_brain.downloading if self.daemon else ""
+        if repo:
+            self.bridge.send({"type": "local_model_download", "id": repo, "size_bytes": repo_disk_size(repo),
+                              "total_bytes": fetch_download_size(repo)})
+        elif previous:
+            self.bridge.send({"type": "local_model_download", "id": ""})
+            self._send_model_catalog()
+        return repo
+
+    def _watch_downloads(self) -> None:
+        repo = ""
+        while not self._stop.wait(1.0):
+            try:
+                repo = self._report_download(repo)
+            except Exception as exc:
+                log.debug("Download progress failed: %s", exc)
 
     def _on_reconnect(self) -> None:
         self._send_model_catalog()
@@ -130,8 +168,11 @@ class NativeHost:
             set_voice_preset(self.config, preset, source="app")
             _bg(d.tts.warmup_backchannels)
 
+    def _find_local_model(self, msg: dict[str, Any]) -> LocalModelChoice | None:
+        return next((c for c in local_catalog(self.config) if c.id == msg.get("id")), None)
+
     def _delete_local_model(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
-        choice = find_local_model(str(msg.get("id", "")))
+        choice = self._find_local_model(msg)
         if choice is None:
             return
 
@@ -167,7 +208,7 @@ class NativeHost:
 
     _HANDLERS: dict[str, Callable[[NativeHost, IppokoDaemon, dict[str, Any]], None]] = {
         "talk_now": lambda h, d, m: d.trigger_manual_listen(),
-        "cancel_listening": lambda h, d, m: d.cancel_listening(),
+        "cancel_listening": lambda h, d, m: d.cancel_turn(),
         "interrupt": lambda h, d, m: d.interrupt(),
         "set_listening": lambda h, d, m: d.set_listening(bool(m.get("enabled", True))),
         "ptt_start": lambda h, d, m: d.ptt_start(),
@@ -177,8 +218,8 @@ class NativeHost:
         "preview_voice": lambda h, d, m: _bg(
             d.tts.speak, f"Hey, it's {h.config.assistant.name.strip() or 'Dopa'}. This is how I sound now. Ready when you are."),
         "set_model": lambda h, d, m: (c := find_model(str(m.get("provider", "")), str(m.get("model", "")))) and d.switch_model(c),
-        "set_local_model": lambda h, d, m: (c := find_local_model(str(m.get("id", "")))) and d.switch_local_model(c),
-        "refresh_local_models": lambda h, d, m: _bg(h._send_model_catalog),
+        "set_local_model": lambda h, d, m: (c := h._find_local_model(m)) and d.switch_local_model(c),
+        "refresh_local_models": lambda h, d, m: _bg(h._refresh_local_models),
         "delete_local_model": _delete_local_model,
         "set_music_comments": lambda h, d, m: d.set_music_comments(bool(m.get("enabled", True)), source="app"),
         "set_muted": lambda h, d, m: d.set_muted(bool(m.get("muted"))),
@@ -232,6 +273,8 @@ class NativeHost:
             early, self._pending = self._pending, []
         for m in early:
             self._on_message(m)
+        _bg(self._refresh_local_models)
+        threading.Thread(target=self._watch_downloads, name="model-downloads", daemon=True).start()
         threading.Thread(target=self._mic_health_check, name="native-mic-check", daemon=True).start()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda _signum, _frame: self.stop())

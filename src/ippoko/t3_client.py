@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ippoko.audio import canonical_volume_spec
+from ippoko.cancel import check_cancelled, run_cancellable
 from ippoko.config import IppokoConfig, stamp
 from ippoko.memory import MemoryStore
 from ippoko.models import effort_option
@@ -411,6 +412,7 @@ class T3CodeClient:
             self._local_hub.reset()
 
     def execute_route(self, decision: RouteDecision, *, force_new_thread: bool = False, extra_context: str = "") -> T3Reply:
+        check_cancelled()
         now = datetime.now()
         self.memory.mark_user_interaction(now)
         if decision.action == "local_reply":
@@ -493,6 +495,7 @@ class T3CodeClient:
         eb = reply.escalate_build
         if eb is None or not eb.task.strip():
             return reply
+        check_cancelled()
         proj = ((match_project_in_text(f"in {eb.project}", self.config) if eb.project else None)
                 or match_project_in_text(eb.task, self.config) or self._scratch)
         log.info(
@@ -615,8 +618,12 @@ class T3CodeClient:
         if not Path(cmd[0]).exists():
             raise RuntimeError(f"T3 Code CLI not found at {cmd[0]}. Open T3 Code once to install ~/.t3/bin/t3.")
         log.info("Running T3 Code: %s", " ".join(cmd[:12]))
-        proc = subprocess.run(cmd, input=stdin_text, text=True, capture_output=True,
-                              timeout=self.config.t3.timeout_seconds if wait else 30, check=False)
+
+        def run() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(cmd, input=stdin_text, text=True, capture_output=True,
+                                  timeout=self.config.t3.timeout_seconds if wait else 30, check=False)
+
+        proc = run_cancellable(run) if wait else run()  # a background launch takes a moment and must be recorded once it starts
         stdout, stderr = (proc.stdout or "").strip(), (proc.stderr or "").strip()
         parsed = _last_json(stdout)
         if proc.returncode == 2:

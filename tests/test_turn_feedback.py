@@ -70,7 +70,7 @@ def test_click_with_nothing_recorded_ends_the_turn_empty(listening) -> None:  # 
     d.whisper.transcribe.assert_not_called()
 
 
-@pytest.mark.parametrize(("act", "heard"), [("trigger_manual_listen", ("finish this thought", "user_sent")), ("cancel_listening", ("", "user_cancelled"))])
+@pytest.mark.parametrize(("act", "heard"), [("trigger_manual_listen", ("finish this thought", "user_sent")), ("cancel_turn", ("", "user_cancelled"))])
 def test_click_during_transcription_skips_the_turn_gate(listening, act: str, heard: tuple[str, str]) -> None:  # noqa: ANN001
     d = listening
 
@@ -86,7 +86,7 @@ def test_click_during_transcription_skips_the_turn_gate(listening, act: str, hea
 
 
 @pytest.mark.parametrize("verdict", ["IGNORE", "WAIT"])
-@pytest.mark.parametrize(("act", "heard"), [("trigger_manual_listen", ("finish this thought", "user_sent")), ("cancel_listening", ("", "user_cancelled"))])
+@pytest.mark.parametrize(("act", "heard"), [("trigger_manual_listen", ("finish this thought", "user_sent")), ("cancel_turn", ("", "user_cancelled"))])
 def test_click_while_the_turn_gate_decides_overrides_it(listening, verdict: str, act: str, heard: tuple[str, str]) -> None:  # noqa: ANN001
     d = listening
 

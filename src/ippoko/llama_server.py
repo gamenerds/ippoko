@@ -17,6 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ippoko.cancel import run_cancellable
 from ippoko.config import IppokoConfig, write_atomic
 from ippoko.models import LocalModelChoice
 
@@ -317,5 +318,9 @@ class LlamaServerBackend:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+
+        def fetch() -> dict[str, Any]:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        return run_cancellable(fetch)
