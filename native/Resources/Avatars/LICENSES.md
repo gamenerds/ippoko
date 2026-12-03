@@ -16,7 +16,7 @@ All the models are built from sample models that pixiv Inc. (VRoid Project) has 
 | `fumiriya/school.vrm` | Sakurada Fumiriya | [Sakurada Fumiriya](https://vroid.pixiv.help/hc/en-us/articles/360014788554-Sakurada-Fumiriya) |
 | `fumiriya/hoodie.vrm` | HairSample_Male, hair included, shown as Sakurada Fumiriya's White Hoodie | The list of CC0 sample models above, which names it |
 
-Ippoko’s additions to the hoodie, track jacket and stage jacket use the [project’s BSD 3-Clause license](licenses/Ippoko.txt). Their VRM metadata links to that license. The underlying pixiv assets retain their CC0 dedication.
+Ippoko’s additions to the hoodie, track jacket and stage jacket use the [project’s MIT license](licenses/Ippoko.txt). Their VRM metadata links to that license. The underlying pixiv assets retain their CC0 dedication.
 
 The model pages say:
 

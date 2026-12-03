@@ -214,4 +214,4 @@ cd native && swift test
 
 ## License
 
-BSD 3-Clause. See [LICENSE](LICENSE). The bundled avatar models are CC0 and their renderer is MIT; see [native/Resources/Avatars/LICENSES.md](native/Resources/Avatars/LICENSES.md).
+MIT. See [LICENSE](LICENSE). The bundled avatar models are CC0 and their renderer is MIT; see [native/Resources/Avatars/LICENSES.md](native/Resources/Avatars/LICENSES.md).
