@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import logging
+import queue
 import re
 import subprocess
 import threading
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -158,6 +159,7 @@ class SpeechSynthesizer:
         self.output_device = output_device
         self._kokoro: Any = None
         self._stop_event = threading.Event()
+        self._on_stop: Callable[[], None] | None = None
         self._say_proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
         self._backchannel_cache: dict[str, tuple[np.ndarray, int]] = {}
@@ -287,6 +289,8 @@ class SpeechSynthesizer:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if (on_stop := self._on_stop) is not None:
+            on_stop()
         bridge = get_active_bridge()
         if bridge is not None:
             bridge.stop_playback()
@@ -297,16 +301,28 @@ class SpeechSynthesizer:
             with suppress(Exception):
                 proc.terminate()
 
-    def speak(self, text: str) -> None:
-        sentences = split_sentences(text, self._pronounce)
+    def speak(self, text: str | Iterable[str], *, on_stop: Callable[[], None] | None = None) -> None:
+        """
+        Say `text`, or the pieces of a text still being written: each piece is said as it comes, "" means "wait".
+        `stop()` calls `on_stop` at once, while `speak` may first have to finish the sentence it is synthesizing.
+        """
+        sentences: Iterable[str] = split_sentences(text, self._pronounce) if isinstance(text, str) else self._sentences(text)
         if not sentences:
             return
         with self._lock:
             self._stop_event.clear()
+            self._on_stop = on_stop
             if self.ensure_kokoro_loaded(auto_download=True):
                 self._speak_kokoro(sentences)
-            else:
-                self._speak_macos_say(plain_text(" ".join(sentences)))
+                return
+            for line in [" ".join(sentences)] if isinstance(text, str) else sentences:
+                self._speak_macos_say(plain_text(line))
+
+    def _sentences(self, pieces: Iterable[str]) -> Iterator[str]:
+        for piece in pieces:
+            if self._stop_event.is_set():
+                return
+            yield from split_sentences(piece.strip(), self._pronounce)
 
     def _pronounce(self, text: str) -> str:
         try:
@@ -327,31 +343,42 @@ class SpeechSynthesizer:
             sentence = plain_text(sentence)
         return self._kokoro.create(sentence, voice=voice_param, speed=speed, lang=lang)
 
-    def _synth(self, sentence: str, voice: tuple[Any, float, str], target_sr: int | None, last: bool) -> tuple[np.ndarray, int] | None:
+    def _synth(self, sentence: str, voice: tuple[Any, float, str], target_sr: int | None) -> tuple[np.ndarray, int] | None:
         if self._stop_event.is_set():
             return None
         samples, sr = self._kokoro_create(sentence, *voice)
         if self._stop_event.is_set():
             return None
-        return self._prepare_audio(samples, int(sr), target_sr=target_sr or int(sr), tail_sec=0.08 if last else 0.07)
+        return self._prepare_audio(samples, int(sr), target_sr=target_sr or int(sr), tail_sec=0.08)
 
     def _clips(
-        self, sentences: list[str], voice: tuple[Any, float, str], target_sr: int | None, on_error: Callable[[Exception, str], None]
+        self, sentences: Iterable[str], voice: tuple[Any, float, str], target_sr: int | None, on_error: Callable[[Exception, str], None]
     ) -> Iterator[tuple[np.ndarray, int]]:
-        last = len(sentences) - 1
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            jobs = [(s, pool.submit(self._synth, s, voice, target_sr, i == last)) for i, s in enumerate(sentences)]
-            for sentence, job in jobs:
-                try:
-                    clip = job.result()
-                except Exception as exc:
-                    on_error(exc, sentence)
-                    continue
-                if clip is None:
-                    return
-                yield clip
+        made: queue.SimpleQueue[tuple[str, tuple[np.ndarray, int] | Exception | None] | None] = queue.SimpleQueue()
 
-    def _speak_kokoro(self, sentences: list[str]) -> None:
+        def synth_ahead() -> None:
+            try:
+                for sentence in sentences:
+                    try:
+                        clip = self._synth(sentence, voice, target_sr)
+                    except Exception as exc:
+                        clip = exc
+                    made.put((sentence, clip))
+                    if clip is None:
+                        return
+            finally:
+                made.put(None)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(synth_ahead)
+            for sentence, clip in iter(made.get, None):
+                if isinstance(clip, Exception):
+                    on_error(clip, sentence)
+                elif clip is not None:
+                    yield clip
+            job.result()
+
+    def _speak_kokoro(self, sentences: Iterable[str]) -> None:
         spec, speed, lang = resolve_voice_settings(self.config)
         voice = (self._resolve_kokoro_voice_param(spec), speed, lang)
         bridge = get_active_bridge()
@@ -367,16 +394,18 @@ class SpeechSynthesizer:
             self._speak_macos_say(plain_text(sentence))
 
         out_sr = self._resolve_output_samplerate(24000)
+        taken: list[str] = []
+        noted = (taken.append(s) or s for s in sentences)
         try:
-            with self._output_stream(out_sr) as stream:
-                for audio, _ in self._clips(sentences, voice, out_sr, say_instead):
+            with self._output_stream(out_sr) as stream, closing(self._clips(noted, voice, out_sr, say_instead)) as clips:
+                for audio, _ in clips:
                     self._write(stream, audio)
                 if self._stop_event.is_set():
                     with suppress(Exception):
                         stream.abort()
         except Exception as exc:
             log.warning("Kokoro playback failed (%s); falling back to macOS say.", exc)
-            self._speak_macos_say(plain_text(" ".join(sentences)))
+            self._speak_macos_say(plain_text(" ".join([*taken, *noted])))
 
     def _speak_macos_say(self, text: str) -> None:
         if self._stop_event.is_set():
