@@ -180,6 +180,45 @@ def test_a_failed_generation_discards_its_prompt_cache_too(monkeypatch: pytest.M
     assert "hub" not in brain._prompt_states
 
 
+def test_mlx_streams_the_whole_text_so_far_and_drops_its_cache_when_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mlx_vlm
+
+    states: list[object] = []
+    closed: list[bool] = []
+
+    def stream_generate(_model, _processor, prompt, *, prompt_cache_state=None, logits_processors=(), **_kw):  # noqa: ANN001, ANN003, ANN202
+        assert prompt.endswith("{")
+        states.append(prompt_cache_state)
+        try:
+            for piece in ('"speak":', ' "Hi. There', '"}'):
+                for process in logits_processors:
+                    process(None, None)
+                yield SimpleNamespace(text=piece, is_draft=False)
+            prompt_cache_state.saved = True
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(mlx_vlm, "stream_generate", stream_generate)
+    brain = LocalBrain(IppokoConfig())
+    brain._model, brain._processor = MagicMock(), MagicMock(clean_output=None)
+    brain._tokenizer = MagicMock(apply_chat_template=MagicMock(return_value="<prompt>"))
+    seen: list[str] = []
+
+    def ask(on_text) -> str | None:  # noqa: ANN001
+        return brain.chat([{"role": "user", "content": "hi"}], cache_key="hub", slot=HUB_SLOT, json_object=True, on_text=on_text)
+
+    assert ask(seen.append) == '{"speak": "Hi. There"}'
+    assert seen == ['{"speak":', '{"speak": "Hi. There', '{"speak": "Hi. There"}']
+    assert states[0].saved, "run to the end, or the prompt cache is never saved"
+
+    signal = threading.Event()
+    with cancellable(signal), pytest.raises(TurnCancelled):
+        ask(lambda _text: signal.set())
+    assert closed == [True, True]
+    ask(seen.append)
+    assert states[0] is states[1] is not states[2]
+
+
 # --- cancel.py ------------------------------------------------------------------------------------
 
 

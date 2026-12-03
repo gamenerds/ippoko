@@ -8,7 +8,7 @@ import os
 import signal
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -21,6 +21,7 @@ import ippoko.llama_server as llama_mod
 import ippoko.local_llm as local_llm_mod
 import ippoko.models as models_mod
 from helpers import make_daemon, make_host, wait_for
+from ippoko.cancel import TurnCancelled, cancellable
 from ippoko.config import IppokoConfig, load_config, on_setting_change, sync_from_disk
 from ippoko.daemon import DaemonState
 from ippoko.llama_server import LlamaServerBackend, build_command, prepare_chat_template
@@ -667,3 +668,97 @@ def test_cached_mlx_model_skips_downloading_phase(tmp_path: Path, monkeypatch: p
     brain = LocalBrain(cfg)
     assert brain.warmup(on_phase=phases.append) is True
     assert phases == ["warming"] and loaded_paths == [str(tmp_path), str(tmp_path)]
+
+
+class _SseHandler(BaseHTTPRequestHandler):
+    """Streams `turns[n]` to the n-th request: text to send, "[DONE]", or "hold" (wait until the client hangs up)."""
+
+    turns: list[list[str]] = []
+    bodies: list[dict] = []
+    hung_up = threading.Event()
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        turn = self.turns[len(self.bodies) - 1]
+        if turn == ["500"]:
+            self.send_error(500)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'data: {"choices": [{"delta": {"role": "assistant", "content": null}}]}\n\n: keep-alive\n\n')
+        for text in turn:
+            if text == "hold":
+                assert self.connection.recv(1) == b""
+                self.hung_up.set()
+                return
+            event = text if text == "[DONE]" else json.dumps({"choices": [{"delta": {"content": text}}]})
+            self.wfile.write(f"data: {event}\n\n".encode())
+            self.wfile.flush()
+
+    def log_message(self, *_args) -> None:
+        pass
+
+
+@pytest.fixture()
+def sse(tmp_path: Path):
+    """`sse(turn, ...)` is a backend whose fake server answers with those turns and whose process has died."""
+    _SseHandler.bodies, _SseHandler.hung_up = [], threading.Event()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SseHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def backend(*turns: list[str]) -> LlamaServerBackend:
+        _SseHandler.turns = list(turns)
+        b = LlamaServerBackend(IppokoConfig(root_dir=tmp_path), GGUF_CHOICE)
+        b.port = server.server_address[1]
+        b._proc = MagicMock(poll=MagicMock(return_value=None))
+        b.start = MagicMock()
+        return b
+
+    yield backend
+    server.shutdown()
+
+
+HI = [{"role": "user", "content": "hi"}]
+
+
+def test_streamed_chat_gives_the_whole_text_each_time_it_grows(sse) -> None:
+    seen: list[str] = []
+    assert sse(["Hi", " thé", "re.", "[DONE]"]).chat(HI, slot=0, json_object=True, on_text=seen.append) == "Hi thére."
+    assert seen == ["Hi", "Hi thé", "Hi thére."]
+    assert _SseHandler.bodies[0]["stream"] is True and _SseHandler.bodies[0]["id_slot"] == 0
+
+
+def test_streamed_chat_restarts_a_dead_server_once_but_never_after_text(sse) -> None:
+    backend = sse([], ["Hi.", "[DONE]"])
+    assert backend.chat(HI, on_text=lambda _text: None) == "Hi."
+    backend.start.assert_called_once()
+
+    backend, seen = sse([], [], ["Never asked for", "[DONE]"]), []
+    _SseHandler.bodies.clear()
+    with pytest.raises(OSError):
+        backend.chat(HI, on_text=seen.append)
+    assert len(_SseHandler.bodies) == 2 and seen == []
+
+    backend = sse(["Hi the"], ["Hi again.", "[DONE]"])
+    _SseHandler.bodies.clear()
+    with pytest.raises(OSError):
+        backend.chat(HI, on_text=seen.append)
+    assert seen == ["Hi the"] and len(_SseHandler.bodies) == 1
+    backend.start.assert_not_called()
+
+    backend = sse(["500"])
+    _SseHandler.bodies.clear()
+    with pytest.raises(RuntimeError, match="500"):
+        backend.chat(HI, on_text=seen.append)
+    backend.start.assert_not_called()
+
+
+@pytest.mark.parametrize("sent", [["Hi"], []])
+def test_cancelling_a_streamed_chat_hangs_up(sse, sent: list[str]) -> None:
+    signal = threading.Event()
+    threading.Timer(0.2, signal.set).start()
+    with cancellable(signal), pytest.raises(TurnCancelled):
+        sse([*sent, "hold"]).chat(HI, on_text=lambda _text: None)
+    assert _SseHandler.hung_up.wait(2), "llama-server stops generating when the connection closes"
+    assert wait_for(lambda: not [t for t in threading.enumerate() if t.name == "cancellable-call"], 2)

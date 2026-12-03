@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
+import http.client
 import json
 import logging
 import mimetypes
@@ -167,6 +169,11 @@ def with_images(messages: list[dict[str, Any]], images: list[str]) -> list[dict[
     return out
 
 
+def _content(data: dict[str, Any], key: str) -> str:
+    choices = data.get("choices") or [{}]
+    return str((choices[0].get(key) or {}).get("content") or "")
+
+
 class LlamaServerBackend:
     def __init__(self, config: IppokoConfig, choice: LocalModelChoice) -> None:
         self.config, self.choice = config, choice
@@ -261,6 +268,7 @@ class LlamaServerBackend:
         images: list[str] | None = None,
         slot: int | None = None,
         reasoning_effort: str | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> str:
         body: dict[str, Any] = {
             "messages": with_images(messages, images) if images else messages,
@@ -286,20 +294,30 @@ class LlamaServerBackend:
             body["chat_template_kwargs"] = {"reasoning_effort": effort}
         if not self.running:
             self.start()
+        streamed = False
+
+        def ask() -> str:
+            if on_text is None:
+                return _content(self._post("/v1/chat/completions", body), "message").strip()
+
+            def pass_on(text: str) -> None:
+                nonlocal streamed
+                streamed = True
+                on_text(text.strip())
+
+            return self._stream("/v1/chat/completions", {**body, "stream": True}, pass_on).strip()
+
         proc = self._proc
         try:
-            data = self._post("/v1/chat/completions", body)
+            return ask()
         except urllib.error.HTTPError:
             raise
         except (urllib.error.URLError, OSError):
-            if not self._exited_within(proc, 2.0):
+            if streamed or not self._exited_within(proc, 2.0):
                 raise
             log.warning("llama-server died; restarting once.")
             self.start()
-            data = self._post("/v1/chat/completions", body)
-        choices = data.get("choices") or [{}]
-        message = choices[0].get("message") or {}
-        return str(message.get("content") or "").strip()
+            return ask()
 
     @staticmethod
     def _exited_within(proc: subprocess.Popen[bytes] | None, seconds: float) -> bool:
@@ -324,3 +342,32 @@ class LlamaServerBackend:
                 return json.loads(resp.read().decode("utf-8"))
 
         return run_cancellable(fetch)
+
+    def _stream(self, path: str, body: dict[str, Any], on_text: Callable[[str], None]) -> str:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=REQUEST_TIMEOUT_SEC)
+        conn.connect()
+        sock = conn.sock
+
+        def fetch() -> str:
+            conn.request("POST", path, json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"})
+            with conn.getresponse() as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"llama-server answered {resp.status}: {resp.read(500).decode('utf-8', 'replace')}")
+                text = ""
+                for line in resp:
+                    data = line.removeprefix(b"data:").strip()
+                    if data == b"[DONE]":
+                        return text
+                    if line.startswith(b"data:") and (new := _content(json.loads(data), "delta")):
+                        text += new
+                        on_text(text)
+            raise ConnectionError("llama-server closed the stream before the reply ended")
+
+        try:
+            return run_cancellable(fetch)
+        except http.client.HTTPException as exc:
+            raise ConnectionError(f"llama-server broke off: {exc!r}") from exc
+        finally:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)  # a cancelled `fetch` may still be reading, and close() would wait for it
+            conn.close()

@@ -255,6 +255,21 @@ def cached_mlx_snapshot(repo: str) -> Path | None:
     return path if is_complete_mlx_snapshot(path) else None
 
 
+def _stream_mlx(model: Any, processor: Any, prompt: str, on_text: Callable[[str], None], **kwargs: Any) -> str:
+    """`mlx_vlm.generate`, with `on_text` called on all the text so far."""
+    from mlx_vlm import stream_generate
+
+    getattr(processor, "tokenizer", processor).stopping_criteria.reset(model.config.eos_token_id)
+    text = ""
+    with contextlib.closing(stream_generate(model, processor, prompt, **kwargs)) as chunks:
+        for chunk in chunks:  # to the very end: that is when the prompt cache state is saved
+            if not chunk.is_draft:
+                text += chunk.text
+                on_text(text)
+    clean_output = getattr(processor, "clean_output", None)
+    return clean_output(text) if callable(clean_output) else text
+
+
 def is_local_model_cached(choice: LocalModelChoice) -> bool:
     if choice.engine == "llama_cpp":
         return is_llama_model_cached(choice)
@@ -463,6 +478,7 @@ class LocalBrain:
         images: list[str] | None = None,
         slot: int | None = None,
         reasoning_effort: str | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> str:
         check_cancelled()
         if self._on_llama(slot):
@@ -475,6 +491,7 @@ class LocalBrain:
                 images=images,
                 slot=slot,
                 reasoning_effort=reasoning_effort,
+                on_text=on_text,
             )
         from mlx_vlm import generate
         from mlx_vlm.generate.common import PromptCacheState
@@ -498,16 +515,23 @@ class LocalBrain:
             kwargs.update(repetition_penalty=repetition_penalty, repetition_context_size=512)
         if is_cancellable():
             kwargs["logits_processors"] = [stop_generation_when_cancelled]
+        kwargs.update(max_tokens=max_tokens, temperature=temperature)
+
+        def whole(text: str) -> str:
+            text = text.strip()
+            return "{" + text if json_object and not text.startswith("{") else text
+
         try:
-            text = generate(model, processor, prompt, max_tokens=max_tokens, temperature=temperature, **kwargs).text.strip()
+            if on_text is None:
+                text = generate(model, processor, prompt, **kwargs).text
+            else:
+                text = _stream_mlx(model, processor, prompt, lambda so_far: on_text(whole(so_far)), **kwargs)
         except BaseException:
             # Stopped midway (cancelled, or out of GPU memory), the KV cache no longer matches the tokens recorded for it.
             if cache_key:
                 prompt_states.pop(cache_key, None)
             raise
-        if json_object and not text.startswith("{"):
-            text = "{" + text
-        return text
+        return whole(text)
 
     def chat(
         self,
@@ -521,7 +545,9 @@ class LocalBrain:
         images: list[str] | None = None,
         slot: int | None = None,
         reasoning_effort: str | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> str | None:
+        """The model's answer. `on_text` gets all of it so far each time it grows, from whichever thread reads it."""
         if not self.warmup():
             return None
         with self._in_use(slot) as ready:
@@ -537,6 +563,7 @@ class LocalBrain:
                 images=images,
                 slot=slot,
                 reasoning_effort=reasoning_effort,
+                on_text=on_text,
             )
 
     def plan_actions(self, system_prompt: str, user_prompt: str) -> str | None:
