@@ -67,7 +67,8 @@ final class AudioWireTests: XCTestCase {
     }
 
     private func decodes(_ message: AudioWireMessage, addingBytes extra: Int = 0) -> Bool {
-        let encoded = message.encoded(), payload = encoded.dropFirst(5)
+        // Data(...) because older Foundation traps when a shared empty slice gets zero bytes appended.
+        let encoded = message.encoded(), payload = Data(encoded.dropFirst(5))
         return AudioWireMessage(tag: encoded[0], payload: Data(extra < 0 ? payload.dropLast(-extra) : payload + Data(count: extra))) != nil
     }
 
