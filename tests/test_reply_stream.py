@@ -13,11 +13,12 @@ import pytest
 
 import ippoko.daemon as daemon_mod
 from helpers import feed, make_host, say_turn, wait_for
-from ippoko.cancel import check_cancelled
+from ippoko.cancel import TurnCancelled, cancellable, check_cancelled
 from ippoko.daemon import DaemonState, IppokoDaemon
 from ippoko.local_hub import speakable, streamed_sentences
 from ippoko.local_llm import HUB_SLOT
 from ippoko.registry import ThreadRegistry
+from ippoko.reply_stream import ReplyStream
 from ippoko.t3_client import T3CodeClient, T3Reply
 from ippoko.tts import SpeechSynthesizer
 
@@ -163,7 +164,14 @@ def talk(daemon_env, monkeypatch: pytest.MonkeyPatch):  # noqa: ANN001, ANN201
         d.t3 = T3CodeClient(cfg, daemon_env.memory, d.registry, local_brain=brain)
         d.t3.prewarm_local_hub = MagicMock()
         out: list[object] = []
-        turn = threading.Thread(target=lambda: out.append(say_turn(d, "How does my day look?")), daemon=True)
+
+        def run() -> None:
+            try:
+                out.append(say_turn(d, "How does my day look?"))
+            except RuntimeError as exc:
+                out.append(exc)
+
+        turn = threading.Thread(target=run, daemon=True)
         turn.start()
 
         def join() -> object:
@@ -174,7 +182,8 @@ def talk(daemon_env, monkeypatch: pytest.MonkeyPatch):  # noqa: ANN001, ANN201
 
         return SimpleNamespace(join=join, hub=d.t3._get_local_hub(), voice=voice, d=d, brain=brain)
 
-    return start
+    yield start
+    d._turn_cancel.set()  # after a failed test: a worker still writing would keep pytest from exiting
 
 
 def _history(turn) -> list[str]:  # noqa: ANN001
@@ -224,15 +233,25 @@ def test_every_way_to_silence_the_reply_stops_the_model(talk, barge_in: str, mes
 
 
 def test_stopping_the_model_does_not_wait_for_a_sentence_being_synthesized(talk) -> None:  # noqa: ANN001
-    turn = talk(ScriptedBrain(f'{{"speak": "{ONE} Lu', threading.Event()))
-    synthesized = threading.Event()
+    more, synthesized = threading.Event(), threading.Event()
+    turn = talk(ScriptedBrain(f'{{"speak": "{ONE} Lu', more, "nch is at one. Wa", threading.Event()))
     turn.voice.create = lambda text, **_kw: turn.voice.said.append(text) or synthesized.wait(3) and (np.zeros(240), 24000)
     assert wait_for(lambda: turn.voice.said == [ONE])
+    more.set()
+    time.sleep(0.1)
     turn.d.tts.stop()
     assert wait_for(lambda: not turn.brain.writing, 1.0)
     synthesized.set()
     turn.join()
-    assert _history(turn) == [ONE]
+    assert _history(turn) == [ONE], "the second sentence was written but never reached the voice"
+
+
+def test_a_crash_while_speaking_stops_the_model(talk) -> None:  # noqa: ANN001
+    start = threading.Event()
+    turn = talk(ScriptedBrain(start, f'{{"speak": "{ONE} Lu', threading.Event()))
+    turn.d._speak_with_optional_barge_in = MagicMock(side_effect=RuntimeError("no speaker"))
+    start.set()
+    assert isinstance(turn.join(), RuntimeError) and not turn.brain.writing
 
 
 def test_right_click_before_speech_drops_the_turn(talk) -> None:  # noqa: ANN001
@@ -242,6 +261,15 @@ def test_right_click_before_speech_drops_the_turn(talk) -> None:  # noqa: ANN001
     assert turn.join() is None
     assert turn.voice.said == [] and _history(turn) == [] and not turn.brain.writing
     turn.d._on_reply.assert_not_called()
+
+
+def test_a_click_just_before_the_first_word_still_drops_the_turn() -> None:
+    signal, stream = threading.Event(), ReplyStream()
+    stream.add([ONE])
+    signal.set()
+    with cancellable(signal), pytest.raises(TurnCancelled):
+        stream.begin()
+    assert stream.cut_short() == "", "nothing was said, so the hub rolls the turn back"
 
 
 def test_right_click_during_speech_does_not_undo_the_turn(talk) -> None:  # noqa: ANN001
@@ -255,12 +283,18 @@ def test_right_click_during_speech_does_not_undo_the_turn(talk) -> None:  # noqa
 
 
 def test_standby_after_streamed_speech_goes_quiet_and_drops_the_mic(talk) -> None:  # noqa: ANN001
-    rest = threading.Event()
+    """The reply is written to its end, so its listen_mode is known, and the user talks over its last sentence."""
+    rest, last_sentence = threading.Event(), threading.Event()
     turn = talk(ScriptedBrain('{"speak": "Going quiet now. Ca', rest, 'll me.", "listen_mode": "standby"}'))
+    create = turn.voice.create
+    turn.voice.create = lambda text, **kw: (text == "Call me." and last_sentence.wait(3), create(text, **kw))[1]
     assert wait_for(lambda: turn.voice.said == ["Going quiet now."])
-    time.sleep(0.4)
     rest.set()
+    assert wait_for(lambda: turn.d._on_reply.called)
+    time.sleep(0.4)
     feed(turn.d, 0.1, 6)
+    assert wait_for(turn.d.tts._stop_event.is_set), "the user talked over it"
+    last_sentence.set()
     assert turn.join() is None
     assert turn.d.config.conversation.mode == "wake_word" and not turn.d._in_session and turn.d._audio_queue.empty()
 
