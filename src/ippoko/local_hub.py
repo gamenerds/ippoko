@@ -19,6 +19,7 @@ from ippoko.models import current as current_model
 from ippoko.models import current_local_model
 from ippoko.pronounce import Pronouncer
 from ippoko.registry import ThreadRegistry
+from ippoko.reply_stream import ReplyStream
 from ippoko.router import discover_projects
 from ippoko.t3_client import (
     PERSONALITY_PROMPTS,
@@ -511,6 +512,44 @@ def speakable(text: str) -> str:
     return _LOST_REPLY if not text or text.startswith("{") else text
 
 
+_OBJECT_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*\\?(?:"|$)|[{}\[\]]|\bspeak\b', re.DOTALL)
+# Up to the first quote that may end the string, and never half an escape sequence
+_STRING_START = re.compile(r"""(?:[^"“”\\]|[“”](?!\s*(?:[,}]|$))|\\u[0-9a-fA-F]{4}|\\[^u])*""")
+_SENTENCE_GAP = re.compile(r"(?<=[.!?])\s+(?=\S)")
+_ABBREVIATION_END = re.compile(r"(?:\b(?:mr|mrs|ms|dr|prof|st|jr|sr|vs|etc|approx|\w|\d+)|\.\w)\.$", re.IGNORECASE)
+
+
+def streamed_sentences(raw: str) -> list[str]:
+    """
+    The finished sentences of `speak` in a reply that is still being written. Joined, they are the start of what `speakable`
+    makes of the whole reply. Anything odd (a stray quote, code, JSON inside the words) ends the list: better late than wrong.
+    """
+    text, depth, start = _before_control_tokens(raw), 0, None
+    for token in _OBJECT_TOKEN.finditer(text):
+        if depth == 1 and (start := _SPEAK_START.match(text, token.start())):
+            break
+        if token[0] in "{[":
+            depth += 1
+        elif token[0] in "}]":
+            depth -= 1
+    if not start:
+        return []
+    try:
+        speak = json.loads(f'"{_STRING_START.match(text, start.end())[0]}"', strict=False)
+    except json.JSONDecodeError:
+        return []
+    speak = speak.partition("{")[0].lstrip()
+    sentences: list[str] = []
+    begin = 0
+    for gap in _SENTENCE_GAP.finditer(speak):
+        said = speak[: gap.start()]
+        unclosed = said.count("`") % 2 or said.count("[") != said.count("]")
+        if not unclosed and not _ABBREVIATION_END.search(said):
+            sentences.append(speak[begin : gap.start()])
+            begin = gap.start()
+    return sentences
+
+
 def parse_hub_json(raw: str) -> dict[str, Any] | None:
     text = _before_control_tokens(raw or "")
     if not text:
@@ -868,6 +907,40 @@ class LocalVoiceHub:
             results.append(f"Starting background build in {build.project or 'project'}: {build.task}.")
         return results
 
+    def _write_reply(
+        self, messages: list[dict[str, Any]], system_prompt: str, digest: str, stream: ReplyStream | None
+    ) -> tuple[str, dict[str, Any] | None]:
+        """The chat model's answer, raw and parsed. Its finished sentences go to `stream` as they come."""
+        raw = self.brain.chat(
+            messages,
+            max_tokens=420,
+            temperature=0.6,
+            repetition_penalty=1.10,
+            json_object=True,
+            cache_key=system_prompt,
+            slot=HUB_SLOT,
+            on_text=None if stream is None else lambda so_far: stream.add(streamed_sentences(so_far)),
+        )
+        if raw is None:
+            raise RuntimeError("Local Voice Hub model is unavailable. Check [local_llm] in config.toml.")
+        self._warm_hash = digest
+
+        out = parse_hub_json(raw)
+        if out is None:
+            log.warning("Local Voice Hub returned non-JSON; attempting one repair pass.")
+            repaired = self.brain.chat(
+                [{"role": "system", "content": _JSON_REPAIR_PROMPT}, {"role": "user", "content": raw}],
+                max_tokens=320,
+                temperature=0.0,
+                json_object=True,
+                slot=CLASSIFIER_SLOT,
+            )
+            out = parse_hub_json(repaired or "")
+            if out is not None and stream is not None and stream.started:
+                out["speak"] = speakable(raw)  # the repair may reword what the user is already hearing
+        check_cancelled()
+        return raw, out
+
     def send(
         self,
         spoken_text: str,
@@ -875,6 +948,7 @@ class LocalVoiceHub:
         force_new_thread: bool = False,
         extra_context: str = "",
         now: datetime | None = None,
+        stream: ReplyStream | None = None,
     ) -> T3Reply:
         now = now or datetime.now()
         today = now.date().isoformat()
@@ -911,36 +985,21 @@ class LocalVoiceHub:
                 {"role": "user", "content": "\n\n".join(user_blocks)},
             ]
 
+            # Without a plan the reply may claim actions that have not run, and a build can still fail to launch: say those whole.
+            if plan is None or _escalate_build_from_output(plan):
+                stream = None
             try:
-                raw = self.brain.chat(
-                    messages,
-                    max_tokens=420,
-                    temperature=0.6,
-                    repetition_penalty=1.10,
-                    json_object=True,
-                    cache_key=system_prompt,
-                    slot=HUB_SLOT,
-                )
-            except TurnCancelled:
+                raw, out = self._write_reply(messages, system_prompt, _digest(system_content), stream)
+            except (TurnCancelled, Exception) as exc:
                 self._warm_hash = ""  # its KV cache went with it; the next turn warms it again while the user talks
-                raise
-            if raw is None:
-                raise RuntimeError("Local Voice Hub model is unavailable. Check [local_llm] in config.toml.")
-            self._warm_hash = _digest(system_content)
-
-            out = parse_hub_json(raw)
-            if out is None:
-                log.warning("Local Voice Hub returned non-JSON; attempting one repair pass.")
-                repaired = self.brain.chat(
-                    [{"role": "system", "content": _JSON_REPAIR_PROMPT}, {"role": "user", "content": raw}],
-                    max_tokens=320,
-                    temperature=0.0,
-                    json_object=True,
-                    slot=CLASSIFIER_SLOT,
-                )
-                out = parse_hub_json(repaired or "")
-
-            check_cancelled()
+                spoken = stream.cut_short() if stream is not None else ""
+                if not spoken:
+                    raise
+                if isinstance(exc, TurnCancelled):
+                    log.info("Speech was stopped before the reply was written; keeping what was said.")
+                else:
+                    log.warning("The reply broke off (%s); keeping what was said.", exc)
+                raw, out = spoken, {"speak": spoken}
             if plan is None and out is not None:
                 apply_file_updates(out.get("file_updates"), self.config, self.memory, self.registry, now=now)
             actions = out if plan is None else plan
@@ -949,6 +1008,8 @@ class LocalVoiceHub:
 
             speak, listen = _listen_control_from_output(out, self.config)
             reply_text = speakable(raw if speak is None else speak) if speak != "" else ""
+            if stream is not None:
+                reply_text = stream.finish(reply_text)
             volume = _volume_from_output(actions)
             # Keep `volume` in the history: a model that sees itself say "louder" without it copies that.
             remembered = {"speak": reply_text, "listen_mode": listen.listen_mode, **({"volume": volume} if volume else {})}

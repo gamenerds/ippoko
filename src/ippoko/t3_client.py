@@ -20,6 +20,7 @@ from ippoko.router import ProjectMatch, RouteDecision, match_project_in_text
 if TYPE_CHECKING:
     from ippoko.local_hub import LocalVoiceHub
     from ippoko.local_llm import LocalBrain
+    from ippoko.reply_stream import ReplyStream
 
 log = logging.getLogger("ippoko.t3")
 
@@ -411,7 +412,8 @@ class T3CodeClient:
         if self._local_hub is not None:
             self._local_hub.reset()
 
-    def execute_route(self, decision: RouteDecision, *, force_new_thread: bool = False, extra_context: str = "") -> T3Reply:
+    def execute_route(self, decision: RouteDecision, *, force_new_thread: bool = False, extra_context: str = "",
+                      stream: ReplyStream | None = None) -> T3Reply:
         check_cancelled()
         now = datetime.now()
         self.memory.mark_user_interaction(now)
@@ -429,7 +431,7 @@ class T3CodeClient:
             return self._reply_to_worker_thread(decision.target_thread, decision.cleaned_message, async_run=decision.async_run, now=now)
         self.registry.record_usage("local" if self.uses_local_hub else "low", now=now)
         return self.send_hub_message(decision.cleaned_message, force_new_thread=force_new_thread,
-                                     extra_context=extra_context or decision.extra_context, now=now)
+                                     extra_context=extra_context or decision.extra_context, now=now, stream=stream)
 
     def _needs_hub_rollover(self, hub: TrackedThread | None, now: datetime) -> bool:
         mode = self.config.t3.thread_mode
@@ -454,11 +456,11 @@ class T3CodeClient:
             log.debug("Hub compaction skipped (%s)", exc)
 
     def send_hub_message(self, spoken_text: str, *, force_new_thread: bool = False, extra_context: str = "",
-                         now: datetime | None = None) -> T3Reply:
+                         now: datetime | None = None, stream: ReplyStream | None = None) -> T3Reply:
         now = now or datetime.now()
         if self.uses_local_hub:
             reply = self._get_local_hub().send(
-                spoken_text, force_new_thread=force_new_thread, extra_context=extra_context, now=now
+                spoken_text, force_new_thread=force_new_thread, extra_context=extra_context, now=now, stream=stream
             )
             return self._maybe_escalate_from_hub(reply, now=now)
         hub = self.registry.get_hub_thread()

@@ -71,6 +71,7 @@ Any compatible Hugging Face MLX repo ID can also be set directly in `config.toml
   - **Smart Turn v3** (~9 MB int8 ONNX, ~12 ms on CPU) detects acoustic turn ends directly on raw 16 kHz audio — skipping Whisper and the LLM on mid-thought pauses and sending confident quiet in-session replies immediately, while **Qwen3-VL 4B** handles ambient chatter, music lyrics, noisy rooms, ambiguous pauses, and `BACKCHANNEL` clips (`"Right..."`, `"Go on."`) during long thoughts.
 - **Model-directed listening control:**
   - Every Voice Hub reply returns structured `listen_mode` (`conversation`, `extended_think`, `confirm`, `standby`), `session_timeout_sec`, `pause_tolerance_sec`, and `checkin_phrase`.
+  - Local-hub replies are spoken from their first finished sentence, while the model still writes the rest. Interrupting the speech also stops the model. Replies that start a build are spoken once they are complete.
   - Barge-in interrupts playback the moment you speak (automatically enabled on headphones/AirPods and whenever hardware AEC is active).
 - **Music awareness (`src/ippoko/music.py`):**
   - Reads live macOS Now Playing from Spotify, Apple Music, `nowplaying-cli`, and browser tabs so song lyrics are ignored and Ippoko can drop an occasional 1-sentence comment on a new track.

@@ -8,6 +8,8 @@ import subprocess
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -41,7 +43,8 @@ from ippoko.models import current as current_model
 from ippoko.music import MusicMonitor, get_now_playing, looks_like_music_noise
 from ippoko.promises import describe_proactive_schedule, honor_reply_promises
 from ippoko.registry import ThreadRegistry
-from ippoko.router import route_utterance
+from ippoko.reply_stream import ReplyStream
+from ippoko.router import RouteDecision, route_utterance
 from ippoko.scheduler import STANDBY_MODE_NOTE, ProactiveScheduler, restore_wake_volume
 from ippoko.smart_turn import SMART_TURN_TAIL_FRAMES, SmartTurnDetector, has_trailing_incomplete_cue
 from ippoko.stt import (
@@ -579,11 +582,17 @@ class IppokoDaemon:
         log.info("Kept %.1fs of speech heard while thinking; answering it next.", audio.size / SAMPLE_RATE)
         return audio
 
-    def _speak_with_optional_barge_in(self, text: str, *, capture_reply: bool = True) -> np.ndarray | None:
-        if not text:
-            return None
+    def _note_spoken(self, text: str) -> None:
         self._last_assistant_line = text
         _safe_call(self._on_spoken, text)
+
+    def _speak_with_optional_barge_in(
+        self, text: str, *, capture_reply: bool = True, stream: ReplyStream | None = None
+    ) -> np.ndarray | None:
+        """Say `text`, then the rest of `stream` as it is written. Silencing it also ends the writing."""
+        if not text:
+            return None
+        self._note_spoken(text)
         if capture_reply:
             queued = self._take_queued_speech()
         else:
@@ -594,14 +603,27 @@ class IppokoDaemon:
             self._prefix_overlapped_tts = queued is None and heard is not None
             return _join(queued, heard)
 
+        def pieces(stream: ReplyStream) -> Iterator[str]:
+            yield text
+            for piece in stream:
+                if piece:
+                    self._note_spoken(self._last_assistant_line + piece)
+                yield piece
+
+        def speak() -> None:
+            if stream is None:
+                self.tts.speak(text)
+            else:
+                self.tts.speak(pieces(stream), on_stop=lambda: stream.stop(self._turn_cancel))
+
         self._set_state(DaemonState.SPEAKING, text[:80])
         if not capture_reply or not self._barge_in_enabled():
-            self.tts.speak(text)
+            speak()
             time.sleep(0.28)
             self._reset_mic()
             return next_turn(None)
 
-        speak_thread = threading.Thread(target=self.tts.speak, args=(text,), daemon=True)
+        speak_thread = threading.Thread(target=speak, daemon=True)
         speak_thread.start()
         recent: deque[np.ndarray] = deque(maxlen=19)
         soft_speech: deque[bool] = deque(maxlen=19)
@@ -999,6 +1021,7 @@ class IppokoDaemon:
         local = decision.action == "local_reply"
         if local:
             self._play(self.config.audio.done_sound)
+        local_hub = decision.action == "hub_chat" and self.config.uses_local_hub
         notes = [nudge.context_note] if nudge is not None and not local else []
         np_info = self.music.current(max_age_sec=12.0)
         if np_info.playing and np_info.label:
@@ -1011,7 +1034,6 @@ class IppokoDaemon:
                 notes.append(f"[Daemon note: Morning wake-up pester snoozed for {intent.split(':', 1)[1]} minutes.]")
             notes.append(describe_proactive_schedule(self.config, self.memory.load_state(), datetime.now()))
             build = decision.action == "spawn_build"
-            local_hub = decision.action == "hub_chat" and self.config.uses_local_hub
             label = (
                 "Launching HIGH build thread..."
                 if build
@@ -1020,11 +1042,63 @@ class IppokoDaemon:
                 else f"Asking T3 Code ({decision.thought_level.upper()})..."
             )
             self._set_state(DaemonState.THINKING, label)
+        context = "\n".join(n for n in notes if n)
+        stream = ReplyStream() if local_hub else None
+        barge = None
+        if stream is None:
+            reply_text, thread_id, ctrl = self._ask_hub(decision, cleaned, context)
+        else:
+            (reply_text, thread_id, ctrl), barge = self._ask_hub_aloud(decision, cleaned, context, stream)
+
+        if ctrl.listen_mode == "standby" and self.config.conversation.mode != "wake_word":
+            ctrl = self._guard_hub_standby(cleaned, ctrl)
+        standby = ctrl.listen_mode == "standby"
+        log.info(
+            "%s [%s | next=%s/%ds] (%s): %s", self.assistant_name, decision.tier.upper(), ctrl.listen_mode,
+            ctrl.session_timeout_sec, thread_id or "local",
+            "(about their day, not logged)" if self.config.activity.enabled and asks_about_day(cleaned) else reply_text or "(silent)",
+        )
+        if stream is not None and stream.started:
+            if barge is None and (unsaid := reply_text[len(stream.text) :].strip()):
+                barge = self._speak_with_optional_barge_in(unsaid, capture_reply=not standby)
+            self._last_assistant_line = reply_text
+        elif reply_text:
+            _safe_call(self._on_reply, reply_text, thread_id)
+            barge = self._speak_with_optional_barge_in(reply_text, capture_reply=not standby)
+        if standby:
+            if nudge is not None:
+                self.scheduler.back_off_nudges()
+            self._go_quiet(f"hub reply to {cleaned!r}")
+            return None
+        self._reply_window(ctrl)
+        return barge
+
+    def _ask_hub_aloud(
+        self, decision: RouteDecision, cleaned: str, context: str, stream: ReplyStream
+    ) -> tuple[tuple[str, str, ListenControl], np.ndarray | None]:
+        """`_ask_hub` on a worker thread, while this one says the reply from its first finished sentence on."""
+        barge = None
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hub-reply") as pool:
+            answer = pool.submit(copy_context().run, self._ask_hub, decision, cleaned, context, stream)
+            answer.add_done_callback(lambda _: stream.cut_short())
+            try:
+                if first := stream.begin():
+                    barge = self._speak_with_optional_barge_in(first, stream=stream)
+            finally:
+                stream.stop(self._turn_cancel)
+        if stream.started:
+            self._turn_cancel.clear()
+        return answer.result(), barge
+
+    def _ask_hub(
+        self, decision: RouteDecision, cleaned: str, context: str, stream: ReplyStream | None = None
+    ) -> tuple[str, str, ListenControl]:
+        local = decision.action == "local_reply"
         try:
             with contextlib.nullcontext() if local else self._thinking_feedback():
-                t3_reply = self.t3.execute_route(decision, extra_context="\n".join(n for n in notes if n))
-            if t3_reply.launched_async:
-                self._turn_cancel.clear()  # too late: the build is running, so say so
+                t3_reply = self.t3.execute_route(decision, extra_context=context, stream=stream)
+            if t3_reply.launched_async or (stream is not None and stream.started):
+                self._turn_cancel.clear()  # too late: the build is running, or the reply is being said
             check_cancelled()
             thread_id, ctrl = t3_reply.thread_id, t3_reply.listen_control
             silent_standby = ctrl.listen_mode == "standby" and not t3_reply.reply
@@ -1057,26 +1131,10 @@ class IppokoDaemon:
             send_macos_notification(
                 f"{self.assistant_name} — {'Local Model Error' if local_hub_err else 'T3 Code Error'}", str(exc)
             )
-
-        if ctrl.listen_mode == "standby" and self.config.conversation.mode != "wake_word":
-            ctrl = self._guard_hub_standby(cleaned, ctrl)
-        standby = ctrl.listen_mode == "standby"
-        log.info(
-            "%s [%s | next=%s/%ds] (%s): %s", self.assistant_name, decision.tier.upper(), ctrl.listen_mode,
-            ctrl.session_timeout_sec, thread_id or "local",
-            "(about their day, not logged)" if self.config.activity.enabled and asks_about_day(cleaned) else reply_text or "(silent)",
-        )
-        barge = None
-        if reply_text:
+        if stream is not None and stream.started:
+            reply_text = stream.finish(reply_text)
             _safe_call(self._on_reply, reply_text, thread_id)
-            barge = self._speak_with_optional_barge_in(reply_text, capture_reply=not standby)
-        if standby:
-            if nudge is not None:
-                self.scheduler.back_off_nudges()
-            self._go_quiet(f"hub reply to {cleaned!r}")
-            return None
-        self._reply_window(ctrl)
-        return barge
+        return reply_text, thread_id, ctrl
 
     def _handle_settings_commands(self, commands: list[SettingCommand]) -> np.ndarray | None:
         replies: list[str] = []
