@@ -216,16 +216,14 @@ class NativeBridge:
     def play_clips(
         self, clips: Iterable[tuple[np.ndarray, int]], *, blocking: bool = True, stop_event: threading.Event | None = None, speech: bool = True
     ) -> None:
-        last_id, queued_sec, started = None, 0.0, 0.0
+        last_id, ends_at = None, 0.0
         for samples, rate in clips:
             if samples.size == 0:
                 continue
             last_id = self.enqueue_pcm(samples, rate, speech=speech)
-            started = started or time.monotonic()
-            queued_sec += samples.size / float(rate)
+            ends_at = max(ends_at, time.monotonic()) + samples.size / float(rate)  # playback pauses when a clip comes late
         if blocking and last_id is not None:
-            remaining = queued_sec - (time.monotonic() - started)
-            self.wait_done(last_id, timeout=max(remaining, 0.0) + 3.0, stop_event=stop_event)
+            self.wait_done(last_id, timeout=max(ends_at - time.monotonic(), 0.0) + 3.0, stop_event=stop_event)
 
     def stop_playback(self) -> None:
         self.send({"type": "stop_playback"})
