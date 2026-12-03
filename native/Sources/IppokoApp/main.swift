@@ -676,7 +676,9 @@ enum AppRelauncher {
         posix_spawnattr_init(&attr)
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
         defer { posix_spawnattr_destroy(&attr) }
-        var cargs = ["/bin/sh", "-c", script, "ippoko-relaunch", String(getpid()), exe].map { strdup($0) } + [nil]
+        let args: [String] = ["/bin/sh", "-c", script, "ippoko-relaunch", String(getpid()), exe]
+        var cargs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+        cargs.append(nil)
         defer { cargs.forEach { free($0) } }
         var pid: pid_t = 0
         let rc = posix_spawn(&pid, "/bin/sh", nil, &attr, &cargs, environ)

@@ -14,9 +14,9 @@ jobs:
     name: Python (lint + unit tests)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.1
         with:
           enable-cache: true
 
@@ -33,7 +33,7 @@ jobs:
     name: Swift (tests + release build)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run Swift tests
         working-directory: native
