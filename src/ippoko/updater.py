@@ -231,12 +231,18 @@ class AppHome:
         self._point(CURRENT, tag)
 
     def clean(self, *keep: str) -> None:
-        """Deletes the version dirs other than `current`, `previous` and `keep`. Anything not named like a tag is never
-        touched."""
+        """Deletes the version dirs other than `current`, `previous`, `keep` and any an app still runs from. Anything not
+        named like a tag is never touched."""
         kept = {*keep, self.linked(CURRENT), self.linked(PREVIOUS)}
         for entry in self.versions.iterdir():
             if _TAG.match(entry.name) and entry.name not in kept and entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
+                with (entry / INUSE).open("a") as inuse:
+                    try:
+                        fcntl.flock(inuse, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        log.info("Keeping %s: an app still runs from it", entry.name)
+                        continue
+                    shutil.rmtree(entry)
 
     @contextmanager
     def lock(self, *, wait: bool) -> Iterator[bool]:

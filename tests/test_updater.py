@@ -297,6 +297,31 @@ with AppHome(Path(sys.argv[1])).lock(wait=True):
 """
 
 
+_RUN_FROM = """
+import fcntl, sys, time
+with open(sys.argv[1], "a") as f:
+    fcntl.flock(f, fcntl.LOCK_SH)
+    print("running", flush=True)
+    time.sleep(30)
+"""
+
+
+def test_cleanup_never_deletes_a_version_an_app_runs_from(install: Install) -> None:
+    """An app started from v0.3.0 before `current` moved on, like the app share-locking its version's .inuse."""
+    make_version(install.home, "v0.3.0")
+    app = subprocess.Popen([sys.executable, "-c", _RUN_FROM, str(install.home.version("v0.3.0") / ".inuse")],
+                           stdout=subprocess.PIPE, text=True)
+    try:
+        assert app.stdout and app.stdout.readline() == "running\n"
+        install.home.clean()
+        assert install.home.version("v0.3.0").is_dir()
+    finally:
+        app.kill()
+        app.wait(5)
+    install.home.clean()
+    assert not install.home.version("v0.3.0").exists()
+
+
 def test_another_process_holding_the_lock_makes_a_scheduled_check_skip_and_a_click_wait(install: Install) -> None:
     holder = subprocess.Popen([sys.executable, "-c", _HOLD_LOCK, str(install.home.path), "1.5"], stdout=subprocess.PIPE, text=True)
     assert holder.stdout and holder.stdout.readline() == "locked\n"

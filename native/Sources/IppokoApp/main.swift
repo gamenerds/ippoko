@@ -62,6 +62,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             NSLog("[IppokoApp] Another Ippoko is already running; quitting this copy")
             exit(0)
         }
+        IppokoPaths.holdRunningVersion()
         NSApp.setActivationPolicy(.accessory)
         // launchd stops us with SIGTERM; route it through NSApp.terminate so cleanup (and input restore) runs.
         signal(SIGTERM, SIG_IGN)

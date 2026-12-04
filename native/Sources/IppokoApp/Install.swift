@@ -44,6 +44,14 @@ enum IppokoPaths {
             && fm.fileExists(atPath: url.appendingPathComponent("src/ippoko").path)
     }
 
+    /// Share-locks `versions/<tag>/.inuse` until the process exits, so the updater's cleanup, which needs that lock
+    /// exclusively, never deletes the version this app runs from.
+    static func holdRunningVersion() {
+        guard let tag = installedTag else { return }
+        let fd = open("\(appHome)/versions/\(tag)/.inuse", O_RDONLY | O_CREAT | O_CLOEXEC, 0o600)
+        if fd >= 0 { flock(fd, LOCK_SH) }
+    }
+
     /// Points `current` back at `versions/<tag>` with one rename, holding the updater's lock. False when that version
     /// isn't complete or the switch failed.
     static func switchCurrent(to tag: String) -> Bool {
