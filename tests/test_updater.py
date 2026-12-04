@@ -4,6 +4,8 @@ import http.client
 import json
 import os
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -251,6 +253,38 @@ def test_a_failed_command_is_one_line_for_the_user_and_in_full_for_the_log(check
     assert str(failure.value) == "git merge failed"
     assert "git merge --ff-only no-such-tag exited 1" in failure.value.detail
     assert "not something we can merge" in failure.value.detail
+
+
+def test_a_check_the_user_starts_during_a_scheduled_one_waits_and_reports(checkout: Checkout) -> None:
+    u, building, release = checkout.updater, threading.Event(), threading.Event()
+    checkout.tools.fail_build = True
+    checkout.tools.before["build_app.sh"] = lambda: (building.set(), release.wait(5))
+    scheduled = threading.Thread(target=u.check)
+    scheduled.start()
+    assert building.wait(5)
+
+    assert u.check().phase == Phase.DOWNLOADING, "another scheduled check skips"
+    clicked = threading.Thread(target=lambda: u.check(by_user=True))
+    clicked.start()
+    time.sleep(0.2)
+    release.set()
+    scheduled.join(5)
+    clicked.join(5)
+    assert checkout.banners == ["build_app.sh failed. Still on v0.4.0."]
+
+
+def test_restart_to_update_during_a_scheduled_check_still_installs(checkout: Checkout) -> None:
+    u, fetching, release = checkout.updater, threading.Event(), threading.Event()
+    u.check()
+    checkout.tools.before["git fetch"] = lambda: (fetching.set(), release.wait(5))
+    scheduled = threading.Thread(target=u.check)
+    scheduled.start()
+    assert fetching.wait(5)
+    checkout.tools.before.clear()
+
+    threading.Timer(0.2, release.set).start()
+    assert u.install() == ("v0.4.0", "v0.5.0")
+    scheduled.join(5)
 
 
 def test_install_needs_a_downloaded_update(checkout: Checkout) -> None:

@@ -169,9 +169,9 @@ class Updater:
         return status
 
     @contextmanager
-    def _exclusive(self) -> Iterator[bool]:
-        """One operation at a time; a request that arrives mid-operation is dropped (the running one reports)."""
-        acquired = self._busy.acquire(blocking=False)
+    def _exclusive(self, *, wait: bool) -> Iterator[bool]:
+        """One operation at a time. What the user asked for waits its turn; a scheduled check is skipped."""
+        acquired = self._busy.acquire(blocking=wait)
         try:
             yield acquired
         finally:
@@ -222,7 +222,7 @@ class Updater:
 
     def check(self, *, download: bool = True, by_user: bool = False) -> UpdateStatus:
         """Check for a newer release; with `download`, stage it right away. `by_user`: a click, not the schedule."""
-        with self._exclusive() as mine:
+        with self._exclusive(wait=by_user) as mine:
             if not mine:
                 return self.status
             self._set(Phase.CHECKING)
@@ -261,7 +261,7 @@ class Updater:
 
     def install(self) -> tuple[str, str] | None:
         """Move the checkout to the staged release (always the user's call). Returns (from, to) versions, or None."""
-        with self._exclusive() as mine:
+        with self._exclusive(wait=True) as mine:
             release = self.status.latest
             if not mine or self.status.phase != Phase.READY or release is None:
                 return None
