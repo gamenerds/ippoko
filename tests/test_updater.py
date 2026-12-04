@@ -519,6 +519,16 @@ def test_rollback_never_goes_back_to_a_version_that_failed(install: Install) -> 
     assert install.current() == "v0.4.0"
 
 
+def test_a_version_proves_itself_good_once_its_daemon_is_online(install: Install, clone: Path) -> None:
+    running = install.updater.code_root
+    assert not (running / ".good").exists(), "on trial until then"
+    updater_mod.mark_good(running, install.home)
+    assert (running / ".good").exists()
+
+    updater_mod.mark_good(clone, install.home)
+    assert not (clone / ".good").exists(), "a development checkout has no trial"
+
+
 def test_version_comes_from_the_installed_copy_else_git(clone: Path, install: Install) -> None:
     assert release_tag(install.updater.code_root) == "v0.4.0"
     git(clone, "commit", "-q", "--allow-empty", "-m", "feat: second")

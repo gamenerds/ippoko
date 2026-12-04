@@ -178,6 +178,12 @@ def app_home() -> Path:
     return Path.home() / "Library" / "Application Support" / "Ippoko"
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
 @dataclass(frozen=True)
 class AppHome:
     path: Path
@@ -256,6 +262,16 @@ class AppHome:
                 yield False
                 return
             yield True
+
+
+def mark_good(code_root: Path = CODE_ROOT, home: AppHome | None = None) -> None:
+    """Ends the trial of the installed version at `code_root`, once its daemon is fully online."""
+    if not (home or AppHome(app_home())).holds(code_root):
+        return
+    try:
+        _write_atomic(code_root / GOOD, "")
+    except OSError as exc:
+        log.warning("Couldn't mark %s good, so the app will roll back from it: %s", code_root.name, exc)
 
 
 def _uv() -> str:
@@ -424,9 +440,7 @@ class Updater:
         Returns the tag `current` points at."""
         tag = release_tag(clone)
         with self.home.lock(wait=True):
-            tmp = self.home.path / f"{DATA_HOME}.tmp"
-            tmp.write_text(str(data_home))
-            tmp.replace(self.home.path / DATA_HOME)
+            _write_atomic(self.home.path / DATA_HOME, str(data_home))
             now = self.home.linked(CURRENT)
             if now and self.home.is_ready(now) and not self.home.has_failed(now) and version_key(now) >= version_key(tag):
                 return now
