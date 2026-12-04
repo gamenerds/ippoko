@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 import plistlib
 import subprocess
 import sys
@@ -29,10 +30,12 @@ from ippoko.updater import (
     FEED_ENV,
     PREVIOUS,
     AppHome,
+    Cancelled,
     Phase,
     Release,
     UpdateError,
     Updater,
+    release_tarball,
     run_command,
 )
 
@@ -77,11 +80,16 @@ class FakeTools:
     """`before[step]` runs right before each such step (`uv sync`, `build_app.sh`, …)."""
     builds: list[str] = field(default_factory=list)
     syncs: list[Path] = field(default_factory=list)
+    cancel: threading.Event | None = None
+    """What the step in progress stops on."""
 
-    def __call__(self, args: list[str], cwd: Path, env: dict[str, str]) -> str:
+    def __call__(self, args: list[str], cwd: Path, env: dict[str, str], cancel: threading.Event | None = None) -> str:
         step = "build_app.sh" if args[0] == "/bin/zsh" else f"{Path(args[0]).name} {args[1]}"
+        self.cancel = cancel
         if hook := self.before.get(step):
             hook()
+        if cancel is not None and cancel.is_set():
+            raise Cancelled
         if step == "build_app.sh":
             assert Path(args[1]) == cwd / "native" / "build_app.sh", "a version builds from its own source"
             if self.fail_build:
@@ -99,7 +107,7 @@ class FakeTools:
             self.syncs.append(cwd)
             (cwd / ".venv" / "bin").mkdir(parents=True)
             return ""
-        return run_command(args, cwd, env)
+        return run_command(args, cwd, env, cancel)
 
 
 def source_tarball(path: Path, files: dict[str, str]) -> None:
@@ -393,6 +401,84 @@ def test_cleanup_never_deletes_a_version_an_app_runs_from(install: Install) -> N
         app.wait(5)
     install.home.clean()
     assert not install.home.version("v0.3.0").exists()
+
+
+def test_turning_automatic_updates_off_stops_the_download_and_deletes_it(install: Install) -> None:
+    u, home, building = install.updater, install.home, threading.Event()
+    install.tools.before["build_app.sh"] = lambda: (building.set(), install.tools.cancel and install.tools.cancel.wait(5))
+    scheduled = threading.Thread(target=u.check)
+    scheduled.start()
+    assert building.wait(5)
+
+    u.allow_downloads(False)
+    scheduled.join(5)
+    assert (u.status.phase, u.status.latest and u.status.latest.version) == (Phase.AVAILABLE, "v0.5.0")
+    assert not home.version("v0.5.0").exists() and install.tools.builds == [] and install.banners == []
+    assert install.current() == "v0.4.0" and home.is_ready("v0.4.0")
+
+    del install.tools.before["build_app.sh"]
+    assert u.check().phase == Phase.AVAILABLE, "a scheduled check that slipped in downloads nothing"
+    assert not home.version("v0.5.0").exists()
+    assert u.check(by_user=True).phase == Phase.READY, "Check for Updates still downloads"
+
+
+def test_turning_automatic_updates_on_again_downloads_on_schedule(install: Install) -> None:
+    install.updater.allow_downloads(False)
+    install.updater.allow_downloads(True)
+    assert install.updater.check().phase == Phase.READY
+
+
+def test_unfinished_downloads_are_deleted_and_everything_else_kept(install: Install) -> None:
+    home = install.home
+    make_version(home, "v0.3.0")
+    home._point(PREVIOUS, "v0.3.0")
+    make_version(home, "v0.3.5")
+    for tag in ("v0.4.5", "v0.4.6", "v0.4.7"):
+        (make_version(home, tag, ready=False) / ".staging").touch()
+    (home.version("v0.4.6") / ".ready").touch()  # a .ready beside .staging is still unfinished
+    (home.versions / "notes").mkdir()
+    app = subprocess.Popen([sys.executable, "-c", _RUN_FROM, str(home.version("v0.4.7") / ".inuse")],
+                           stdout=subprocess.PIPE, text=True)
+    try:
+        assert app.stdout and app.stdout.readline() == "running\n"
+        home.remove_unfinished()
+    finally:
+        app.kill()
+        app.wait(5)
+    assert sorted(p.name for p in home.versions.iterdir()) == ["notes", "v0.3.0", "v0.3.5", "v0.4.0", "v0.4.7"]
+
+
+def test_a_development_checkout_never_touches_the_app_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = AppHome(tmp_path / "Ippoko")
+    Updater(tmp_path / "clone", home).allow_downloads(False)
+    assert not home.path.exists()
+
+
+def test_a_stopped_download_writes_no_source(install: Install, tmp_path: Path) -> None:
+    dest, stopped = tmp_path / "dest", threading.Event()
+    dest.mkdir()
+    stopped.set()
+    with pytest.raises(Cancelled):
+        release_tarball((tmp_path / "v0.5.0.tar.gz").as_uri(), stopped)(dest)
+    assert not (dest / "pyproject.toml").exists()
+
+
+def test_a_stopped_command_takes_everything_it_started_with_it(tmp_path: Path) -> None:
+    cancel, pids = threading.Event(), tmp_path / "pids"
+    threading.Timer(0.3, cancel.set).start()
+    started = time.monotonic()
+    with pytest.raises(Cancelled):
+        run_command(["/bin/sh", "-c", f"sleep 30 & echo $! > {pids}; sleep 30"], tmp_path, {}, cancel)
+    assert time.monotonic() - started < 5
+
+    def gone(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    assert wait_for(lambda: gone(int(pids.read_text())), 5), "the background sleep died too"
 
 
 def test_another_process_holding_the_lock_makes_a_scheduled_check_skip_and_a_click_wait(install: Install) -> None:
@@ -722,14 +808,16 @@ def test_the_settings_toggle_saves_the_choice_and_checks_when_turned_on(install:
     cfg = load_config(None)
     host = NativeHost(cfg, "/tmp/x-audio.sock", "/tmp/x-ctrl.sock")
     host.bridge.send, host.daemon = MagicMock(), MagicMock()
-    checks: list[bool] = []
-    monkeypatch.setattr(host.updater, "check", lambda *a, **k: checks.append(True))
+    calls: list[str] = []
+    monkeypatch.setattr(host.updater, "check", lambda *a, **k: calls.append("check"))
+    monkeypatch.setattr(host.updater, "allow_downloads", lambda allowed: calls.append(f"allow {allowed}"))
 
     host._on_message({"type": "set_auto_update", "enabled": False})
     assert load_config(None).updates.enabled is False and host._meta()["auto_update"] is False
+    assert wait_for(lambda: calls == ["allow False"])
     time.sleep(0.2)
-    assert checks == [], "turning it off checks nothing"
+    assert calls == ["allow False"], "turning it off checks nothing"
 
     host._on_message({"type": "set_auto_update", "enabled": True})
     assert load_config(None).updates.enabled is True and host._meta()["auto_update"] is True
-    assert wait_for(lambda: checks == [True])
+    assert wait_for(lambda: calls == ["allow False", "allow True", "check"])

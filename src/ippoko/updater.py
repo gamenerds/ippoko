@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tarfile
 import threading
@@ -99,20 +100,49 @@ class UpdateError(Exception):
         self.detail = detail
 
 
-Runner = Callable[[list[str], Path, dict[str, str]], str]
+class Cancelled(Exception):
+    """A download stopped on purpose, because automatic updates were turned off."""
+
+
+Runner = Callable[..., str]
+"""`(args, cwd, env, cancel=None) -> stdout`, like `run_command`."""
 Source = Callable[[Path], None]
 """Writes a version's source tree into its empty directory."""
 
 
-def run_command(args: list[str], cwd: Path, env: dict[str, str]) -> str:
-    """Runs a command with extra `env`. A failure names the step ("uv sync failed") and keeps the output as detail."""
+def run_command(args: list[str], cwd: Path, env: dict[str, str], cancel: threading.Event | None = None) -> str:
+    """Runs a command with extra `env`. A failure names the step ("uv sync failed") and keeps the output as detail.
+    Setting `cancel` stops the command and everything it started (a Swift build runs many processes) and raises
+    Cancelled."""
     full_env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"} | env
-    proc = subprocess.run(args, cwd=cwd, env=full_env, capture_output=True, text=True)
+    with subprocess.Popen(args, cwd=cwd, env=full_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          start_new_session=True) as proc:
+        while True:
+            try:
+                out, err = proc.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel is not None and cancel.is_set():
+                    _stop_group(proc)
+                    raise Cancelled from None
     if proc.returncode != 0:
         step = " ".join(Path(a).name for a in args[:2] if Path(a).name != "zsh")
-        tail = (proc.stderr or proc.stdout).strip()[-2000:]
+        tail = (err or out).strip()[-2000:]
         raise UpdateError(f"{step} failed", f"{shlex.join(args)} exited {proc.returncode} in {cwd}\n{tail}")
-    return proc.stdout
+    return out
+
+
+def _stop_group(proc: subprocess.Popen[str]) -> None:
+    for sig, grace in ((signal.SIGTERM, 5.0), (signal.SIGKILL, None)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.communicate(timeout=grace)
+            break
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def version_key(tag: str) -> tuple[int, int, int]:
@@ -155,12 +185,15 @@ def _extract(archive: Path, dest: Path) -> None:
     archive.unlink()
 
 
-def release_tarball(url: str) -> Source:
+def release_tarball(url: str, cancel: threading.Event | None = None) -> Source:
     def write(dest: Path) -> None:
         archive = dest / ".source.tar.gz"
         try:
             with _open(url, 60) as resp, archive.open("wb") as f:
-                shutil.copyfileobj(resp, f)
+                while chunk := resp.read(1 << 16):
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled
+                    f.write(chunk)
         except (OSError, http.client.HTTPException) as exc:
             raise UpdateError("couldn't download the release", f"{url}: {exc}") from exc
         _extract(archive, dest)
@@ -250,16 +283,28 @@ class AppHome:
     def clean(self, *keep: str) -> None:
         """Deletes the version dirs other than `current`, `previous`, `keep` and any an app still runs from. Anything not
         named like a tag is never touched."""
-        kept = {*keep, self.linked(CURRENT), self.linked(PREVIOUS)}
+        self._remove(lambda tag: tag not in keep)
+
+    def remove_unfinished(self) -> None:
+        """Deletes the downloads that never finished. Complete versions stay, and so does anything `clean` keeps."""
+        self._remove(lambda tag: not self.is_ready(tag))
+
+    def _remove(self, wanted: Callable[[str], bool]) -> None:
+        kept = {self.linked(CURRENT), self.linked(PREVIOUS)}
+        if not self.versions.is_dir():
+            return
         for entry in self.versions.iterdir():
-            if _TAG.match(entry.name) and entry.name not in kept and entry.is_dir() and not entry.is_symlink():
-                with (entry / INUSE).open("a") as inuse:
-                    try:
-                        fcntl.flock(inuse, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        log.info("Keeping %s: an app still runs from it", entry.name)
-                        continue
-                    shutil.rmtree(entry)
+            if not (_TAG.match(entry.name) and entry.name not in kept and wanted(entry.name)
+                    and entry.is_dir() and not entry.is_symlink()):
+                continue
+            with (entry / INUSE).open("a") as inuse:
+                try:
+                    fcntl.flock(inuse, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    log.info("Keeping %s: an app still runs from it", entry.name)
+                    continue
+                (entry / READY).unlink(missing_ok=True)
+                shutil.rmtree(entry)
 
     @contextmanager
     def lock(self, *, wait: bool) -> Iterator[bool]:
@@ -310,6 +355,8 @@ class Updater:
         self._run = run
         self._on_change = on_change
         self._notify = notify
+        self._stopped = threading.Event()
+        """Set while automatic downloads are off: a download in progress stops, and only a click starts another."""
         self.status = (UpdateStatus(Phase.IDLE, self.current) if self.managed
                        else UpdateStatus(Phase.UNSUPPORTED, self.current, message=DEV_CHECKOUT))
 
@@ -363,6 +410,8 @@ class Updater:
         with self.home.lock(wait=by_user) as mine:
             if not mine:
                 return self.status
+            if by_user:
+                self._stopped.clear()
             self._set(Phase.CHECKING)
             try:
                 found = self._assess()
@@ -371,12 +420,27 @@ class Updater:
                     return self.status
                 self._set(Phase.DOWNLOADING)
                 tag = found.latest.version
-                self._stage(tag, release_tarball(found.latest.tarball_url))
+                self._stage(tag, release_tarball(found.latest.tarball_url, self._stopped))
                 self.home.clean(tag, self.current)
+            except Cancelled:
+                self.home.remove_unfinished()
+                log.info("Stopped downloading %s and deleted what it had written", tag)
+                return self._set(Phase.AVAILABLE)
             except Exception as exc:
                 return self._fail(exc, by_user=by_user)
             log.info("Update %s is ready to install", tag)
             return self._set(Phase.READY)
+
+    def allow_downloads(self, allowed: bool) -> None:
+        """Follows the automatic-updates setting. Turning it off stops a download in progress and deletes every
+        unfinished one; "Check for Updates" still downloads."""
+        if allowed:
+            self._stopped.clear()
+            return
+        self._stopped.set()
+        if self.managed:
+            with self.home.lock(wait=True):  # a download in progress gives the lock up as soon as it stops
+                self.home.remove_unfinished()
 
     def _stage(self, tag: str, source: Source) -> None:
         """Builds versions/<tag> at its final path, since the venv's scripts and its editable install embed it. A ready
@@ -393,9 +457,10 @@ class Updater:
         source(dest)
         for marker in (READY, GOOD, INUSE):
             (dest / marker).unlink(missing_ok=True)
-        self._run([_uv(), "sync", "--frozen"], dest, {"UV_PROJECT_ENVIRONMENT": str(dest / ".venv")})
+        self._run([_uv(), "sync", "--frozen"], dest, {"UV_PROJECT_ENVIRONMENT": str(dest / ".venv")}, cancel=self._stopped)
         app = dest / "native" / "Ippoko.app"
-        self._run(["/bin/zsh", str(dest / "native" / "build_app.sh"), str(app)], dest, {"IPPOKO_VERSION": tag})
+        self._run(["/bin/zsh", str(dest / "native" / "build_app.sh"), str(app)], dest, {"IPPOKO_VERSION": tag},
+                  cancel=self._stopped)
         shutil.rmtree(dest / "native" / ".build", ignore_errors=True)
         self._check_signature(app)
         (dest / "VERSION").write_text(f"{tag}\n")

@@ -223,10 +223,14 @@ class NativeHost:
             d._set_idle_state()
 
     def _set_auto_update(self, enabled: bool) -> None:
-        """Turning automatic updates on checks right away instead of waiting for the next scheduled check."""
+        """Turning automatic updates on checks right away instead of waiting for the next scheduled check; turning them off
+        stops a download in progress and deletes what it wrote."""
         set_setting(self.config, "updates", "enabled", enabled, source="app")
         if enabled:
+            self.updater.allow_downloads(True)
             _bg(self.updater.check)
+        else:
+            _bg(self.updater.allow_downloads, False)
 
     def _update_failed(self, body: str) -> None:
         send_macos_notification(f"{self.config.assistant.name.strip() or 'Dopa'} — Update Failed", body)

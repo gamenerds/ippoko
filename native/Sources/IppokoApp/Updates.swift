@@ -78,7 +78,12 @@ struct UpdateFooter: View {
     @ViewBuilder private func statusRow(_ u: UpdateInfo) -> some View {
         switch u.phase {
         case "checking": progress("Checking for updates…")
-        case "available": progress("\(u.latest) is available")
+        case "available":  // stays here when automatic updates are off
+            HStack(alignment: .firstTextBaseline) {
+                note("arrow.down.circle", "\(u.latest) is available")
+                Spacer()
+                Button("Download") { app.send("check_update") }
+            }
         case "downloading": progress("Downloading \(u.latest)…")
         case "installing": progress("Installing \(u.latest)…")
         case "ready":
