@@ -97,6 +97,12 @@ else
     codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
 
-if [[ -e "$TARGET" ]]; then mv "$TARGET" "$(dirname "$APP_BUNDLE")/Ippoko.old.app"; fi
-mv "$APP_BUNDLE" "$TARGET"
+OLD_BUNDLE="$(dirname "$APP_BUNDLE")/Ippoko.old.app"
+if [[ -e "$TARGET" ]]; then mv "$TARGET" "$OLD_BUNDLE"; fi
+if ! mv "$APP_BUNDLE" "$TARGET"; then
+    # The EXIT trap deletes the temp dir, so put the installed app back before it does.
+    if [[ -e "$OLD_BUNDLE" ]]; then mv "$OLD_BUNDLE" "$TARGET"; fi
+    echo "ERROR: couldn't move the new app into place; kept the installed one" >&2
+    exit 1
+fi
 echo "Built native macOS app bundle: $TARGET"
