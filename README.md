@@ -202,13 +202,26 @@ Once per day during idle hours, `src/ippoko/memory_tidy.py` removes placeholders
   - Check and capture the avatar: `native/.build/release/IppokoApp --render-avatar /tmp/ippoko-avatar`
   - Logs: `data/logs/launchd.stderr.log` and `data/logs/ippoko.log`
 
+## Updates
+
+Each release is a `vX.Y.Z` tag with notes on [GitHub Releases](https://github.com/gamenerds/ippoko/releases). Ippoko checks for one a minute after launch, then every 6 hours, or when you click **Check for Updates** in the menu bar popover. A new version downloads and builds in the background under `data/updates/`; your running copy is untouched. Click **Restart to Update** to install it. Ippoko fast-forwards your checkout to the tag, runs `uv sync`, swaps in the new app, and opens **What's New**. The new app is signed with the same local identity, so Microphone, Screen Recording, and Automation permissions carry over.
+
+Updates need a clean `git clone` that tracks this repo. If you've edited tracked files or committed your own changes, the popover says so and you update with `git pull` instead. Turn the automatic checks off with `[updates] enabled = false` in `config.toml`.
+
+```bash
+uv run ippoko update             # check and print where this checkout stands
+uv run ippoko update --download  # also download and build the new version
+uv run ippoko update --install   # then install it (restart Ippoko to run it)
+uv run ippoko update --notes     # release notes of recent versions
+```
+
 ## Development & contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for PR rules and verification standards, and [SECURITY.md](SECURITY.md) for vulnerability reporting and privacy details.
 
 ```bash
 uv sync --dev
-uv run ruff check src/ tests/
+uv run ruff check src/ tests/ scripts/
 uv run pytest
 cd native && swift test
 ```
