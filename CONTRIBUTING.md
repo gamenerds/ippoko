@@ -25,6 +25,7 @@ Keep each PR focused on a single bug fix or feature. Include every change it nee
 ### Include focused tests
 
 - Python changes should include unit tests under `tests/` that run fast without downloading weights (`uv run pytest`). Mark tests that require real local MLX/Whisper models with `@pytest.mark.integration`.
+- Test behavior, code flow and integration, never exact wording. Don't assert on the text of prompts, replies, notifications or log messages: rewording or translating them must not break a test. Check what happened instead, such as which call was made, what was saved or which state changed. Data the test supplies and formats that code parses are fine to check.
 - Swift audio or routing changes should include unit tests under `native/Tests/` (`cd native && swift test`).
 - Run `uv run ruff check src/ tests/` before pushing.
 

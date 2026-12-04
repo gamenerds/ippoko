@@ -15,7 +15,7 @@ from ippoko.audio import adjust_macos_volume, canonical_volume_spec, parse_volum
 from ippoko.config import IppokoConfig
 from ippoko.memory import MemoryStore
 from ippoko.registry import ThreadRegistry
-from ippoko.t3_client import REPLY_JSON_SCHEMA, T3CodeClient, T3Reply, build_hub_persona
+from ippoko.t3_client import REPLY_JSON_SCHEMA, T3CodeClient, T3Reply
 from ippoko.voice_settings import SettingCommand, apply_setting, parse_settings
 
 
@@ -304,8 +304,18 @@ def test_cloud_hub_reply_carries_a_valid_volume_only(tmp_path: Path, monkeypatch
     assert client.send_hub_message("be louder").volume == expected
 
 
-def test_cloud_hub_is_told_about_volume_focus_and_evidence(tmp_path: Path) -> None:
+def test_cloud_hub_may_send_a_volume_but_need_not() -> None:
     assert REPLY_JSON_SCHEMA["properties"]["volume"]["type"] == "string" and "volume" not in REPLY_JSON_SCHEMA["required"]
-    persona = build_hub_persona(IppokoConfig(root_dir=tmp_path))
-    for rule in ("set `volume`", "`*2` doubles it", "`+50%`", "`*0.5` halves it", "ONLY that until it is resolved", "every 3 to 4 replies", "on their phone, scrolling, or slacking without direct proof"):
-        assert rule in persona, rule
+
+
+def test_the_suite_never_shows_a_real_notification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guards conftest: a test that forgets to fake notifications must not reach the user's screen."""
+    launched = tmp_path / "launched"
+    fake = tmp_path / "osascript"
+    fake.write_text(f'#!/bin/sh\ntouch "{launched}"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    audio_mod.send_macos_notification("any title", "any message")
+    assert not launched.exists()
+    audio_mod.run_osascript("return 1")
+    assert launched.exists(), "the fake was never reachable, so the check above proved nothing"

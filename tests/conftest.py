@@ -33,8 +33,8 @@ def _no_real_screenshots(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(activity_mod, "front_window", lambda: None)
 
 
-def _audible(cmd: object) -> bool:
-    """A command that would make noise, change the Mac's volume or take a screenshot (writing speech to a file is fine)."""
+def _disturbs_user(cmd: object) -> bool:
+    """A command that would make noise, change the volume, show a notification or take a screenshot (speech to a file is fine)."""
     if not isinstance(cmd, (list, tuple)) or not cmd:
         return False
     exe, args = os.path.basename(str(cmd[0])), [str(a) for a in cmd[1:]]
@@ -43,13 +43,13 @@ def _audible(cmd: object) -> bool:
     if exe == "say":
         return "-o" not in args and not any(a.startswith("--output-file") for a in args)
     if exe == "osascript":
-        return any("set volume" in a or "say " in a for a in args)
+        return any(s in a for a in args for s in ("set volume", "say ", "display notification"))
     return False
 
 
 class _SilentPopen(subprocess.Popen):
     def __init__(self, args, *a, **k):  # noqa: ANN001, ANN002, ANN003
-        super().__init__(["true"] if _audible(args) else args, *a, **k)
+        super().__init__(["true"] if _disturbs_user(args) else args, *a, **k)
 
 
 class _SilentStream:
@@ -69,10 +69,11 @@ class _SilentStream:
 
 
 @pytest.fixture(autouse=True)
-def _no_real_sound(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_real_sound_or_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    No test may play sound or change the system volume, even when the code under test is broken. On
-    2026-11-30 a mutation run broke the fakes in some tests and the real alarm spoke and raised the volume.
+    No test may play sound, change the system volume or show a notification, even when the code under test is
+    broken. On 2026-11-30 a mutation run broke the fakes in some tests and the real alarm spoke and raised the
+    volume. On 2026-12-03 another one showed the user a test's reminder about 15 times.
     """
     monkeypatch.setattr(subprocess, "Popen", _SilentPopen)  # also covers subprocess.run / call / check_output
     try:
