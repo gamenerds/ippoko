@@ -1,0 +1,306 @@
+"""Updates for a source checkout, from the repo's GitHub Releases.
+
+A release is a `vX.Y.Z` tag. Downloading stages everything beside the live install (the tag's source, a signed app
+bundle built from it, a warm uv cache) under data/updates/<tag>/, so nothing the running app uses changes until
+"Restart to Update". Installing fast-forwards the checkout to the tag, syncs the venv, and renames the staged bundle
+over native/Ippoko.app. The bundle is signed with the same local identity, so macOS privacy grants carry over.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+log = logging.getLogger("ippoko.updater")
+
+FEED_ENV = "IPPOKO_RELEASES_URL"
+FIRST_CHECK_DELAY_SEC = 60.0
+CHECK_INTERVAL_SEC = 6 * 3600.0
+_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+_GITHUB_REMOTE = re.compile(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$")
+NO_VERSION = "v0.0.0"
+DEV_CHECKOUT = "Development checkout. Update with git."
+
+
+class Phase(StrEnum):
+    UNSUPPORTED = "unsupported"
+    IDLE = "idle"
+    CHECKING = "checking"
+    UP_TO_DATE = "up_to_date"
+    AVAILABLE = "available"
+    DOWNLOADING = "downloading"
+    READY = "ready"
+    INSTALLING = "installing"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class Release:
+    version: str
+    date: str
+    notes_md: str
+
+
+@dataclass(frozen=True)
+class UpdateStatus:
+    phase: Phase
+    current: str
+    latest: Release | None = None
+    message: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {"phase": self.phase.value, "current": self.current, "latest": self.latest.version if self.latest else "",
+                "message": self.message}
+
+
+class UpdateError(Exception):
+    pass
+
+
+Runner = Callable[[list[str], Path, dict[str, str]], str]
+
+
+def run_command(args: list[str], cwd: Path, env: dict[str, str]) -> str:
+    """Runs a command with extra `env`; raises UpdateError with the tail of its output when it fails."""
+    full_env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"} | env
+    proc = subprocess.run(args, cwd=cwd, env=full_env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise UpdateError(f"{Path(args[0]).name} {args[1] if len(args) > 1 else ''} failed: {(proc.stderr or proc.stdout).strip()[-800:]}")
+    return proc.stdout
+
+
+def version_key(tag: str) -> tuple[int, int, int]:
+    m = _TAG.match(tag)
+    return (int(m[1]), int(m[2]), int(m[3])) if m else (-1, -1, -1)
+
+
+def parse_releases(data: object) -> list[Release]:
+    """GitHub's /releases JSON → published `vX.Y.Z` releases, newest first."""
+    items = data if isinstance(data, list) else []
+    out = [Release(str(r["tag_name"]), str(r.get("published_at") or "")[:10], str(r.get("body") or ""))
+           for r in items if isinstance(r, dict) and _TAG.match(str(r.get("tag_name", "")))
+           and not r.get("draft") and not r.get("prerelease")]
+    return sorted(out, key=lambda r: version_key(r.version), reverse=True)
+
+
+def fetch_releases(url: str) -> list[Release]:
+    req = urllib.request.Request(url, headers={"User-Agent": "ippoko-updater", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return parse_releases(json.load(resp))
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise UpdateError(f"Couldn't check for updates: {getattr(exc, 'reason', exc)}") from exc
+
+
+def _uv() -> str:
+    """launchd's PATH usually lacks ~/.local/bin, where uv installs itself."""
+    home_uv = Path.home() / ".local" / "bin" / "uv"
+    return shutil.which("uv") or (str(home_uv) if home_uv.exists() else "uv")
+
+
+class Updater:
+    def __init__(self, root: Path, *, run: Runner = run_command, on_change: Callable[[UpdateStatus], None] = lambda status: None) -> None:
+        self.root = root
+        self._run = run
+        self._on_change = on_change
+        self._busy = threading.Lock()
+        self.status = UpdateStatus(Phase.IDLE, self._current_version())
+
+    @property
+    def updates_dir(self) -> Path:
+        return self.root / "data" / "updates"
+
+    def _git(self, *args: str) -> str:
+        return self._run(["git", *args], self.root, {}).strip()
+
+    def _succeeds(self, *git_args: str) -> bool:
+        try:
+            self._git(*git_args)
+            return True
+        except UpdateError:
+            return False
+
+    def _current_version(self) -> str:
+        try:
+            return self._git("describe", "--tags", "--match", "v[0-9]*", "--abbrev=0") or NO_VERSION
+        except UpdateError:
+            return NO_VERSION
+
+    def _set(self, phase: Phase, *, latest: Release | None = None, message: str = "") -> UpdateStatus:
+        self.status = UpdateStatus(phase, self._current_version(), latest or self.status.latest, message)
+        self._on_change(self.status)
+        return self.status
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[bool]:
+        """One operation at a time; a request that arrives mid-operation is dropped (the running one reports)."""
+        acquired = self._busy.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._busy.release()
+
+    def feed_url(self) -> str:
+        if url := os.environ.get(FEED_ENV):
+            return url
+        m = _GITHUB_REMOTE.search(self._git("remote", "get-url", "origin"))
+        if m is None:
+            raise UpdateError("Ippoko wasn't cloned from GitHub. Update with git.")
+        return f"https://api.github.com/repos/{m[1]}/{m[2]}/releases?per_page=20"
+
+    def releases(self) -> list[Release]:
+        return fetch_releases(self.feed_url())
+
+    def _checkout_problem(self) -> str | None:
+        if not self._succeeds("rev-parse", "--is-inside-work-tree"):
+            return "Not a git checkout. Reinstall Ippoko with git clone to get updates."
+        if self._git("status", "--porcelain", "--untracked-files=no"):
+            return "Ippoko's files have local changes. Update with git."
+        return None
+
+    def _fetch_tag(self, tag: str) -> None:
+        self._git("fetch", "--no-tags", "origin", f"+refs/tags/{tag}:refs/tags/{tag}")
+
+    def _install_problem(self, tag: str) -> str | None:
+        if problem := self._checkout_problem():
+            return problem
+        self._fetch_tag(tag)
+        return None if self._succeeds("merge-base", "--is-ancestor", "HEAD", tag) else DEV_CHECKOUT
+
+    def _is_staged(self, tag: str) -> bool:
+        return (self.updates_dir / tag / "ready.json").exists()
+
+    def _assess(self) -> UpdateStatus:
+        """Where this checkout stands against the newest release. Talks to the network, never touches the install."""
+        current = self._current_version()
+        if problem := self._checkout_problem():
+            return UpdateStatus(Phase.UNSUPPORTED, current, message=problem)
+        latest = next(iter(self.releases()), None)
+        if latest is None or version_key(latest.version) <= version_key(current):
+            return UpdateStatus(Phase.UP_TO_DATE, current, latest)
+        if problem := self._install_problem(latest.version):
+            return UpdateStatus(Phase.UNSUPPORTED, current, latest, problem)
+        return UpdateStatus(Phase.READY if self._is_staged(latest.version) else Phase.AVAILABLE, current, latest)
+
+    def check(self, *, download: bool = True) -> UpdateStatus:
+        """Check for a newer release; with `download`, stage it right away."""
+        with self._exclusive() as mine:
+            if not mine:
+                return self.status
+            self._set(Phase.CHECKING)
+            try:
+                found = self._assess()
+            except UpdateError as exc:
+                return self._set(Phase.FAILED, message=str(exc))
+            self._set(found.phase, latest=found.latest, message=found.message)
+            if download and found.phase == Phase.AVAILABLE and found.latest:
+                return self._download(found.latest)
+            return self.status
+
+    def _download(self, release: Release) -> UpdateStatus:
+        self._set(Phase.DOWNLOADING, latest=release)
+        try:
+            self._stage(release.version)
+        except (UpdateError, OSError, tarfile.TarError) as exc:
+            log.warning("Update download failed: %s", exc)
+            return self._set(Phase.FAILED, message=f"Couldn't download {release.version}: {exc}")
+        log.info("Update %s is ready to install", release.version)
+        return self._set(Phase.READY)
+
+    def _stage(self, tag: str) -> None:
+        """Called only when `tag` has no ready.json, so whatever is in its dir is a crashed attempt: start over."""
+        stage = self.updates_dir / tag
+        for old in self.updates_dir.glob("*"):
+            shutil.rmtree(old, ignore_errors=True)
+        stage.mkdir(parents=True)
+        self._fetch_tag(tag)
+        archive, partial, src = stage / "src.tar", stage / "src.partial", stage / "src"
+        self._git("archive", "--format=tar", "-o", str(archive), tag)
+        with tarfile.open(archive) as tar:
+            tar.extractall(partial, filter="data")
+        partial.rename(src)
+        archive.unlink()
+        self._run(["/bin/zsh", str(src / "native" / "build_app.sh"), str(stage / "Ippoko.app")], src, {"IPPOKO_VERSION": tag})
+        # Only to fill uv's cache, so the install's own sync is quick and works offline.
+        self._run([_uv(), "sync", "--frozen"], src, {"UV_PROJECT_ENVIRONMENT": str(src / ".venv")})
+        shutil.rmtree(src)
+        ready = stage / "ready.json.tmp"
+        ready.write_text(json.dumps({"version": tag, "commit": self._git("rev-list", "-n", "1", tag)}))
+        ready.rename(stage / "ready.json")
+
+    def install(self) -> tuple[str, str] | None:
+        """Move the checkout to the staged release. Returns (from, to) versions, or None when it didn't install."""
+        with self._exclusive() as mine:
+            release = self.status.latest
+            if not mine or self.status.phase != Phase.READY or release is None:
+                return None
+            tag, before = release.version, self.status.current
+            self._set(Phase.INSTALLING)
+            try:
+                if problem := self._install_problem(tag):
+                    self._set(Phase.UNSUPPORTED, message=problem)
+                    return None
+                if not self._is_staged(tag):
+                    raise UpdateError(f"{tag} isn't downloaded yet.")
+                self._move_checkout(tag)
+            except (UpdateError, OSError) as exc:
+                log.warning("Update install failed: %s", exc)
+                self._set(Phase.FAILED, message=f"Couldn't install {tag}: {exc}")
+                return None
+            log.info("Installed %s (was %s)", tag, before)
+            return before, tag
+
+    def _move_checkout(self, tag: str) -> None:
+        old_head = self._git("rev-parse", "HEAD")
+        detached = not self._succeeds("symbolic-ref", "-q", "HEAD")
+        sync = [_uv(), "sync", "--frozen"]
+        try:
+            self._git(*(["checkout", "--detach", tag] if detached else ["merge", "--ff-only", f"{tag}^{{commit}}"]))
+            self._run(sync, self.root, {})
+            self._swap_bundle(tag)
+        except (UpdateError, OSError):
+            self._git("reset", "--hard", old_head)
+            try:
+                self._run(sync, self.root, {})
+            except UpdateError as exc:
+                log.error("Venv re-sync after a failed update also failed: %s", exc)
+            raise
+        shutil.rmtree(self.updates_dir / tag, ignore_errors=True)
+
+    def _swap_bundle(self, tag: str) -> None:
+        stage, live = self.updates_dir / tag, self.root / "native" / "Ippoko.app"
+        staged, old = stage / "Ippoko.app", stage / "Ippoko.old.app"
+        if live.exists():
+            live.rename(old)
+        try:
+            staged.rename(live)
+        except OSError:
+            if old.exists():
+                old.rename(live)
+            raise
+        # The sources were just checked out, so they are newer than the binary; mark the bundle as built from them so
+        # the relaunch doesn't rebuild it.
+        os.utime(live / "Contents" / "MacOS" / "IppokoApp")
+
+    def run_forever(self, stop: threading.Event) -> None:
+        """Automatic checks: the first shortly after launch, then every few hours, until `stop` is set."""
+        if stop.wait(FIRST_CHECK_DELAY_SEC):
+            return
+        while True:
+            self.check()
+            if stop.wait(CHECK_INTERVAL_SEC):
+                return
