@@ -297,21 +297,31 @@ class Updater:
             try:
                 if problem := self._install_problem(tag):
                     raise UpdateError(problem)
-                if not self._is_staged(tag):
-                    raise UpdateError(f"{tag} isn't downloaded yet")
-                self._move_checkout(tag)
+                self._move_checkout(tag, self._staged_commit(tag))
             except (UpdateError, OSError) as exc:
                 self._fail(exc, by_user=True)
                 return None
             log.info("Installed %s (was %s)", tag, before)
             return before, tag
 
-    def _move_checkout(self, tag: str) -> None:
+    def _staged_commit(self, tag: str) -> str:
+        """The commit the staged bundle was built from. A tag that moved since names other sources: stage it again."""
+        stage = self.updates_dir / tag
+        try:
+            commit = json.loads((stage / "ready.json").read_text())["commit"]
+        except FileNotFoundError:
+            raise UpdateError(f"{tag} isn't downloaded yet") from None
+        if commit != self._git("rev-parse", f"{tag}^{{commit}}"):
+            shutil.rmtree(stage, ignore_errors=True)
+            raise UpdateError(f"{tag} changed since it was downloaded. Check for updates to download it again")
+        return commit
+
+    def _move_checkout(self, tag: str, commit: str) -> None:
         old_head = self._git("rev-parse", "HEAD")
         detached = not self._succeeds("symbolic-ref", "-q", "HEAD")
         sync = [_uv(), "sync", "--frozen"]
         try:
-            self._git(*(["checkout", "--detach", tag] if detached else ["merge", "--ff-only", f"{tag}^{{commit}}"]))
+            self._git(*(["checkout", "--detach", commit] if detached else ["merge", "--ff-only", commit]))
             self._run(sync, self.root, {})
             self._swap_bundle(tag)
         except (UpdateError, OSError):

@@ -231,6 +231,24 @@ def test_failed_install_rolls_back_and_always_tells_the_user(checkout: Checkout,
     assert u.install() == ("v0.4.0", "v0.5.0")
 
 
+def test_a_release_tag_moved_after_the_download_is_downloaded_again(checkout: Checkout) -> None:
+    root, u, seed = checkout.root, checkout.updater, checkout.root.parent / "seed"
+    u.check()
+    git(seed, "commit", "-q", "--allow-empty", "-m", "fix: retagged")
+    git(seed, "tag", "-f", "v0.5.0")
+    git(seed, "push", "-q", "-f", str(root.parent / "origin.git"), "refs/tags/v0.5.0")
+
+    assert u.install() is None
+    assert u.status.message == "Update failed: v0.5.0 changed since it was downloaded. Check for updates to download it again. Still on v0.4.0."
+    assert git(root, "describe", "--tags") == "v0.4.0"
+    assert checkout.bundle() == "built v0.4.0"
+
+    assert u.check(by_user=True).phase == Phase.READY
+    assert checkout.tools.builds == ["v0.5.0", "v0.5.0"]
+    assert u.install() == ("v0.4.0", "v0.5.0")
+    assert git(root, "rev-parse", "HEAD") == git(seed, "rev-parse", "v0.5.0")
+
+
 def test_install_refused_by_a_since_edited_checkout_is_a_failure_too(checkout: Checkout) -> None:
     checkout.updater.check()
     (checkout.root / "VERSION").write_text("edited")
