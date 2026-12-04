@@ -38,7 +38,14 @@ from ippoko.config import IppokoConfig, ensure_macos, on_setting_change, set_set
 from ippoko.file_watch import FileWatcher
 from ippoko.local_llm import LocalBrain, is_local_model_cached
 from ippoko.memory import MemoryStore
-from ippoko.models import LocalModelChoice, current_local_model, is_quota_error, set_local_model
+from ippoko.models import (
+    LocalModelChoice,
+    SpeechModelChoice,
+    current_local_model,
+    download_speech_model,
+    is_quota_error,
+    set_local_model,
+)
 from ippoko.models import current as current_model
 from ippoko.music import MusicMonitor, get_now_playing, looks_like_music_noise
 from ippoko.promises import describe_proactive_schedule, honor_reply_promises
@@ -297,6 +304,20 @@ class IppokoDaemon:
     def switch_local_model(self, choice: LocalModelChoice) -> bool:
         return set_local_model(self.config, choice, source="app")
 
+    def switch_speech_model(self, choice: SpeechModelChoice) -> None:
+        """Download the model first, so the current one keeps transcribing until the new one is ready."""
+
+        def run() -> None:
+            try:
+                download_speech_model(choice.id)
+            except Exception as exc:
+                log.error("Could not download speech model %s: %s", choice.label, exc)
+                send_macos_notification(f"{self.assistant_name} — Speech Model Error", f"Couldn't download {choice.label}. See ippoko.log.")
+                return
+            set_setting(self.config, "stt", "model", choice.id, source="app")
+
+        threading.Thread(target=run, name="speech-model-switch", daemon=True).start()
+
     def _local_model_phase(self, choice: LocalModelChoice) -> Callable[[str], None]:
         short = choice.label
 
@@ -364,6 +385,8 @@ class IppokoDaemon:
                     self._set_idle_state()
             elif (section, key) == ("local_llm", "model"):
                 self._reload_local_brain()
+            elif (section, key) == ("stt", "model"):
+                threading.Thread(target=self.whisper.warmup, name="whisper-warmup", daemon=True).start()
             elif (section, key) in (("assistant", "personality"), ("assistant", "custom_persona")):
                 self.t3.reset_thread()
                 self.t3.invalidate_local_hub_cache()
@@ -1213,7 +1236,7 @@ class IppokoDaemon:
             log.warning("Could not update awake state: %s", exc)
 
     def _transcribe_final(self, audio: np.ndarray) -> str:
-        return self.whisper.transcribe(audio, fast=False, initial_prompt=wake_prompt(self.assistant_name))
+        return self.whisper.transcribe(audio, initial_prompt=wake_prompt(self.assistant_name))
 
     def _sent_text(self, audio: np.ndarray) -> str:
         self._set_state(DaemonState.TRANSCRIBING, "Transcribing...")
@@ -1279,7 +1302,7 @@ class IppokoDaemon:
             audio = np.concatenate(frames) if frames else _EMPTY
             if not has_speech and audio.size < int(SAMPLE_RATE * 0.3):
                 return "", "empty"
-            if transcript and stt.model == stt.fast_model and not any(self._is_user_speech_frame(f) for f in late):
+            if transcript and not any(self._is_user_speech_frame(f) for f in late):
                 self._set_state(DaemonState.TRANSCRIBING, "Transcribing...")
                 text = "" if looks_like_music_noise(transcript) else transcript
             else:
@@ -1386,9 +1409,9 @@ class IppokoDaemon:
                 and not potential_bc
             )
 
-            transcript = self.whisper.transcribe(audio, fast=not can_fast_send, initial_prompt=wake_prompt(name))
+            transcript = self.whisper.transcribe(audio, initial_prompt=wake_prompt(name))
             if not transcript and in_convo and pause_sec >= 1.6 and speech_sec >= 0.6:
-                transcript = self.whisper.transcribe(audio, fast=False)
+                transcript = self.whisper.transcribe(audio)
             cached_transcript = transcript
             if ended := orb_request(transcript):
                 return ended
@@ -1449,8 +1472,6 @@ class IppokoDaemon:
                 log.log(loudness, "Ignored (%s): %r", gate.reason, transcript)
                 return "", f"ignored:{gate.reason}"
             if gate.action == "SEND":
-                if stt.model != stt.fast_model and not can_fast_send:
-                    return self._transcribe_final(audio) or transcript, gate.reason
                 return transcript, gate.reason
             if gate.action == "BACKCHANNEL":
                 last_backchannel_at = now

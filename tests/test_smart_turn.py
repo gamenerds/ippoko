@@ -306,7 +306,6 @@ def test_gate_confident_in_session_triggers_fast_and_skips_llm(monkeypatch: pyte
     clock = _FakeClock(start=100.0)
     st = _StubSmartTurn(0.93)
     d = _make_gate_daemon(monkeypatch, clock=clock, step_sec=0.1, smart_turn=st, in_session=True)
-    d.config.stt.model = "accurate-whisper"  # verify Whisper still runs only ONCE
 
     text, reason = d._listen_with_semantic_gate(prefix_audio=SPEECH, triggered_by_wake=False)
 
@@ -314,7 +313,6 @@ def test_gate_confident_in_session_triggers_fast_and_skips_llm(monkeypatch: pyte
     assert reason == "smart_turn:0.93"
     assert 1.5 <= clock.t - 100.0 < 1.8, "sends right after min_pause_sec (1.5s)"
     assert d.whisper.transcribe.call_count == 1
-    assert d.whisper.transcribe.call_args.kwargs["fast"] is False
     d.local_brain.evaluate_turn.assert_not_called()
 
 

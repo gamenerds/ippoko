@@ -169,7 +169,7 @@ def make_host(config: IppokoConfig, daemon, **attrs) -> NativeHost:
 
 def hears(prompted: str, unprompted: str):
     """A Whisper `transcribe` that hears `prompted` with the 'Hey Mika. Mika.' prompt and `unprompted` without."""
-    return lambda audio, fast=False, initial_prompt=None: prompted if initial_prompt else unprompted
+    return lambda audio, initial_prompt=None: prompted if initial_prompt else unprompted
 
 
 def wake_detector(prompted: str, unprompted: str) -> tuple[HybridWakeDetector, MagicMock]:

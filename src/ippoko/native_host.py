@@ -15,16 +15,19 @@ from ippoko.models import (
     CATALOG,
     UTILITY_MODEL,
     LocalModelChoice,
+    SpeechModelChoice,
     chat_quality,
     current_local_model,
     delete_local_model_cache,
     fetch_download_size,
     find_local_model,
     is_downloaded,
+    is_speech_model_downloaded,
     known_download_size,
     local_catalog,
     local_model_disk_sizes,
     repo_disk_size,
+    speech_catalog,
 )
 from ippoko.models import current as current_model
 from ippoko.models import find as find_model
@@ -56,6 +59,7 @@ class NativeHost:
     def _meta(self) -> dict[str, Any]:
         cfg, d = self.config, self.daemon
         out: dict[str, Any] = {"model": current_model(cfg).key, "local_model": current_local_model(cfg).id,
+                               "speech_model": cfg.stt.model, "speech_models": self._speech_models(),
                                "assistant_name": cfg.assistant.name.strip() or "Dopa",
                                "personality": cfg.assistant.personality, "custom_persona": cfg.assistant.custom_persona,
                                "mode": cfg.conversation.mode, "voice": cfg.tts.voice_preset}
@@ -79,6 +83,10 @@ class NativeHost:
         except Exception as exc:
             log.debug("Meta refresh failed: %s", exc)
         return out
+
+    def _speech_models(self) -> list[dict[str, Any]]:
+        return [{"id": c.id, "label": c.label, "note": c.note, "ram_mb": c.ram_mb, "downloaded": is_speech_model_downloaded(c.id)}
+                for c in speech_catalog(self.config)]
 
     def _push_state(self, *, force: bool = False) -> None:
         with self._push_lock:
@@ -171,6 +179,9 @@ class NativeHost:
     def _find_local_model(self, msg: dict[str, Any]) -> LocalModelChoice | None:
         return next((c for c in local_catalog(self.config) if c.id == msg.get("id")), None)
 
+    def _find_speech_model(self, msg: dict[str, Any]) -> SpeechModelChoice | None:
+        return next((c for c in speech_catalog(self.config) if c.id == msg.get("id")), None)
+
     def _delete_local_model(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
         choice = self._find_local_model(msg)
         if choice is None:
@@ -219,6 +230,7 @@ class NativeHost:
             d.tts.speak, f"Hey, it's {h.config.assistant.name.strip() or 'Dopa'}. This is how I sound now. Ready when you are."),
         "set_model": lambda h, d, m: (c := find_model(str(m.get("provider", "")), str(m.get("model", "")))) and d.switch_model(c),
         "set_local_model": lambda h, d, m: (c := h._find_local_model(m)) and d.switch_local_model(c),
+        "set_speech_model": lambda h, d, m: (c := h._find_speech_model(m)) and d.switch_speech_model(c),
         "refresh_local_models": lambda h, d, m: _bg(h._refresh_local_models),
         "delete_local_model": _delete_local_model,
         "set_music_comments": lambda h, d, m: d.set_music_comments(bool(m.get("enabled", True)), source="app"),

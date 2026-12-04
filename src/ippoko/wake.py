@@ -165,7 +165,7 @@ class HybridWakeDetector:
         speech_sec = audio.size / SAMPLE_RATE
         # Unprompted FIRST: initial_prompt can eat a leading "Hey Mika" as already said, and plain chatter or
         # silence then never pays for a second pass.
-        plain = self.whisper.transcribe(audio, fast=True)
+        plain = self.whisper.transcribe(audio)
         if not plain:
             if level >= 0.015:
                 log.info("Standby heard '' (rms=%.4f, %.2fs; no wake)", level, speech_sec)
@@ -209,7 +209,7 @@ class HybridWakeDetector:
 
     def _transcribe_prompted(self, audio: np.ndarray, name: str) -> str:
         try:
-            return self.whisper.transcribe(audio, fast=True, initial_prompt=wake_prompt(name))
+            return self.whisper.transcribe(audio, initial_prompt=wake_prompt(name))
         except Exception as exc:
             log.warning("Prompted wake confirmation failed (%s); not waking", exc)
             return ""

@@ -59,7 +59,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
     )),
     "wake": ("WakeConfig", dict(oww_threshold=0.45, vad_threshold=0.45, detect_bare_ippoko=True, cooldown_seconds=1.8)),
     "stt": ("SttConfig", dict(
-        fast_model="mlx-community/whisper-small.en-mlx", model="mlx-community/whisper-small.en-mlx",
+        model="mlx-community/whisper-small.en-mlx",
         initial_silence_timeout=12.0, stop_phrase="over and out",
     )),
     "tts": ("TtsConfig", dict(

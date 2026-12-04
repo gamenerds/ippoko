@@ -293,26 +293,24 @@ class WhisperEngine:
     def __init__(self, config: SttConfig) -> None:
         self.config = config
         self._lock = threading.Lock()
-        self._warmed = False
+        self._warmed = ""
 
     def warmup(self) -> None:
-        if self._warmed:
+        model = self.config.model
+        if self._warmed == model:
             return
         try:
-            silence = np.zeros(16000, dtype=np.float32)
-            self.transcribe(silence, fast=True)
-            if self.config.model != self.config.fast_model:
-                self.transcribe(silence, fast=False)
-            self._warmed = True
+            self.transcribe(np.zeros(16000, dtype=np.float32))
+            self._warmed = model
         except Exception as exc:
             log.warning("Whisper warmup warning: %s", exc)
 
-    def transcribe(self, audio_f32: np.ndarray, *, fast: bool = False, initial_prompt: str | None = None) -> str:
+    def transcribe(self, audio_f32: np.ndarray, *, initial_prompt: str | None = None) -> str:
         if audio_f32.size < 1600:
             return ""
         audio = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
         kwargs: dict[str, object] = {
-            "path_or_hf_repo": self.config.fast_model if fast else self.config.model,
+            "path_or_hf_repo": self.config.model,
             "language": "en",
             "condition_on_previous_text": False,
             "temperature": _WHISPER_TEMPERATURES,

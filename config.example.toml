@@ -137,7 +137,12 @@ detect_bare_ippoko = true
 cooldown_seconds = 1.8
 
 [stt]
-fast_model = "mlx-community/whisper-small.en-mlx"
+# The speech-recognition model (MLX Whisper). Pick one (also switchable live from Settings → AI Model → Speech Model,
+# or set any Hugging Face MLX Whisper repo ID):
+#   "mlx-community/whisper-base.en-mlx"        Fastest, for older or 8 GB Macs (~150 MB RAM)
+#   "mlx-community/whisper-small.en-mlx"       Fast (~480 MB RAM)
+#   "mlx-community/whisper-medium.en-mlx-4bit" Accurate, about half the mistakes in noise (~520 MB RAM)
+#   "mlx-community/whisper-large-v3-turbo"     Most accurate (~1.6 GB RAM)
 model = "mlx-community/whisper-small.en-mlx"
 initial_silence_timeout = 12.0
 silence_timeout = 2.8

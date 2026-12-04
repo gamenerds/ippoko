@@ -102,14 +102,14 @@ def test_real_whisper_drops_cafe_babble_loop_and_keeps_speech_in_cafe(tmp_path: 
     for i, v in enumerate(voices):
         babble[i * 3500 : i * 3500 + len(v)] += v * 0.12
     murmur = np.convolve(rng.standard_normal(length), np.ones(20) / 20, "same").astype(np.float32) * 0.03
-    assert whisper.transcribe(babble * 0.2 + murmur * 0.6, fast=True, initial_prompt="Hey Mika. Mika.") == ""
+    assert whisper.transcribe(babble * 0.2 + murmur * 0.6, initial_prompt="Hey Mika. Mika.") == ""
 
     # User speaking over cafe background (+12dB SNR) still transcribes cleanly
     user = synth_phrase("I'm working on the resume right now.")
     sig = np.concatenate([np.zeros(8000), user / (float(np.sqrt(np.mean(user**2))) + 1e-9) * 0.08, np.zeros(8000)])
     bed = babble + murmur
     bed = bed / (float(np.sqrt(np.mean(bed**2))) + 1e-9)
-    heard = whisper.transcribe((sig + np.resize(bed, len(sig)) * 0.02).astype(np.float32), fast=True, initial_prompt="Hey Mika. Mika.")
+    heard = whisper.transcribe((sig + np.resize(bed, len(sig)) * 0.02).astype(np.float32), initial_prompt="Hey Mika. Mika.")
     assert "resume" in heard.lower(), f"Expected real speech in cafe noise, got {heard!r}"
 
 

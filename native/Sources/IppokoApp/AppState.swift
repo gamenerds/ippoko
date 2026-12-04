@@ -44,6 +44,19 @@ struct LocalModelOption: Identifiable, Equatable, Decodable {
     }
 }
 
+struct SpeechModelOption: Identifiable, Equatable, Decodable {
+    let id: String, label: String, note: String
+    /// RAM with this model loaded; 0 = unknown.
+    let ramMb: Int
+    let downloaded: Bool
+
+    var menuTitle: String {
+        let ram = ramMb >= 1000 ? String(format: "~%.1f GB RAM", Double(ramMb) / 1000) : ramMb > 0 ? "~\(ramMb) MB RAM" : ""
+        let details = [note, ram].filter { !$0.isEmpty }.joined(separator: ", ")
+        return details.isEmpty ? label : "\(label) (\(details))"
+    }
+}
+
 struct LocalModelDownload: Equatable {
     let id: String, sizeBytes: Int64, totalBytes: Int64
 
@@ -99,6 +112,8 @@ final class AppState: ObservableObject {
     @Published var localModels: [LocalModelOption] = []
     @Published var localModelId = ""
     @Published var localModelDownload: LocalModelDownload?
+    @Published var speechModels: [SpeechModelOption] = []
+    @Published var speechModelId = ""
     @Published var deletingLocalModelIds: Set<String> = []
     @Published var micOptions: [AudioDeviceInfo] = []
     @Published var preferredMicUID = AppState.stored("preferredMicUID", "") { didSet { Self.persist(preferredMicUID, "preferredMicUID") } }

@@ -99,15 +99,6 @@ def test_click_while_the_turn_gate_decides_overrides_it(listening, verdict: str,
     assert _listen(d, SPEECH) == heard
 
 
-def test_click_uses_the_accurate_whisper_model_when_there_is_one(listening) -> None:  # noqa: ANN001
-    d = listening
-    d.config.stt.model = "bigger-whisper"
-    d.whisper.transcribe.side_effect = lambda audio, fast=False, initial_prompt=None: "rough" if fast else "accurate"
-    d.local_brain.evaluate_turn.side_effect = lambda *_a, **_kw: d.trigger_manual_listen() or SimpleNamespace(action="WAIT", reason="")
-    _pause(d, 2.5)
-    assert _listen(d, SPEECH) == ("accurate", "user_sent")
-
-
 def test_words_said_while_the_turn_gate_was_deciding_are_sent_too(listening) -> None:  # noqa: ANN001
     d = listening
 

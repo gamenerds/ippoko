@@ -247,7 +247,7 @@ def test_room_noise_never_wakes_mika_via_prompt_echo(tmp_path: Path) -> None:
         x = np.cumsum(rng.standard_normal(int(16000 * seconds)))
         x -= np.convolve(x, np.ones(400) / 400, "same")
         noise = (x / np.sqrt(np.mean(x**2)) * 0.02).astype(np.float32)
-        echoed += "Mika" in whisper.transcribe(noise, fast=True, initial_prompt="Hey Mika. Mika.")
+        echoed += "Mika" in whisper.transcribe(noise, initial_prompt="Hey Mika. Mika.")
         det._speech_frames = list(noise[: len(noise) // FRAME_SAMPLES * FRAME_SAMPLES].reshape(-1, FRAME_SAMPLES))
         assert det._check_speech_buffer(100.0 + seconds, keep_buffer=True) is None, f"noise woke Mika ({seconds}s)"
     assert echoed, "precondition: the prompted pass alone does echo 'Mika.' on this noise"
@@ -393,7 +393,7 @@ def test_listening_toggle_push_to_talk_and_settings_messages(tmp_path: Path) -> 
     assert d._listen_push_to_talk(prefix_audio=frame(0.0)) == ("remind me to call mom", "push_to_talk")
     assert 0.3 <= time.monotonic() - t0 < 2.0
     sent_audio = d.whisper.transcribe.call_args[0][0]
-    assert sent_audio.size >= 11 * FRAME_SAMPLES and d.whisper.transcribe.call_args[1]["fast"] is False
+    assert sent_audio.size >= 11 * FRAME_SAMPLES
 
     # A tap shorter than 0.3s is dropped instead of sending noise to the cloud
     d._ptt_held.clear()

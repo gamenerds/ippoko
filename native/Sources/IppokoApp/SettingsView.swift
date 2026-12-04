@@ -35,9 +35,10 @@ struct SettingsView: View, AppControls {
                     levelMeter(.green).frame(width: 140, height: 6)
                 }
             }
-            section("AI Model", footer: "Local Voice Model runs conversation and personality on this Mac; switching reloads it and starts a fresh Voice Hub conversation. Qwen3-VL 4B always handles Mac tools, turn-gating and vision, so it is always loaded and the RAM of any other model you pick comes on top. Build Model runs T3 Code coding threads; builds already running keep their model. You can also just say “switch to Sonnet”.") {
+            section("AI Model", footer: "Local Voice Model runs conversation and personality on this Mac; switching reloads it and starts a fresh Voice Hub conversation. Qwen3-VL 4B always handles Mac tools, turn-gating and vision, so it is always loaded and the RAM of any other model you pick comes on top. Speech Model turns your voice into text: smaller is faster, bigger makes fewer mistakes, and a new one downloads before it takes over. Build Model runs T3 Code coding threads; builds already running keep their model. You can also just say “switch to Sonnet”.") {
                 localModelPicker("Local Voice Model")
                 if !state.localModels.isEmpty { localModelStorage }
+                speechModelPicker("Speech Model")
                 modelPicker("Build Model")
             }
             section("Assistant", footer: "Renaming changes the wake word to “Hey \(trimmedDraft.isEmpty ? name : trimmedDraft)” and starts a fresh Voice Hub thread.") {

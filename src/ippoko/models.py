@@ -327,6 +327,44 @@ def set_local_model(config: IppokoConfig, choice: LocalModelChoice, *, source: s
     return set_settings(config, [("local_llm", "model", choice.id)], source=source)
 
 
+@dataclass(frozen=True)
+class SpeechModelChoice:
+    id: str  # Hugging Face repo of an MLX Whisper model
+    label: str
+    note: str = ""
+    ram_mb: int = 0  # 0 = unknown
+
+
+SPEECH_CATALOG: tuple[SpeechModelChoice, ...] = (
+    SpeechModelChoice("mlx-community/whisper-base.en-mlx", "Whisper Base", "fastest, for older or 8 GB Macs", 146),
+    SpeechModelChoice("mlx-community/whisper-small.en-mlx", "Whisper Small", "fast", 484),
+    SpeechModelChoice("mlx-community/whisper-medium.en-mlx-4bit", "Whisper Medium", "accurate, half the mistakes in noise", 515),
+    SpeechModelChoice("mlx-community/whisper-large-v3-turbo", "Whisper Large Turbo", "most accurate", 1618),
+)
+
+
+def speech_catalog(config: IppokoConfig) -> tuple[SpeechModelChoice, ...]:
+    """The speech models to offer: the built-in list, plus the one in use when it is not on it."""
+    current = config.stt.model
+    if any(c.id == current for c in SPEECH_CATALOG):
+        return SPEECH_CATALOG
+    return (*SPEECH_CATALOG, SpeechModelChoice(current, _repo_name(current)))
+
+
+def is_speech_model_downloaded(repo: str, cache_dir: Path | str | None = None) -> bool:
+    if Path(repo).is_dir():
+        return True
+    snapshots = _repo_dir(repo, _hf_cache_dir(cache_dir)).glob("snapshots/*")
+    return any((p / "config.json").is_file() and any(p.glob("weights.*")) for p in snapshots)
+
+
+def download_speech_model(repo: str) -> None:
+    if not is_speech_model_downloaded(repo):
+        from huggingface_hub import snapshot_download
+
+        snapshot_download(repo_id=repo)
+
+
 def is_quota_error(message: str) -> bool:
     m = message.lower()
     return any(k in m for k in ("quota", "usage limit", "rate limit", "out of credits", "insufficient credit", "billing"))

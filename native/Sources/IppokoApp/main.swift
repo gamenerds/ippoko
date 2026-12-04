@@ -14,8 +14,9 @@ private struct BackendMessage: Decodable {
     var id: String?, sampleRate: Double?, b64F32: String?
     var models: [ModelOption]?
     var localModels: [LocalModelOption]?
+    var speechModels: [SpeechModelOption]?
     var sizeBytes: Int64?, totalBytes: Int64?
-    var state, detail, assistantName, mode, liveMode, liveLabel, voice, focus, music, model, localModel: String?
+    var state, detail, assistantName, mode, liveMode, liveLabel, voice, focus, music, model, localModel, speechModel: String?
     var personality, customPersona: String?
     var muted, listening, musicComments, speech: Bool?
     var wake: Wake?
@@ -330,6 +331,12 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         appState.flash("Local model: \(m.title)")
     }
 
+    func selectSpeechModel(_ id: String) {
+        guard let m = appState.speechModels.first(where: { $0.id == id }), id != appState.speechModelId else { return }
+        send("set_speech_model", ["id": id])
+        appState.flash(m.downloaded ? "Speech model: \(m.label)" : "Downloading \(m.label)…", seconds: m.downloaded ? 1.8 : 4)
+    }
+
     func deleteLocalModel(_ model: LocalModelOption) {
         appState.deletingLocalModelIds.insert(model.id)
         send("delete_local_model", ["id": model.id])
@@ -494,12 +501,14 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             assign([(msg.mode, \.mode), (msg.state, \.daemonState), (s.restarting ? nil : msg.detail, \.stateDetail), (msg.liveMode, \.liveMode),
                     (msg.liveLabel, \.liveLabel), (msg.voice, \.voicePreset), (msg.focus, \.focusLabel), (msg.music, \.nowPlaying),
                     (msg.personality, \.personality), (msg.customPersona, \.customPersona),
-                    (msg.model, \.modelKey), (msg.localModel, \.localModelId), (w?.onceTime, \.wakeOnceTime), (w?.onceLabel, \.wakeOnceLabel),
+                    (msg.model, \.modelKey), (msg.localModel, \.localModelId), (msg.speechModel, \.speechModelId),
+                    (w?.onceTime, \.wakeOnceTime), (w?.onceLabel, \.wakeOnceLabel),
                     (msg.assistantName?.nonEmpty, \.assistantName), (w?.time?.nonEmpty, \.wakeTime),
                     (w?.earliest?.nonEmpty, \.wakeEarliest), (w?.latest?.nonEmpty, \.wakeLatest)])
             assign([(msg.muted, \.muted), (msg.musicComments, \.musicComments), (w?.enabled, \.wakeEnabled),
                     (s.pttHeld ? nil : msg.listening, \.listeningEnabled)])
             if let usage = msg.usage { s.usage = usage }
+            if let speechModels = msg.speechModels { s.speechModels = speechModels }
         default: break
         }
     }
@@ -731,6 +740,13 @@ func renderUISnapshots(to dir: String) {
         ]
         $0.localModelDownload = LocalModelDownload(id: $0.localModels[2].id, sizeBytes: 4_210_000_000, totalBytes: 13_300_000_000)
         $0.localModelId = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
+        $0.speechModels = [
+            SpeechModelOption(id: "mlx-community/whisper-base.en-mlx", label: "Whisper Base", note: "fastest, for older or 8 GB Macs", ramMb: 146, downloaded: false),
+            SpeechModelOption(id: "mlx-community/whisper-small.en-mlx", label: "Whisper Small", note: "fast", ramMb: 484, downloaded: true),
+            SpeechModelOption(id: "mlx-community/whisper-medium.en-mlx-4bit", label: "Whisper Medium", note: "accurate, half the mistakes in noise", ramMb: 515, downloaded: true),
+            SpeechModelOption(id: "mlx-community/whisper-large-v3-turbo", label: "Whisper Large Turbo", note: "most accurate", ramMb: 1618, downloaded: false),
+        ]
+        $0.speechModelId = "mlx-community/whisper-small.en-mlx"
         $0.micOptions = CoreAudioHelper.physicalInputs()
     }
     let speaking = state(name: "Mika", daemon: "speaking") {

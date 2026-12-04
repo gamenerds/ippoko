@@ -200,6 +200,14 @@ extension AppControls {
         .disabled(!state.backendConnected && state.localModels.isEmpty)
     }
 
+    func speechModelPicker(_ title: String = "") -> some View {
+        Picker(title, selection: Binding(state.speechModelId, set: app.selectSpeechModel)) {
+            if state.speechModels.isEmpty { Text(state.speechModelId.isEmpty ? "Loading…" : state.speechModelId).tag(state.speechModelId) }
+            ForEach(state.speechModels) { Text($0.menuTitle).tag($0.id) }
+        }
+        .disabled(!state.backendConnected && state.speechModels.isEmpty)
+    }
+
     var liveListenRow: some View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 5) {
