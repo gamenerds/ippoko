@@ -79,7 +79,8 @@ def plan_release(last_tag: str | None, commits: list[Commit]) -> Release | None:
     """`commits` are those after `last_tag` (all of them when there is no tag), newest first as `git log` lists them."""
     changes = [c for c in map(_parse, commits) if c is not None]
     if last_tag is None:
-        return Release(SEED_VERSION, _notes([c for c in changes if _heading(c)][:SEED_NOTES_LIMIT]))
+        seed = [c for c in changes if _heading(c)][:SEED_NOTES_LIMIT]
+        return Release(SEED_VERSION, _notes(seed)) if seed else None
     version = _bump(last_tag, changes)
     return Release(version, _notes(changes)) if version else None
 
@@ -88,8 +89,8 @@ def _git(*args: str) -> str:
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
 
 
-def _last_tag() -> str | None:
-    tags = [t for t in _git("tag", "--merged", "HEAD", "--list", "v*").split() if _TAG.match(t)]
+def _newest_tag(*filters: str) -> str | None:
+    tags = [t for t in _git("tag", "--list", "v*", *filters).split() if _TAG.match(t)]
     return max(tags, key=lambda t: tuple(map(int, _TAG.match(t).groups())), default=None)
 
 
@@ -104,7 +105,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if any(_TAG.match(t) for t in _git("tag", "--points-at", "HEAD").split()):
         return 0
-    last = _last_tag()
+    last = _newest_tag("--merged", "HEAD")
+    if _newest_tag() != last:  # HEAD is behind a published release, as when CI re-runs an older push
+        return 0
     release = plan_release(last, _commits_since(last))
     if release is None:
         return 0

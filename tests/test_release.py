@@ -61,6 +61,10 @@ def test_first_release_is_seeded_from_the_last_twenty_user_facing_commits() -> N
     assert planned.notes.splitlines() == ["### New", *[f"- Thing {i}" for i in range(20)]]
 
 
+def test_no_first_release_without_user_facing_commits() -> None:
+    assert plan_release(None, [Commit("chore: init"), Commit("docs: readme")]) is None
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -90,3 +94,23 @@ def test_cli_plans_from_the_last_tag_and_skips_a_tagged_head(tmp_path: Path, mon
     assert release.main(["--notes-file", str(notes)]) == 0
     assert capsys.readouterr().out == ""
     assert not notes.exists()
+
+
+def test_cli_plans_nothing_on_a_commit_behind_the_newest_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _commit(repo, "feat: old")
+    _git(repo, "tag", "v0.4.0")
+    _commit(repo, "fix: wake crash")
+    older = _git(repo, "rev-parse", "HEAD")
+    _commit(repo, "fix: mic stall")
+    _git(repo, "tag", "v0.4.1")
+    _git(repo, "checkout", "-q", "--detach", older)  # CI re-run of a push that was released by a later one
+    monkeypatch.chdir(repo)
+
+    assert release.main(["--notes-file", str(tmp_path / "notes.md")]) == 0
+    assert capsys.readouterr().out == ""
