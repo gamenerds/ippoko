@@ -75,13 +75,14 @@ enum IppokoPaths {
 /// passed), the app adds the version to the failed list, points `current` back at `previous` and relaunches into it.
 /// Everything here runs on the main thread except the rollback itself, which waits for the updater's lock.
 enum UpdateWatchdog {
-    private static var trial: (running: String, launched: Date, relaunch: () -> Void)?
+    /// `launched` is system uptime, which a clock change can't move.
+    private static var trial: (running: String, launched: TimeInterval, relaunch: () -> Void)?
     private static var crashes = 0
 
     static func armIfOnTrial(relaunch: @escaping () -> Void) {
         guard let running = IppokoPaths.installedTag, rollbackTarget(from: running) != nil else { return }
         NSLog("[IppokoApp] %@ is on trial until its brain comes online", running)
-        trial = (running, Date(), relaunch)
+        trial = (running, ProcessInfo.processInfo.systemUptime, relaunch)
         DispatchQueue.main.asyncAfter(deadline: .now() + UpdateTrial.timeLimit) { considerRollback() }
     }
 
@@ -113,13 +114,13 @@ enum UpdateWatchdog {
 
     /// Decides again under the updater's lock, so an install, rollback or `.good` since launch wins. Returns the version
     /// `current` now points at, or nil when it did nothing.
-    private static func rollBack(from running: String, crashes: Int, launched: Date) -> String? {
+    private static func rollBack(from running: String, crashes: Int, launched: TimeInterval) -> String? {
         let home = IppokoPaths.appHome
         let fd = open(home + "/.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         flock(fd, LOCK_EX)
-        guard UpdateTrial.isOver(crashes: crashes, elapsed: Date().timeIntervalSince(launched)),
+        guard UpdateTrial.isOver(crashes: crashes, elapsed: ProcessInfo.processInfo.systemUptime - launched),
               let back = rollbackTarget(from: running) else { return nil }
         NSLog("[IppokoApp] %@ never brought its brain online (%d crashes); rolling back to %@", running, crashes, back)
         // The updater skips a version on this list, instead of offering "Restart to Update" for it again.
