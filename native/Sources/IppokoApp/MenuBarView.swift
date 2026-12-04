@@ -97,6 +97,8 @@ struct MenuBarView: View, AppControls {
                         .disabled(state.restarting).help("Rebuild if needed and reload the latest version of Ippoko")
                     Button("Quit") { NSApp.terminate(nil) }.foregroundStyle(.red)
                 }
+                // The next start settles an install cut short, but holding these off spares the user that wait.
+                .disabled(state.update.phase == "installing")
             }
             .controlSize(.small)
         }
