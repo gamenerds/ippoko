@@ -53,17 +53,12 @@ def _heading(change: _Change) -> str | None:
 
 
 def _bump(version: str, changes: list[_Change]) -> str | None:
+    """Every release bumps the patch number while Ippoko is far from 1.0, whatever the commits are."""
     m = _TAG.match(version)
     if m is None:
         raise ValueError(f"not a release tag: {version}")
     major, minor, patch = map(int, m.groups())
-    if any(c.breaking for c in changes):
-        return f"v{major}.{minor + 1}.0" if major == 0 else f"v{major + 1}.0.0"
-    if any(c.kind == "feat" for c in changes):
-        return f"v{major}.{minor + 1}.0"
-    if any(c.kind in SECTIONS for c in changes):
-        return f"v{major}.{minor}.{patch + 1}"
-    return None
+    return f"v{major}.{minor}.{patch + 1}" if any(_heading(c) for c in changes) else None
 
 
 def _notes(changes: list[_Change]) -> str:

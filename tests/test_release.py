@@ -18,23 +18,23 @@ Commit, Release, plan_release = release.Commit, release.Release, release.plan_re
 @pytest.mark.parametrize(("last_tag", "subjects", "version"), [
     ("v0.4.0", ["fix: crash on wake"], "v0.4.1"),
     ("v0.4.0", ["perf(tts): cache voices"], "v0.4.1"),
-    ("v0.4.0", ["fix: a", "feat: b"], "v0.5.0"),
-    ("v0.4.3", ["feat(updater): restart to update"], "v0.5.0"),
-    ("v0.4.3", ["feat!: new config format"], "v0.5.0"),
-    ("v0.4.3", ["refactor(bridge)!: new socket protocol"], "v0.5.0"),
-    ("v1.2.3", ["feat!: new config format"], "v2.0.0"),
-    ("v1.2.3", ["feat: x"], "v1.3.0"),
+    ("v0.4.0", ["fix: a", "feat: b"], "v0.4.1"),
+    ("v0.4.3", ["feat(updater): restart to update"], "v0.4.4"),
+    ("v0.4.3", ["feat!: new config format"], "v0.4.4"),
+    ("v0.4.3", ["refactor(bridge)!: new socket protocol"], "v0.4.4"),
+    ("v0.4.9", ["fix: x"], "v0.4.10"),
+    ("v1.2.3", ["feat!: new config format"], "v1.2.4"),
     ("v0.4.0", ["docs: readme", "test: more", "chore: bump", "ci: cache", "Merge branch 'x'"], None),
     ("v0.4.0", [], None),
 ])
-def test_bump_follows_the_most_significant_commit(last_tag: str, subjects: list[str], version: str | None) -> None:
+def test_every_release_bumps_the_patch_number(last_tag: str, subjects: list[str], version: str | None) -> None:
     planned = plan_release(last_tag, [Commit(s) for s in subjects])
     assert (planned.version if planned else None) == version
 
 
-def test_breaking_change_footer_bumps_like_a_bang() -> None:
-    planned = plan_release("v0.4.2", [Commit("fix: drop the old flag", "BREAKING CHANGE: --old is gone")])
-    assert planned.version == "v0.5.0"
+def test_breaking_change_footer_releases_like_a_bang() -> None:
+    planned = plan_release("v0.4.2", [Commit("docs: drop the old flag", "BREAKING CHANGE: --old is gone")])
+    assert planned.version == "v0.4.3"
 
 
 def test_notes_group_user_facing_commits_and_strip_their_prefix() -> None:
@@ -46,7 +46,7 @@ def test_notes_group_user_facing_commits_and_strip_their_prefix() -> None:
         Commit("perf: start the mic sooner"),
         Commit("refactor!: rename config keys"),
     ]
-    assert plan_release("v0.4.0", commits) == Release("v0.5.0", (
+    assert plan_release("v0.4.0", commits) == Release("v0.4.1", (
         "### New\n- Restart to update\n- Speak a reply from its first sentence\n\n"
         "### Fixed\n- Wait for the real end of playback\n\n"
         "### Faster\n- Start the mic sooner\n\n"

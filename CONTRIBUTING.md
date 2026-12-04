@@ -43,7 +43,7 @@ Explain what you changed, how you tested it, and what you observed. `"Tests pass
 
 ### Commit messages are the release notes
 
-Every `feat:`, `fix:`, or `perf:` commit that lands on `main` ships in a GitHub release that CI cuts automatically (`scripts/release.py`), and its subject becomes a line in What's New. Write the subject for users: `fix(audio): keep the mic after the Mac wakes`, not `fix: handle nil`. `feat` bumps the minor version, `fix` and `perf` the patch; other types (`docs`, `test`, `refactor`, `ci`, `chore`) don't release on their own.
+Every `feat:`, `fix:`, or `perf:` commit that lands on `main` ships in a GitHub release that CI cuts automatically (`scripts/release.py`), and its subject becomes a line in What's New. Write the subject for users: `fix(audio): keep the mic after the Mac wakes`, not `fix: handle nil`. Each release bumps only the patch number (v0.4.1 → v0.4.2), breaking changes included. Other types (`docs`, `test`, `refactor`, `ci`, `chore`) don't release on their own.
 
 ## Local development
 
