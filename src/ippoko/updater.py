@@ -385,6 +385,8 @@ class Updater:
         if self.home.is_ready(tag):
             return
         if dest.exists():
+            # `.ready` goes first: a deletion cut short must not leave a `.ready` the source brought without `.staging`.
+            (dest / READY).unlink(missing_ok=True)
             shutil.rmtree(dest)
         dest.mkdir(parents=True)
         (dest / STAGING).touch()
@@ -462,16 +464,19 @@ class Updater:
         tag = release_tag(clone)
         with self.home.lock(wait=True):
             now = self.home.linked(CURRENT)
-            if not (now and self.home.is_ready(now) and not self.home.has_failed(now)
-                    and version_key(now) >= version_key(tag)):
+            keep = bool(now and self.home.is_ready(now) and not self.home.has_failed(now)
+                        and version_key(now) >= version_key(tag))
+            if not keep:
                 if self.home.has_failed(tag):
                     raise UpdateError(f"{tag} didn't start on this Mac before, so it won't be installed again. Commit a fix "
                                       f"and tag a newer version, or remove {tag} from {self.home.path / FAILED} to try it "
                                       "once more")
                 self._stage(tag, git_archive(clone, self._run))
+            # Before the switch, so a failure here leaves `current` as it was.
+            _write_atomic(self.home.path / DATA_HOME, str(data_home))
+            if not keep:
                 self.home.switch_to(tag)
                 now = tag
-            _write_atomic(self.home.path / DATA_HOME, str(data_home))
         return now
 
     def run_forever(self, stop: threading.Event) -> None:

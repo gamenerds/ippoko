@@ -212,6 +212,23 @@ def test_a_stage_cut_short_while_unpacking_never_counts_as_ready(install: Instal
     assert install.tools.builds == ["v0.5.0"], "the next check builds it instead of offering half a version"
 
 
+def test_wiping_a_crashed_stage_cut_short_never_leaves_it_ready(install: Install, tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    crashed = make_version(install.home, "v0.5.0")  # the source brought `.ready`, then extraction died
+    (crashed / ".staging").touch()
+    real_rmtree = updater_mod.shutil.rmtree
+
+    def remove_staging_then_die(path: Path, *args: object, **kwargs: object) -> None:
+        (Path(path) / ".staging").unlink(missing_ok=True)
+        raise Crash
+
+    monkeypatch.setattr(updater_mod.shutil, "rmtree", remove_staging_then_die)
+    with pytest.raises(Crash):
+        install.updater.check()
+    monkeypatch.setattr(updater_mod.shutil, "rmtree", real_rmtree)
+    assert not install.home.is_ready("v0.5.0")
+
+
 def test_markers_in_the_release_source_never_count(install: Install, tmp_path: Path) -> None:
     source_tarball(tmp_path / "v0.5.0.tar.gz", V050_FILES | {".ready": "", ".good": "", ".inuse": "", ".staging": ""})
     install.tools.fail_build = True
@@ -564,6 +581,21 @@ def test_bootstrap_never_reactivates_a_version_that_failed(clone: Path, tmp_path
         Updater(clone, home, run=install.tools).bootstrap(clone, clone)
     assert home.linked(CURRENT) == "v0.3.0" and install.tools.builds == []
     assert not (home.path / "data-home").exists(), "a refused install records no data home"
+
+
+def test_bootstrap_that_cant_record_the_data_home_leaves_current_alone(clone: Path, tmp_path: Path, install: Install,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    home = AppHome(tmp_path / "fresh home")
+    make_version(home, "v0.3.0")
+    home.switch_to("v0.3.0")
+
+    def full_disk(path: Path, text: str) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(updater_mod, "_write_atomic", full_disk)
+    with pytest.raises(OSError):
+        Updater(clone, home, run=install.tools).bootstrap(clone, clone)
+    assert home.linked(CURRENT) == "v0.3.0", "the LaunchAgent keeps running what it ran"
 
 
 def test_rollback_never_goes_back_to_a_version_that_failed(install: Install) -> None:
