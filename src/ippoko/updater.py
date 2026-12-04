@@ -336,7 +336,7 @@ class Updater:
             return UpdateStatus(Phase.UNSUPPORTED, self.current, latest, DEV_CHECKOUT)
         if latest is None or version_key(latest.version) <= version_key(self.current):
             return UpdateStatus(Phase.UP_TO_DATE, self.current, latest)
-        if (self.home.version(latest.version) / FAILED).exists():
+        if self.home.has_failed(latest.version):
             return UpdateStatus(Phase.UP_TO_DATE, self.current, latest,
                                 f"{latest.version} didn't start here, so Ippoko stays on {self.current}.")
         return UpdateStatus(Phase.READY if self.home.is_ready(latest.version) else Phase.AVAILABLE, self.current, latest)
