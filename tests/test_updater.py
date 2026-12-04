@@ -82,10 +82,13 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Checkout:
     seed = tmp_path / "seed"
     (seed / "native").mkdir(parents=True)
     git(seed, "init", "-q", "-b", "main")
-    (seed / ".gitignore").write_text("data/\nnative/Ippoko.app/\n")
+    (seed / ".gitignore").write_text("data/\nnative/Ippoko.app/\nconfig.toml\n")
     (seed / "native" / "build_app.sh").write_text("exit 1\n")
     for version in ("v0.4.0", "v0.5.0"):
         (seed / "VERSION").write_text(version)
+        if version == "v0.5.0":
+            (seed / "config.toml").write_text("# defaults that v0.5.0 starts to track\n")
+            git(seed, "add", "-f", "config.toml")
         git(seed, "add", "-A")
         git(seed, "commit", "-q", "-m", f"feat: {version}")
         git(seed, "tag", version)
@@ -162,6 +165,20 @@ def test_local_commits_make_updates_unsupported(checkout: Checkout) -> None:
     git(checkout.root, "commit", "-q", "-m", "my change")
     status = checkout.updater.check()
     assert (status.phase, status.latest, status.message) == (Phase.UNSUPPORTED, V050, DEV_CHECKOUT)
+
+
+def test_a_release_never_overwrites_a_file_it_starts_to_track(checkout: Checkout) -> None:
+    (checkout.root / "config.toml").write_text("my settings")
+    status = checkout.updater.check()
+    assert (status.phase, status.message) == (
+        Phase.UNSUPPORTED, "v0.5.0 adds files you already have (config.toml). Move them aside, then update.")
+
+    (checkout.root / "config.toml").unlink()
+    checkout.updater.check()
+    (checkout.root / "config.toml").write_text("my settings")
+    assert checkout.updater.install() is None
+    assert (checkout.root / "config.toml").read_text() == "my settings"
+    assert git(checkout.root, "describe", "--tags") == "v0.4.0"
 
 
 def test_not_a_git_checkout_is_unsupported(tmp_path: Path) -> None:

@@ -203,7 +203,13 @@ class Updater:
         if problem := self._checkout_problem():
             return problem
         self._fetch_tag(tag)
-        return None if self._succeeds("merge-base", "--is-ancestor", "HEAD", tag) else DEV_CHECKOUT
+        if not self._succeeds("merge-base", "--is-ancestor", "HEAD", tag):
+            return DEV_CHECKOUT
+        # git overwrites an ignored file when a release starts tracking its path, so name such files instead.
+        added = self._git("diff", "-z", "--name-only", "--diff-filter=A", "HEAD", tag).split("\0")
+        if present := [path for path in added if path and os.path.lexists(self.root / path)]:
+            return f"{tag} adds files you already have ({', '.join(present[:3])}). Move them aside, then update."
+        return None
 
     def _is_staged(self, tag: str) -> bool:
         return (self.updates_dir / tag / "ready.json").exists()
