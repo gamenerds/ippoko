@@ -15,10 +15,10 @@ struct ReleaseNote: Identifiable, Equatable, Decodable {
 
 /// What the What's New window shows: the releases, the installed version, and the version an update came from.
 struct ReleaseList: Equatable {
-    var items: [ReleaseNote] = []
+    /// nil until the brain first answers.
+    var items: [ReleaseNote]?
     var current = "", error = ""
     var updatedFrom: String?
-    var loaded = false
 
     /// `v1.2.3` → [1, 2, 3], so versions compare in numeric order.
     static func key(_ version: String) -> [Int] { version.drop { $0 == "v" }.split(separator: ".").map { Int($0) ?? 0 } }
@@ -114,10 +114,10 @@ struct WhatsNewView: View {
         let list = state.releases
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                if list.items.isEmpty {
-                    Text(!list.loaded ? "Loading release notes…" : list.error.nonEmpty ?? "No releases yet.").foregroundStyle(.secondary)
+                if list.items?.isEmpty != false {
+                    Text(list.items == nil ? "Loading release notes…" : list.error.nonEmpty ?? "No releases yet.").foregroundStyle(.secondary)
                 }
-                ForEach(list.items) { release($0, list) }
+                ForEach(list.items ?? []) { release($0, list) }
             }
             .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)

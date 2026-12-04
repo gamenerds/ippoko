@@ -519,7 +519,6 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             s.releases.items = msg.items ?? []
             s.releases.current = msg.current ?? ""
             s.releases.error = msg.error ?? ""
-            s.releases.loaded = true
         case "restart_for_update":
             AppRelauncher.updatedFrom = msg.from
             restartApp()
@@ -775,7 +774,7 @@ func renderUISnapshots(to dir: String) {
             ReleaseNote(version: "v0.5.0", date: "2026-12-04", notesMd: "### New\n- Restart to update from the menu\n- Show **What's New** after an update\n\n### Fixed\n- Keep the mic permission across updates"),
             ReleaseNote(version: "v0.4.1", date: "2026-12-01", notesMd: "### Faster\n- Speak a reply from its first finished sentence"),
             ReleaseNote(version: "v0.4.0", date: "2026-11-20", notesMd: "### New\n- Avatar, Smart Turn and configurable local models"),
-        ], current: "v0.5.0", updatedFrom: "v0.4.0", loaded: true)
+        ], current: "v0.5.0", updatedFrom: "v0.4.0")
     }
     let alwaysOn = state(name: "Mika", daemon: "listening", live: "always_on")
     func render(_ name: String, _ view: some View) {
