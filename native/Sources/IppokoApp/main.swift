@@ -22,6 +22,8 @@ private struct BackendMessage: Decodable {
     var wake: Wake?
     var usage: UsageCounts?
     var text, emoji: String?
+    var event: TraceEvent?
+    var events: [TraceEvent]?
 
     static let decoder: JSONDecoder = {
         let d = JSONDecoder()
@@ -62,6 +64,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         return NSHomeDirectory() + "/code/ippoko"
     }
     private(set) var settingsWindow: SettingsWindowController!
+    private var activityWindow: ActivityWindowController!
     private(set) var bridge: BridgeServer!
     private var hotkeys: HotkeyManager?
     private var statusItem: NSStatusItem!
@@ -89,7 +92,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         bridge = BridgeServer(ippokoRoot: ippokoRoot)
         observeNowPlaying()
         if let catalog = AvatarAssets.catalog { appState.avatarLook = catalog.startupLook(saved: appState.avatarLook) }
-        orbController = FloatingOrbController(state: appState, onTap: { [weak self] in self?.talkOrInterrupt() },
+        orbController = FloatingOrbController(state: appState, onTap: { [weak self] in self?.talkOrInterrupt(from: "the orb") },
                                               onRightClick: { [weak self] in self?.send("cancel_listening") })
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = "IppokoStatusItem"
@@ -100,6 +103,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         updateStatusBarButton()
         observeSessionChangesForStatusItem()
         settingsWindow = SettingsWindowController(app: self)
+        activityWindow = ActivityWindowController(app: self)
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
@@ -190,7 +194,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         for action in HotkeyAction.allCases { observe("com.ippoko.\(action.rawValue)") { $0.hotkeyPressed(action) } }
         observe("com.ippoko.holdToTalk.release") { $0.hotkeyReleased(.holdToTalk) }
         observe("com.ippoko.openSettings") { $0.openSettings() }
-        observe("com.ippoko.talkNow") { $0.talkOrInterrupt() }
+        observe("com.ippoko.talkNow") { $0.talkOrInterrupt(from: "a talk request") }
         observe("com.ippoko.toggleMute") { $0.toggleMute() }
         observe("com.ippoko.restart") { $0.restartApp() }
         observe("com.ippoko.debug.levelReport") { $0.audioEngine.startLevelReport(seconds: 6) }
@@ -312,6 +316,11 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow.show()
     }
 
+    func openActivity() {
+        popover.performClose(nil)
+        activityWindow.show()
+    }
+
     func selectMic(_ uid: String) {
         guard uid != appState.preferredMicUID else { return }
         appState.preferredMicUID = uid
@@ -384,18 +393,18 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         appState.flash(on ? "Listening on" : "Listening off")
     }
 
-    func talkOrInterrupt() {
+    func talkOrInterrupt(from source: String) {
         switch appState.daemonState {
         case "speaking":
             audioEngine.stopPlayback()
-            send("interrupt")
+            send("interrupt", ["from": source])
         case "hearing_you":
             // Show the click landed right away; the backend's own state follows within a frame or two
             appState.daemonState = "transcribing"
             appState.stateDetail = "Transcribing..."
-            send("talk_now")
+            send("talk_now", ["from": source])
         case "transcribing", "thinking": return
-        default: send("talk_now")
+        default: send("talk_now", ["from": source])
         }
     }
 
@@ -412,7 +421,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
 
     private func hotkeyPressed(_ action: HotkeyAction) {
         switch action {
-        case .talk: talkOrInterrupt()
+        case .talk: talkOrInterrupt(from: "the Talk hotkey")
         case .mute: appState.flash(toggleMute() ? "Muted" : "Unmuted")
         case .cycleMode: send("cycle_mode")
         case .toggleListening: setListening(!appState.listeningEnabled)
@@ -485,6 +494,8 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             s.localModelDownload = msg.id?.nonEmpty.map { LocalModelDownload(id: $0, sizeBytes: msg.sizeBytes ?? 0, totalBytes: msg.totalBytes ?? 0) }
         case "transcript": if let text = msg.text { s.lastTranscript = text }
         case "reply": if let text = msg.text { s.lastReply = text }
+        case "trace": if let ev = msg.event { s.trace.append(ev) }
+        case "trace_history": if let all = msg.events { s.trace.replace(all) }
         case "spoke":
             guard let text = msg.text, !text.isEmpty else { return }
             s.lastSpoken = text
@@ -748,6 +759,8 @@ func renderUISnapshots(to dir: String) {
         ]
         $0.speechModelId = "mlx-community/whisper-small.en-mlx"
         $0.micOptions = CoreAudioHelper.physicalInputs()
+        $0.lastTranscript = "Make up a long reply, I want to see the tooltip scroll."
+        $0.lastReply = "Oh! Testing out the UI elements? Cute. Let me give you something worth watching scroll by..."
     }
     let speaking = state(name: "Mika", daemon: "speaking") {
         $0.emoji = "😏"
@@ -757,10 +770,10 @@ func renderUISnapshots(to dir: String) {
         $0.stateDetail = "Standby — say 'Mika' to talk"
         $0.backendConnected = true
     }
-    let alwaysOn = state(name: "Mika", daemon: "listening", live: "always_on")
-    func render(_ name: String, _ view: some View) {
+    let alwaysOn = state(name: "Dopa", daemon: "listening", live: "always_on")
+    func render(_ name: String, _ view: some View, size: NSSize? = nil) {
         let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
-        host.frame = NSRect(origin: .zero, size: name == "settings" ? NSSize(width: 540, height: 2000) : host.fittingSize)
+        host.frame = NSRect(origin: .zero, size: size ?? host.fittingSize)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
@@ -773,13 +786,34 @@ func renderUISnapshots(to dir: String) {
         }
     }
     let hk = app.hotkeySettings
-    render("settings", SettingsView(state: main, hotkeys: hk, app: app))
+    render("settings", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2000))
     render("menu", MenuBarView(state: main, hotkeys: hk, app: app))
     render("orb", FloatingOrbView(state: speaking, onTap: {}))
     render("orb_tooltip", OrbTooltipView(state: speaking))
     render("orb_standby", FloatingOrbView(state: standby, onTap: {}))
     render("orb_always_on", FloatingOrbView(state: alwaysOn, onTap: {}))
     render("menu_standby", MenuBarView(state: standby, hotkeys: hk, app: app))
+    let trace = TraceStore()
+    trace.replace([
+        ("23:31:36", "system", "info", "daemon", "Dopa online | mode=wake_word (standby) | mic=MacBook Pro Microphone [native AEC] (16000Hz) | voice=playful"),
+        ("23:31:40", "listen", "info", "wake", "Standby heard 'okay so anyway' / prompted '' (rms=0.0071; no wake)"),
+        ("23:31:47", "listen", "info", "wake", "Wake detected via local Whisper ('A Dopa.'; unprompted 'A Dopa.'; exact)"),
+        ("23:31:52", "turn", "info", "daemon", "Ignored (local_llm: background/music): 'and the crowd goes'"),
+        ("23:32:00", "turn", "info", "daemon", "User said (local_llm: complete turn): why don't you make up a long reply? I want to see if the tooltip keeps scrolling as you talk."),
+        ("23:32:00", "route", "info", "daemon", "Routed [LOW/hub_chat] -> No project (everyday talk/planning -> local voice hub)"),
+        ("23:32:01", "model", "info", "local_hub", "Planner: no actions"),
+        ("23:32:12", "model", "warning", "local_hub", "Local Voice Hub returned non-JSON; attempting one repair pass."),
+        ("23:32:24", "model", "info", "local_hub", "Reply written: 412 chars, spoken as it was written"),
+        ("23:32:24", "reply", "info", "daemon", "Dopa [LOW | next=conversation/150s] (local): Oh! Testing out the UI elements? Cute. Let me give you something worth watching scroll by..."),
+        ("23:32:24", "listen", "info", "daemon", "Listening: reply window open for 10s without the wake word (conversation)"),
+        ("23:32:34", "listen", "info", "daemon", "No reply in 10s — closing the follow-up window, back to standby."),
+        ("23:36:02", "listen", "info", "daemon", "Listening: started by the orb"),
+        ("23:36:02", "listen", "info", "daemon", "Sent from the orb after 0.6s."),
+        ("23:36:02", "turn", "info", "daemon", "Turn ended with nothing to send (user_sent, clear voice heard: False)."),
+        ("23:40:00", "checkin", "info", "scheduler", "Check-ins: next check-in due 00:10"),
+        ("23:41:15", "system", "error", "native", "Mic delivers no audio after repeated relaunches (MacBook Pro Microphone)"),
+    ].map { TraceEvent(ts: $0.0, kind: $0.1, level: $0.2, source: $0.3, text: $0.4) })
+    render("activity", ActivityView(trace: trace, openLog: {}), size: NSSize(width: 720, height: 560))
 }
 
 if CommandLine.arguments.contains("--audio-worker") {

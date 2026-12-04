@@ -127,6 +127,7 @@ final class AppState: ObservableObject {
     /// Ippoko's own speech as it is played, for the avatar's lips.
     let avatarSpeech = PassthroughSubject<AvatarSpeech, Never>()
     @Published var lastTranscript = ""
+    let trace = TraceStore()
     @Published var lastReply = ""
     @Published var lastSpoken = AppState.stored("lastSpoken", "") { didSet { Self.persist(lastSpoken, "lastSpoken") } }
 

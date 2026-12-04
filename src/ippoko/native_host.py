@@ -33,6 +33,7 @@ from ippoko.models import current as current_model
 from ippoko.models import find as find_model
 from ippoko.music import NowPlaying
 from ippoko.t3_client import PERSONALITY_PROMPTS
+from ippoko.trace import TraceLog
 from ippoko.tts import VOICE_PRESETS, extract_emojis
 from ippoko.voice_settings import MODES, focus_label, next_in, set_voice_preset
 from ippoko.wake_schedule import clear_wake_once, set_wake_enabled, set_wake_time, wake_summary
@@ -55,6 +56,7 @@ class NativeHost:
         self._pending_lock = threading.Lock()
         self._push_lock = threading.Lock()
         self._last_payload: dict[str, Any] | None = None
+        self.trace = TraceLog(config, on_event=lambda ev: self.bridge.send({"type": "trace", "event": ev}))
 
     def _meta(self) -> dict[str, Any]:
         cfg, d = self.config, self.daemon
@@ -218,9 +220,10 @@ class NativeHost:
             d._set_idle_state()
 
     _HANDLERS: dict[str, Callable[[NativeHost, IppokoDaemon, dict[str, Any]], None]] = {
-        "talk_now": lambda h, d, m: d.trigger_manual_listen(),
+        "trace_history": lambda h, d, m: h.bridge.send({"type": "trace_history", "events": h.trace.history()}),
+        "talk_now": lambda h, d, m: d.trigger_manual_listen(str(m.get("from") or "the app")),
         "cancel_listening": lambda h, d, m: d.cancel_turn(),
-        "interrupt": lambda h, d, m: d.interrupt(),
+        "interrupt": lambda h, d, m: d.interrupt(str(m.get("from") or "the app")),
         "set_listening": lambda h, d, m: d.set_listening(bool(m.get("enabled", True))),
         "ptt_start": lambda h, d, m: d.ptt_start(),
         "ptt_end": lambda h, d, m: d.ptt_end(),
@@ -252,13 +255,16 @@ class NativeHost:
                                                                  track=str(m.get("track", "")), app=str(m.get("app", "")))),
     }
 
+    _WITHOUT_DAEMON = frozenset({"trace_history"})
+
     def _on_message(self, msg: dict[str, Any]) -> None:
+        kind = str(msg.get("type"))
         with self._pending_lock:
             d = self.daemon
-            if d is None:
+            if d is None and kind not in self._WITHOUT_DAEMON:
                 self._pending.append(msg)
                 return
-        if handler := self._HANDLERS.get(str(msg.get("type"))):
+        if handler := self._HANDLERS.get(kind):
             handler(self, d, msg)
 
     def _on_disconnect(self) -> None:
@@ -273,6 +279,8 @@ class NativeHost:
     def run(self) -> int:
         b = self.bridge
         b.on_message, b.on_disconnect, b.on_reconnect = self._on_message, self._on_disconnect, self._on_reconnect
+        self.trace.seed(self.config.logs_dir / "ippoko.log")
+        logging.getLogger("ippoko").addHandler(self.trace)
         b.connect()
         self._send_model_catalog()
         b.send({"type": "state", "state": "starting", "detail": "Warming up..."})
@@ -294,6 +302,7 @@ class NativeHost:
             self.daemon.run_forever()
         finally:
             self._stop.set()
+            logging.getLogger("ippoko").removeHandler(self.trace)
             b.close()
         return 0
 

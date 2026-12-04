@@ -228,6 +228,7 @@ class ProactiveScheduler:
         self._thread: threading.Thread | None = None
         self._tidy_thread: threading.Thread | None = None
         self._held_for_lock = False
+        self._skip_reason = ""
         self._activity = ActivityTracker(config, local_brain, self._explain_capture_prompt)
 
     def start(self) -> None:
@@ -369,19 +370,29 @@ class ProactiveScheduler:
         return result
 
 
+    def _skipped(self, reason: str) -> None:
+        """Log why check-ins are not firing, once per reason: the scheduler asks every 25 s."""
+        if reason != self._skip_reason:
+            log.info("Check-ins: %s", reason)
+        self._skip_reason = reason
+
     def _maybe_nudge(self, now: datetime) -> None:
         if self._is_engaged():
+            self._skipped("held while you're in a conversation")
             return
         state = self.memory.load_state()
         if reset_nudges_if_new_day(state, now):
             self.memory.save_state(state)
-        if should_nudge(self.config, state, now).fire and not self._nudges_held(now):
+        decision = should_nudge(self.config, state, now)
+        if not decision.fire:
+            self._skipped(decision.reason)
+        elif not self._nudges_held(now):
             self.trigger_nudge(now=now)
 
     def _nudges_held(self, now: datetime) -> bool:
         until = parse_iso(self.memory.load_state().standby_quiet_until)
         if until is not None and now < until:
-            log.debug("Check-in held: standby quiet until %s", until.strftime("%H:%M"))
+            self._skipped(f"held, standby quiet until {until.strftime('%H:%M')}")
             return True
         locked = bool(self.config.nudges.skip_when_screen_locked and screen_is_locked())
         if locked and not self._held_for_lock:
@@ -407,6 +418,7 @@ class ProactiveScheduler:
 
     def trigger_nudge(self, *, now: datetime | None = None, block: dict | None = None) -> str:
         now = now or datetime.now()
+        self._skip_reason = ""
         cfg = self.config.nudges
         goals = self.memory.read_goals()
         sched = self.memory.read_schedule()

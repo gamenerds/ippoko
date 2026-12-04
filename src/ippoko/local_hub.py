@@ -936,6 +936,7 @@ class LocalVoiceHub:
                 slot=CLASSIFIER_SLOT,
             )
             out = parse_hub_json(repaired or "")
+            log.info("Repair pass %s", "worked" if out is not None else "failed; speaking the raw text")
             if out is not None and stream is not None and stream.started:
                 out["speak"] = speakable(raw)  # the repair may reword what the user is already hearing
         check_cancelled()
@@ -971,6 +972,10 @@ class LocalVoiceHub:
             turns_since_nudge = 0 if nudging else self._turns_since_nudge + 1
             pacing_note = _PACING_NOTE if 0 < turns_since_nudge <= NUDGE_COOLDOWN_TURNS else ""
             plan = None if proactive else self._plan_actions(spoken_text, time_header)
+            if not proactive:
+                chosen = [k for k, v in (plan or {}).items() if v or v is False]
+                log.info("Planner: %s", "no usable plan, the chat model decides" if plan is None else
+                         f"chose {', '.join(chosen)}" if chosen else "no actions")
             check_cancelled()
             results = self._execute_plan(plan, now) if plan else []
             done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
@@ -988,9 +993,11 @@ class LocalVoiceHub:
             # Without a plan the reply may claim actions that have not run, and a build can still fail to launch: say those whole.
             if plan is None or _escalate_build_from_output(plan):
                 stream = None
+            cut_short = False
             try:
                 raw, out = self._write_reply(messages, system_prompt, _digest(system_content), stream)
             except (TurnCancelled, Exception) as exc:
+                cut_short = True
                 self._warm_hash = ""  # its KV cache went with it; the next turn warms it again while the user talks
                 spoken = stream.cut_short() if stream is not None else ""
                 if not spoken:
@@ -1010,6 +1017,8 @@ class LocalVoiceHub:
             reply_text = speakable(raw if speak is None else speak) if speak != "" else ""
             if stream is not None:
                 reply_text = stream.finish(reply_text)
+            log.info("Reply written: %d chars, %s", len(reply_text), "cut short" if cut_short else
+                     "spoken as it was written" if stream is not None and stream.started else "spoken once complete")
             volume = _volume_from_output(actions)
             # Keep `volume` in the history: a model that sees itself say "louder" without it copies that.
             remembered = {"speak": reply_text, "listen_mode": listen.listen_mode, **({"volume": volume} if volume else {})}

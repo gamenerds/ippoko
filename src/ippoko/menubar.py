@@ -27,7 +27,7 @@ class IppokoMenuBarApp(rumps.App):
         for key, preset in VOICE_PRESETS.items():
             self.voice_menu.add(item(f"{key} — {preset.description[:34]}", callback=lambda _s, key=key: self._set_voice(key)))
         actions = [
-            ("Talk Now", lambda _: self.daemon.trigger_manual_listen()),
+            ("Talk Now", lambda _: self.daemon.trigger_manual_listen("the menu bar")),
             ("Confirm I'm Awake Today", self._confirm_awake),
             ("Switch Focus → Voice Hub (LOW)", self._focus_hub),
             ("Mute Microphone", self._toggle_mute),

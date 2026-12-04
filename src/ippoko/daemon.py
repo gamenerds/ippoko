@@ -148,6 +148,8 @@ _RESTING = frozenset({DaemonState.IDLE, DaemonState.SESSION, DaemonState.LISTENI
 
 
 class IppokoDaemon:
+    _listen_source = "the app"  # what asked for the next manual listen, for the log
+
     def __init__(
         self,
         config: IppokoConfig,
@@ -267,18 +269,20 @@ class IppokoDaemon:
         else:
             self._notify_changed()
 
-    def trigger_manual_listen(self) -> None:
+    def trigger_manual_listen(self, source: str = "the app") -> None:
         if self._state == DaemonState.RECORDING:
             self._turn_end_request = "send"
         elif self._state in (DaemonState.IDLE, DaemonState.SESSION, DaemonState.LISTENING_OFF):
+            self._listen_source = source
             self._manual_listen_event.set()
 
-    def interrupt(self) -> None:
+    def interrupt(self, source: str = "the app") -> None:
         """Stop talking and listen instead."""
         if self._state == DaemonState.SPEAKING:
+            self._listen_source = f"{source}, cutting the reply short"
             self._manual_listen_event.set()
         else:
-            self.trigger_manual_listen()
+            self.trigger_manual_listen(source)
         self.tts.stop()
 
     def cancel_turn(self) -> None:
@@ -731,10 +735,13 @@ class IppokoDaemon:
         timeout = conv.standby_reply_window_sec
         if ctrl is not None and isinstance(ctrl.session_timeout_sec, (int, float)) and ctrl.session_timeout_sec > 0:
             timeout = min(timeout, int(ctrl.session_timeout_sec))
-        if self._is_noisy_environment():
+        noisy = self._is_noisy_environment()
+        if noisy:
             timeout = min(timeout, 12)
         pause = ctrl.pause_tolerance_sec if ctrl else conv.default_pause_tolerance_sec
         mode = ctrl.listen_mode if ctrl is not None and ctrl.listen_mode in ("extended_think", "confirm") else "conversation"
+        if self._listening_enabled:
+            log.info("Listening: reply window open for %ds without the wake word (%s%s)", timeout, mode, ", noisy room" if noisy else "")
         self._open_session(ListenControl(listen_mode=mode, session_timeout_sec=timeout, pause_tolerance_sec=pause))
 
     def _reply_window(self, ctrl: ListenControl | None = None, *, otherwise_open: bool = True) -> None:
@@ -827,6 +834,7 @@ class IppokoDaemon:
                         self._ptt_requested.clear()
                         prefix = np.concatenate(list(preroll)[-4:]) if preroll else _EMPTY
                         preroll.clear()
+                        log.info("Listening: started by push-to-talk")
                         pending = self._run_conversational_turn(
                             prefix_audio=prefix, play_ack=True, triggered_by_wake=True, push_to_talk=True
                         )
@@ -864,6 +872,10 @@ class IppokoDaemon:
                 return None
             prefix = np.concatenate(preroll)
             preroll.clear()
+            if self._in_session:
+                log.info("Listening: started by speech in the follow-up window")
+            else:
+                log.debug("Listening: started by speech (always-on)")
             return self._run_conversational_turn(prefix_audio=prefix, play_ack=False, triggered_by_wake=False)
         wake_event = self.wake.process_frame(frame)
         if wake_event is None:
@@ -874,6 +886,7 @@ class IppokoDaemon:
         return self._run_conversational_turn(prefix_audio=wake_event.captured_audio, play_ack=True, triggered_by_wake=True)
 
     def _manual_listen_turn(self) -> np.ndarray | None:
+        log.info("Listening: started by %s", self._listen_source)
         if self.config.conversation.mode != "wake_word":
             self._open_session()
         return self._run_conversational_turn(prefix_audio=_EMPTY, play_ack=True, triggered_by_wake=True)
@@ -912,6 +925,7 @@ class IppokoDaemon:
             self._open_session(ListenControl(listen_mode="conversation", session_timeout_sec=120))
             return barge
         if listen_after and not self._muted and self._listening_enabled and not self._stop_event.is_set():
+            log.info("Listening: for an answer to the check-in, up to 120s without the wake word")
             self._open_session(ListenControl(
                 listen_mode="extended_think", session_timeout_sec=120, pause_tolerance_sec=3.0, checkin_phrase="Still with me?",
             ))

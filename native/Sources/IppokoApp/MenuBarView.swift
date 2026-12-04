@@ -33,7 +33,7 @@ struct MenuBarView: View, AppControls {
             }
             levelMeter(state.accentColor).frame(height: 5)
             HStack(spacing: 8) {
-                Button(action: app.talkOrInterrupt) {
+                Button { app.talkOrInterrupt(from: "the Talk button") } label: {
                     HStack(spacing: 6) {
                         Image(systemName: speaking ? "stop.fill" : "mic.fill")
                         Text((speaking ? "Interrupt" : "Talk Now") + shortcutSuffix(.talk)).fontWeight(.medium)
@@ -63,13 +63,23 @@ struct MenuBarView: View, AppControls {
                 if !state.nowPlaying.isEmpty { infoRow("music.note", .pink, state.nowPlaying) }
                 infoRow("sparkles", .secondary, "Today: \(state.usage.local) local · \(state.usage.low) low · \(state.usage.high) high", text: .secondary)
             }
+            .contentShape(Rectangle())
+            .onTapGesture { app.openActivity() }
+            .help("Open activity history")
             if !state.lastTranscript.isEmpty || !state.lastReply.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !state.lastTranscript.isEmpty { Text("You: \(state.lastTranscript)").font(.caption2).foregroundStyle(.secondary).lineLimit(2) }
-                    if !state.lastReply.isEmpty { Text("\(state.assistantName): \(state.lastReply)").font(.caption).lineLimit(3) }
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !state.lastTranscript.isEmpty { Text("You: \(state.lastTranscript)").font(.caption2).foregroundStyle(.secondary).lineLimit(2) }
+                        if !state.lastReply.isEmpty { Text("\(state.assistantName): \(state.lastReply)").font(.caption).lineLimit(3) }
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "clock.arrow.circlepath").font(.caption).foregroundStyle(.tertiary)
                 }
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.primary.opacity(0.05)).clipShape(RoundedRectangle(cornerRadius: 8))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .onTapGesture { app.openActivity() }
+                .help("Open activity history")
             }
             Divider()
             switchRow("Hardware Echo Cancel (AEC)", "Mic: \(state.micName)" + (state.outputName.isEmpty ? "" : " · Out: \(state.outputName)"), isOn: aec)
