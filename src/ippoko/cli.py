@@ -27,6 +27,7 @@ from ippoko.router import route_utterance
 from ippoko.scheduler import ProactiveScheduler, restore_wake_volume
 from ippoko.t3_client import PERSONALITY_PROMPTS, T3CodeClient
 from ippoko.tts import VOICE_PRESETS, SpeechSynthesizer, resolve_voice_settings
+from ippoko.updater import Phase, UpdateError, Updater, UpdateStatus
 from ippoko.voice_settings import MODES, apply_setting, parse_settings, switch_model
 from ippoko.watcher import ThreadWatcher
 
@@ -399,6 +400,31 @@ def _cmd_activity(config: IppokoConfig, _args: argparse.Namespace) -> int | None
         console.print(f"{s.at:%H:%M}  {' | '.join(p for p in parts if p)}", markup=False, highlight=False, soft_wrap=True)
 
 
+def _print_update_status(s: UpdateStatus) -> None:
+    latest = f", latest {s.latest.version}" if s.latest else ""
+    console.print(f"{s.phase.value}: current {s.current}{latest}" + (f". {s.message}" if s.message else ""), markup=False, soft_wrap=True)
+
+
+def _cmd_update(config: IppokoConfig, args: argparse.Namespace) -> int | None:
+    updater = Updater(config.root_dir, on_change=_print_update_status)
+    if args.notes:
+        try:
+            releases = updater.releases()
+        except UpdateError as exc:
+            console.print(str(exc), markup=False)
+            return 1
+        if not releases:
+            console.print("No releases yet.")
+        for r in releases:
+            console.print(f"\n{r.version}  {r.date}" + ("  (installed)" if r.version == updater.status.current else ""), style="bold", markup=False)
+            console.print(r.notes_md.strip(), markup=False, soft_wrap=True)
+        return 0
+    status = updater.check(download=args.download or args.install)
+    if args.install and status.phase == Phase.READY and (moved := updater.install()):
+        console.print(f"Updated {moved[0]} → {moved[1]}. Restart Ippoko to run it.", markup=False)
+    return 1 if updater.status.phase in (Phase.FAILED, Phase.UNSUPPORTED) else 0
+
+
 def _cmd_devices(config: IppokoConfig, _args: argparse.Namespace) -> int | None:
     selected = select_input_device(config.audio.input_device)[0]
     _table("macOS Input Devices (Microphones)", [("Idx", {"style": "cyan"}), "Name", "Rate", "Type"],
@@ -605,6 +631,10 @@ COMMANDS: list[tuple[str, Callable[[IppokoConfig, argparse.Namespace], int | Non
         _a("--dry-run", **_FLAG, help="Show what would change without writing"),
         _a("--no-llm", **_FLAG, help="Only placeholders and exact duplicates (no local model)")]),
     ("activity", _cmd_activity, "Show today's activity timeline: the summary and every stored line", []),
+    ("update", _cmd_update, "Check GitHub Releases for a new Ippoko and print where this checkout stands", [
+        _a("--download", **_FLAG, help="Also download and build the new version (the running install is untouched)"),
+        _a("--install", **_FLAG, help="Download if needed, then move this checkout to the new version"),
+        _a("--notes", **_FLAG, help="Print the release notes of recent versions")]),
     ("service", _cmd_service, "Manage macOS LaunchAgent for auto-start on login", [
         _a("action", choices=["install", "uninstall", "status"]), _a("--menubar", **_FLAG, help="Legacy Python rumps menu bar"),
         _a("--native", **_FLAG, help="Native Swift Ippoko.app (hardware AEC, SwiftUI, hotkeys)")]),

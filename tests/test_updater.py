@@ -5,9 +5,13 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
+from helpers import wait_for
+from ippoko.config import load_config
+from ippoko.native_host import NativeHost
 from ippoko.updater import DEV_CHECKOUT, FEED_ENV, Phase, Release, UpdateError, Updater, run_command
 
 
@@ -184,3 +188,27 @@ def test_install_needs_a_downloaded_update(checkout: Checkout) -> None:
     checkout.updater.check(download=False)
     assert checkout.updater.install() is None
     assert git(checkout.root, "describe", "--tags") == "v0.4.0"
+
+
+def test_app_drives_the_update_over_the_bridge(checkout: Checkout, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("IPPOKO_HOME", str(checkout.root))
+    host = NativeHost(load_config(None), "/tmp/x-audio.sock", "/tmp/x-ctrl.sock")
+    host.updater = Updater(checkout.root, run=checkout.tools, on_change=lambda _status: host._push_state())
+    sent: list[dict] = []
+    host.bridge.send, host.daemon = sent.append, MagicMock()
+    states = lambda: [m["update"] for m in sent if m["type"] == "state"]  # noqa: E731
+
+    host._on_message({"type": "get_releases"})
+    assert wait_for(lambda: any(m["type"] == "releases" for m in sent))
+    assert next(m for m in sent if m["type"] == "releases") == {"type": "releases", "current": "v0.4.0", "error": "", "items": [
+        {"version": "v0.5.0", "date": "2026-12-01", "notes_md": "### Fixed\n- Second"},
+        {"version": "v0.4.0", "date": "2026-11-20", "notes_md": "### New\n- First"}]}
+
+    host._on_message({"type": "check_update"})
+    assert wait_for(lambda: states() and states()[-1]["phase"] == "ready", 10)
+    assert [s["phase"] for s in states()] == ["checking", "available", "downloading", "ready"]
+    assert states()[-1] == {"phase": "ready", "current": "v0.4.0", "latest": "v0.5.0", "message": ""}
+
+    host._on_message({"type": "install_update"})
+    assert wait_for(lambda: sent[-1]["type"] == "restart_for_update", 10)
+    assert sent[-1] == {"type": "restart_for_update", "from": "v0.4.0", "to": "v0.5.0"}

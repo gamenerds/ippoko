@@ -85,6 +85,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
         protect_days=2, max_removal_fraction=0.25, keep_backups=14,
     )),
     "activity": ("ActivityConfig", dict(enabled=False, interval_minutes=5, keep_days=14, private_apps=[])),
+    "updates": ("UpdatesConfig", dict(enabled=True)),
 }
 
 _DATA_FILES = {
