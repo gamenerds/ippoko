@@ -25,6 +25,10 @@ def git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
+SIGNED = 'designated => identifier "com.ippoko.assistant.app" and certificate leaf = H"5e1f"'
+AD_HOC = '# designated => cdhash H"ea00"'
+
+
 @dataclass
 class FakeTools:
     """Real git; the app build and uv are stand-ins that record what they were asked to do."""
@@ -32,6 +36,7 @@ class FakeTools:
     root: Path
     fail_live_sync: bool = False
     fail_build: bool = False
+    staged_signature: str = SIGNED
     before: dict[str, Callable[[], None]] = field(default_factory=dict)
     """`before[step]` runs right before a step of the live install (`git merge`, `uv sync`) or of the build."""
     builds: list[str] = field(default_factory=list)
@@ -51,6 +56,10 @@ class FakeTools:
             exe.write_text(f"built {env['IPPOKO_VERSION']}")
             os.utime(exe, (1, 1))  # built before the install checks out the sources it was built from
             self.builds.append(env["IPPOKO_VERSION"])
+            return ""
+        if args[:3] == ["codesign", "-d", "-r-"]:
+            return SIGNED if Path(args[3]) == self.root / "native" / "Ippoko.app" else self.staged_signature
+        if args[:2] == ["codesign", "--verify"]:
             return ""
         if args[1:] == ["sync", "--frozen"]:
             self.syncs.append(cwd)
@@ -236,6 +245,13 @@ def test_only_a_check_the_user_started_announces_its_failure(checkout: Checkout,
     status = checkout.updater.check(by_user=by_user)
     assert (status.phase, status.message) == (Phase.FAILED, "Update failed: build_app.sh failed. Still on v0.4.0.")
     assert checkout.banners == (["build_app.sh failed. Still on v0.4.0."] if by_user else [])
+
+
+def test_a_bundle_not_signed_like_the_installed_one_is_never_staged(checkout: Checkout) -> None:
+    checkout.tools.staged_signature = AD_HOC
+    status = checkout.updater.check()
+    assert status.message == "Update failed: the new version isn't signed like the installed one. Still on v0.4.0."
+    assert not (checkout.root / "data" / "updates" / "v0.5.0" / "ready.json").exists()
 
 
 @pytest.mark.parametrize("by_user", [True, False])

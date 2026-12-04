@@ -258,12 +258,33 @@ class Updater:
         partial.rename(src)
         archive.unlink()
         self._run(["/bin/zsh", str(src / "native" / "build_app.sh"), str(stage / "Ippoko.app")], src, {"IPPOKO_VERSION": tag})
+        self._check_signature(stage / "Ippoko.app")
         # Only to fill uv's cache, so the install's own sync is quick and works offline.
         self._run([_uv(), "sync", "--frozen"], src, {"UV_PROJECT_ENVIRONMENT": str(src / ".venv")})
         shutil.rmtree(src)
         ready = stage / "ready.json.tmp"
         ready.write_text(json.dumps({"version": tag, "commit": self._git("rev-list", "-n", "1", tag)}))
         ready.rename(stage / "ready.json")
+
+    def _designated_requirement(self, app: Path) -> str:
+        """What macOS ties the user's permissions to. An ad-hoc signature's (a `# designated => cdhash …` comment)
+        changes with every build, so it counts as none."""
+        try:
+            out = self._run(["codesign", "-d", "-r-", str(app)], self.root, {}).strip()
+        except UpdateError:
+            return ""
+        return out if out.startswith("designated =>") else ""
+
+    def _check_signature(self, staged: Path) -> None:
+        """build_app.sh falls back to an ad-hoc signature, which would make macOS ask for every permission again."""
+        live = self.root / "native" / "Ippoko.app"
+        required = self._designated_requirement(live) if live.exists() else ""
+        try:
+            self._run(["codesign", "--verify", "--deep", "--strict", str(staged)], self.root, {})
+        except UpdateError as exc:
+            raise UpdateError("the new version isn't signed like the installed one", exc.detail) from exc
+        if required and (got := self._designated_requirement(staged)) != required:
+            raise UpdateError("the new version isn't signed like the installed one", f"installed: {required}\nnew: {got}")
 
     def install(self) -> tuple[str, str] | None:
         """Move the checkout to the staged release (always the user's call). Returns (from, to) versions, or None."""
