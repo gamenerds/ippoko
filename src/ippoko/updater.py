@@ -372,12 +372,16 @@ class Updater:
         if required and (got := self._designated_requirement(staged)) != required:
             raise UpdateError("the new version isn't signed like the installed one", f"installed: {required}\nnew: {got}")
 
-    def install(self) -> tuple[str, str] | None:
-        """Switch `current` to the staged release (always the user's call). Returns (from, to) versions, or None. The
+    def install(self, version: str) -> tuple[str, str] | None:
+        """Switch `current` to `version`, the staged release the user chose. Returns (from, to) versions, or None. The
         caller restarts the app to run it."""
         with self.home.lock(wait=True):
             release = self.status.latest
-            if self.status.phase != Phase.READY or release is None:
+            if self.status.phase != Phase.READY or release is None or release.version != version:
+                log.warning("Not installing %s: the updater is %s for %s", version, self.status.phase,
+                            release and release.version)
+                self._notify(f"{version} isn't ready to install. Still on {self.current}.")
+                self._on_change(self.status)
                 return None
             self._set(Phase.INSTALLING)
             try:

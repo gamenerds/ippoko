@@ -79,7 +79,7 @@ struct UpdateFooter: View {
         case "downloading": progress("Downloading \(u.latest)…")
         case "installing": progress("Installing \(u.latest)…")
         case "ready":
-            Button { app.send("install_update") } label: {
+            Button { app.send("install_update", ["version": u.latest]) } label: {
                 Label("Restart to Update (\(u.latest))", systemImage: "arrow.down.circle.fill").frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent).controlSize(.regular)

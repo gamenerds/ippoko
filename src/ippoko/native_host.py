@@ -211,8 +211,8 @@ class NativeHost:
     def _update_failed(self, body: str) -> None:
         send_macos_notification(f"{self.config.assistant.name.strip() or 'Dopa'} — Update Failed", body)
 
-    def _install_update(self) -> None:
-        if moved := self.updater.install():
+    def _install_update(self, version: str) -> None:
+        if moved := self.updater.install(version):
             self.bridge.send({"type": "restart_for_update", "from": moved[0], "to": moved[1]})
 
     def _send_releases(self) -> None:
@@ -253,7 +253,7 @@ class NativeHost:
         "mic_dead": _mic_dead,
         "aec_status": _aec_status,
         "check_update": lambda h, d, m: _bg(lambda: h.updater.check(by_user=True)),
-        "install_update": lambda h, d, m: _bg(h._install_update),
+        "install_update": lambda h, d, m: _bg(lambda: h._install_update(str(m.get("version", "")))),
         "get_releases": lambda h, d, m: _bg(h._send_releases),
         "now_playing": lambda h, d, m: d.music.update(NowPlaying(playing=bool(m.get("playing")), artist=str(m.get("artist", "")),
                                                                  track=str(m.get("track", "")), app=str(m.get("app", "")))),

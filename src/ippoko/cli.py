@@ -427,7 +427,7 @@ def _cmd_update(config: IppokoConfig, args: argparse.Namespace) -> int | None:
             console.print(r.notes_md.strip(), markup=False, soft_wrap=True)
         return 0
     status = updater.check(download=args.download or args.install)
-    if args.install and status.phase == Phase.READY and (moved := updater.install()):
+    if args.install and status.phase == Phase.READY and status.latest and (moved := updater.install(status.latest.version)):
         console.print(f"Updated {moved[0]} → {moved[1]}. Restart Ippoko to run it.", markup=False)
     return 1 if updater.status.phase in (Phase.FAILED, Phase.UNSUPPORTED) else 0
 

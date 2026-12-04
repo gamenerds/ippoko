@@ -209,7 +209,7 @@ def test_a_release_the_app_rolled_back_from_is_not_offered_again(install: Instal
 
     status = install.updater.check()
     assert (status.phase, status.message) == (Phase.UP_TO_DATE, "v0.5.0 didn't start here, so Ippoko stays on v0.4.0.")
-    assert install.updater.install() is None
+    assert install.updater.install("v0.5.0") is None
     assert install.current() == "v0.4.0"
 
 
@@ -222,14 +222,14 @@ def test_code_outside_the_app_home_is_a_development_checkout(install: Install, t
 
     status = updater.check()
     assert (status.phase, status.message, status.latest and status.latest.version) == (Phase.UNSUPPORTED, DEV_CHECKOUT, "v0.5.0")
-    assert updater.install() is None
+    assert updater.install("v0.5.0") is None
     assert not install.home.version("v0.5.0").exists()
     assert install.updater.managed
 
 
 def test_install_switches_current_and_keeps_the_previous_version(install: Install) -> None:
     install.updater.check()
-    assert install.updater.install() == ("v0.4.0", "v0.5.0")
+    assert install.updater.install("v0.5.0") == ("v0.4.0", "v0.5.0")
     assert (install.current(), install.home.linked(PREVIOUS)) == ("v0.5.0", "v0.4.0")
     assert (install.home.path / CURRENT / "VERSION").read_text() == "v0.5.0\n"
     assert sorted(p.name for p in install.home.path.iterdir()) == [".lock", "current", "previous", "versions"]
@@ -247,7 +247,7 @@ def test_a_crash_before_the_switch_leaves_the_old_version_current(install: Insta
 
     monkeypatch.setattr(Path, "replace", die_before_current)
     with pytest.raises(Crash):
-        install.updater.install()
+        install.updater.install("v0.5.0")
     monkeypatch.undo()
     assert install.current() == "v0.4.0"
     assert (install.home.path / CURRENT / "VERSION").read_text() == "v0.4.0\n"
@@ -256,7 +256,7 @@ def test_a_crash_before_the_switch_leaves_the_old_version_current(install: Insta
 def test_rollback_switches_back_and_forth(install: Install) -> None:
     assert install.updater.rollback() is None, "nothing to go back to yet"
     install.updater.check()
-    install.updater.install()
+    install.updater.install("v0.5.0")
 
     assert install.updater.rollback() == ("v0.5.0", "v0.4.0")
     assert (install.current(), install.home.linked(PREVIOUS)) == ("v0.4.0", "v0.5.0")
@@ -343,15 +343,28 @@ def test_restart_to_update_during_a_scheduled_check_still_installs(install: Inst
     assert checking.wait(5)
 
     threading.Timer(0.2, release.set).start()
-    assert u.install() == ("v0.4.0", "v0.5.0")
+    assert u.install("v0.5.0") == ("v0.4.0", "v0.5.0")
     scheduled.join(5)
     assert install.current() == "v0.5.0"
 
 
 def test_install_needs_a_downloaded_update(install: Install) -> None:
     install.updater.check(download=False)
-    assert install.updater.install() is None
+    assert install.updater.install("v0.5.0") is None
     assert install.current() == "v0.4.0"
+    assert install.banners == ["v0.5.0 isn't ready to install. Still on v0.4.0."]
+    assert install.updater.status.phase == Phase.AVAILABLE
+
+
+def test_install_switches_only_to_the_version_the_user_clicked(install: Install) -> None:
+    install.updater.check()
+    pushed: list[Phase] = []
+    install.updater._on_change = lambda s: pushed.append(s.phase)
+
+    assert install.updater.install("v0.6.0") is None
+    assert install.current() == "v0.4.0"
+    assert install.banners == ["v0.6.0 isn't ready to install. Still on v0.4.0."]
+    assert pushed == [Phase.READY], "the app hears what is really ready"
 
 
 @pytest.mark.parametrize("by_user", [True, False])
@@ -473,7 +486,7 @@ def test_bootstrap_never_reactivates_a_version_that_failed(clone: Path, tmp_path
 
 def test_rollback_never_goes_back_to_a_version_that_failed(install: Install) -> None:
     install.updater.check()
-    install.updater.install()
+    install.updater.install("v0.5.0")
     install.updater.rollback()
     (install.home.version("v0.5.0") / ".failed").touch()
 
@@ -507,7 +520,7 @@ def test_app_drives_the_update_over_the_bridge(install: Install, monkeypatch: py
     assert [s["phase"] for s in states()] == ["checking", "available", "downloading", "ready"]
     assert states()[-1] == {"phase": "ready", "current": "v0.4.0", "latest": "v0.5.0", "message": ""}
 
-    host._on_message({"type": "install_update"})
+    host._on_message({"type": "install_update", "version": "v0.5.0"})
     assert wait_for(lambda: sent[-1]["type"] == "restart_for_update", 10)
     assert sent[-1] == {"type": "restart_for_update", "from": "v0.4.0", "to": "v0.5.0"}
     assert install.current() == "v0.5.0"
