@@ -15,6 +15,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from ippoko import CODE_ROOT
 from ippoko.audio import list_devices, select_input_device
 from ippoko.config import IppokoConfig, ensure_config_file, ensure_macos, hide_name, load_config, update_toml_value
 from ippoko.daemon import DaemonState, IppokoDaemon
@@ -27,6 +28,7 @@ from ippoko.router import route_utterance
 from ippoko.scheduler import ProactiveScheduler, restore_wake_volume
 from ippoko.t3_client import PERSONALITY_PROMPTS, T3CodeClient
 from ippoko.tts import VOICE_PRESETS, SpeechSynthesizer, resolve_voice_settings
+from ippoko.updater import APP_HOME_ENV, CURRENT, Phase, UpdateError, Updater, UpdateStatus, app_home
 from ippoko.voice_settings import MODES, apply_setting, parse_settings, switch_model
 from ippoko.watcher import ThreadWatcher
 
@@ -410,6 +412,38 @@ def _cmd_activity(config: IppokoConfig, _args: argparse.Namespace) -> int | None
         console.print(f"{s.at:%H:%M}  {' | '.join(p for p in parts if p)}", markup=False, highlight=False, soft_wrap=True)
 
 
+def _print_update_status(s: UpdateStatus) -> None:
+    latest = f", latest {s.latest.version}" if s.latest else ""
+    console.print(f"{s.phase.value}: current {s.current}{latest}" + (f". {s.message}" if s.message else ""), markup=False, soft_wrap=True)
+
+
+def _cmd_update(config: IppokoConfig, args: argparse.Namespace) -> int | None:
+    installed = app_home() / CURRENT
+    updater = Updater(installed.resolve() if installed.exists() else CODE_ROOT, on_change=_print_update_status)
+    if args.rollback:
+        if moved := updater.rollback():
+            console.print(f"Rolled back {moved[0]} → {moved[1]}. Restart Ippoko to run it.", markup=False)
+            return 0
+        console.print("No earlier version to roll back to.")
+        return 1
+    if args.notes:
+        try:
+            releases = updater.releases()
+        except UpdateError as exc:
+            console.print(str(exc), markup=False)
+            return 1
+        if not releases:
+            console.print("No releases yet.")
+        for r in releases:
+            console.print(f"\n{r.version}  {r.date}" + ("  (installed)" if r.version == updater.status.current else ""), style="bold", markup=False)
+            console.print(r.notes_md.strip(), markup=False, soft_wrap=True)
+        return 0
+    status = updater.check(download=args.download or args.install)
+    if args.install and status.phase == Phase.READY and status.latest and (moved := updater.install(status.latest.version)):
+        console.print(f"Updated {moved[0]} → {moved[1]}. Restart Ippoko to run it.", markup=False)
+    return 1 if updater.status.phase in (Phase.FAILED, Phase.UNSUPPORTED) else 0
+
+
 def _cmd_devices(config: IppokoConfig, _args: argparse.Namespace) -> int | None:
     selected = select_input_device(config.audio.input_device)[0]
     _table("macOS Input Devices (Microphones)", [("Idx", {"style": "cyan"}), "Name", "Rate", "Type"],
@@ -526,18 +560,28 @@ def _cmd_service(config: IppokoConfig, args: argparse.Namespace) -> int | None:
 
     ensure_config_file(config)
     mode_cmd = "native" if args.native else ("menubar" if args.menubar else "run")
-    if args.native:
-        app_bin = config.root_dir / "native" / "Ippoko.app" / "Contents" / "MacOS" / "IppokoApp"
-        if not app_bin.exists():
+    app_exe = Path("native") / "Ippoko.app" / "Contents" / "MacOS" / "IppokoApp"
+    if args.native and not args.dev:
+        updater = Updater()
+        console.print(f"[yellow]Installing Ippoko into {updater.home.path} (the first time builds it)...[/yellow]")
+        try:
+            tag = updater.bootstrap(CODE_ROOT, config.root_dir)
+        except UpdateError as exc:
+            console.print(f"[red]Install failed: {exc}[/red]\n{exc.detail}", highlight=False)
+            return 1
+        console.print(f"Running {tag}; it updates itself from GitHub Releases.", markup=False)
+        program = [str(updater.home.path / CURRENT / app_exe)]
+    elif args.native:
+        if not (CODE_ROOT / app_exe).exists():
             console.print("[yellow]Building native/Ippoko.app first...[/yellow]")
-            res = subprocess.run(["zsh", str(config.root_dir / "native" / "build_app.sh")], check=False)
-            if res.returncode != 0 or not app_bin.exists():
+            res = subprocess.run(["zsh", str(CODE_ROOT / "native" / "build_app.sh")], check=False)
+            if res.returncode != 0 or not (CODE_ROOT / app_exe).exists():
                 console.print("[red]Native build failed; see output above.[/red]")
                 return 1
-        program = [str(app_bin)]
+        program = [str(CODE_ROOT / app_exe)]
     else:
         uv_bin = Path.home() / ".local" / "bin" / "uv"
-        program = [str(uv_bin) if uv_bin.exists() else "uv", "run", "--directory", str(config.root_dir), "ippoko", mode_cmd]
+        program = [str(uv_bin) if uv_bin.exists() else "uv", "run", "--directory", str(CODE_ROOT), "ippoko", mode_cmd]
     LAUNCHAGENT_PATH.parent.mkdir(parents=True, exist_ok=True)
     with LAUNCHAGENT_PATH.open("wb") as f:
         plistlib.dump({
@@ -551,6 +595,7 @@ def _cmd_service(config: IppokoConfig, args: argparse.Namespace) -> int | None:
             "EnvironmentVariables": {
                 "PATH": os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
                 "HOME": str(Path.home()), "OMP_NUM_THREADS": "1", "IPPOKO_HOME": str(config.root_dir),
+                **({APP_HOME_ENV: os.environ[APP_HOME_ENV]} if os.environ.get(APP_HOME_ENV) else {}),
             },
         }, f)
     _launchctl("bootout", domain, plist_path)
@@ -616,9 +661,15 @@ COMMANDS: list[tuple[str, Callable[[IppokoConfig, argparse.Namespace], int | Non
         _a("--dry-run", **_FLAG, help="Show what would change without writing"),
         _a("--no-llm", **_FLAG, help="Only placeholders and exact duplicates (no local model)")]),
     ("activity", _cmd_activity, "Show today's activity timeline: the summary and every stored line", []),
+    ("update", _cmd_update, "Check GitHub Releases for a new Ippoko and print where this install stands", [
+        _a("--download", **_FLAG, help="Also download and build the new version beside the running one"),
+        _a("--install", **_FLAG, help="Download if needed, then switch to the new version"),
+        _a("--rollback", **_FLAG, help="Switch back to the version installed before the last update"),
+        _a("--notes", **_FLAG, help="Print the release notes of recent versions")]),
     ("service", _cmd_service, "Manage macOS LaunchAgent for auto-start on login", [
         _a("action", choices=["install", "uninstall", "status"]), _a("--menubar", **_FLAG, help="Legacy Python rumps menu bar"),
-        _a("--native", **_FLAG, help="Native Swift Ippoko.app (hardware AEC, SwiftUI, hotkeys)")]),
+        _a("--native", **_FLAG, help="Native Swift Ippoko.app (hardware AEC, SwiftUI, hotkeys), installed so it updates itself"),
+        _a("--dev", **_FLAG, help="With --native: run this checkout's own native/Ippoko.app (update it with git)")]),
 ]
 
 

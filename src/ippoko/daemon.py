@@ -68,6 +68,7 @@ from ippoko.stt import (
 )
 from ippoko.t3_client import ListenControl, T3CodeClient
 from ippoko.tts import SpeechSynthesizer
+from ippoko.updater import mark_good
 from ippoko.voice_settings import MODES, SettingCommand, apply_setting, parse_settings, switch_model
 from ippoko.wake import FRAME_SAMPLES, FRAME_SECONDS, PREROLL_FRAMES, SAMPLE_RATE, HybridWakeDetector, WakeLog, wake_prompt
 from ippoko.wake_schedule import wake_active
@@ -824,6 +825,8 @@ class IppokoDaemon:
             cfg.tts.voice_preset, cfg.local_llm.model if cfg.local_llm.enabled else "disabled",
             hub_desc, cfg.t3.provider, cfg.t3.model, cfg.t3.build_thought_level,
         )
+        # It waits for the updater's lock, which a download can hold for minutes.
+        threading.Thread(target=mark_good, name="mark-good", daemon=True).start()
 
         preroll: deque[np.ndarray] = deque(maxlen=PREROLL_FRAMES)
         pending: np.ndarray | None = None

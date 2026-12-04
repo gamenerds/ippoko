@@ -7,7 +7,7 @@ enum AvatarAssets {
     /// The app bundle's copy, or the repo's when running straight from `.build`.
     static let catalog: AvatarCatalog? = {
         let folders = [Bundle.main.resourceURL?.appendingPathComponent("Avatars"),
-                       URL(fileURLWithPath: IppokoAppDelegate.resolveIppokoRoot() + "/native/Resources/Avatars")].compactMap { $0 }
+                       URL(fileURLWithPath: IppokoPaths.codeRoot + "/native/Resources/Avatars")].compactMap { $0 }
         guard let folder = folders.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("catalog.json").path) }) else {
             NSLog("[IppokoAvatar] No avatar catalog found")
             return nil

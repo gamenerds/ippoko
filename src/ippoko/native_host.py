@@ -35,6 +35,7 @@ from ippoko.music import NowPlaying
 from ippoko.t3_client import PERSONALITY_PROMPTS
 from ippoko.trace import TraceLog
 from ippoko.tts import VOICE_PRESETS, extract_emojis
+from ippoko.updater import UpdateError, Updater
 from ippoko.voice_settings import MODES, focus_label, next_in, set_voice_preset
 from ippoko.wake_schedule import clear_wake_once, set_wake_enabled, set_wake_time, wake_summary
 
@@ -57,6 +58,7 @@ class NativeHost:
         self._push_lock = threading.Lock()
         self._last_payload: dict[str, Any] | None = None
         self.trace = TraceLog(config, on_event=lambda ev: self.bridge.send({"type": "trace", "event": ev}))
+        self.updater = Updater(on_change=lambda _status: self._push_state(), notify=self._update_failed)
 
     def _meta(self) -> dict[str, Any]:
         cfg, d = self.config, self.daemon
@@ -64,7 +66,7 @@ class NativeHost:
                                "speech_model": cfg.stt.model, "speech_models": self._speech_models(),
                                "assistant_name": cfg.assistant.name.strip() or "Dopa",
                                "personality": cfg.assistant.personality, "custom_persona": cfg.assistant.custom_persona,
-                               "mode": cfg.conversation.mode, "voice": cfg.tts.voice_preset}
+                               "mode": cfg.conversation.mode, "voice": cfg.tts.voice_preset, "update": self.updater.status.to_dict()}
         if d is None:
             return out
         out.update(listening=d.listening_enabled, muted=d.muted)
@@ -219,6 +221,21 @@ class NativeHost:
         if d.state in (DaemonState.IDLE, DaemonState.SESSION):
             d._set_idle_state()
 
+    def _update_failed(self, body: str) -> None:
+        send_macos_notification(f"{self.config.assistant.name.strip() or 'Dopa'} — Update Failed", body)
+
+    def _install_update(self, version: str) -> None:
+        if moved := self.updater.install(version):
+            self.bridge.send({"type": "restart_for_update", "from": moved[0], "to": moved[1]})
+
+    def _send_releases(self) -> None:
+        try:
+            items, error = [{"version": r.version, "date": r.date, "notes_md": r.notes_md} for r in self.updater.releases()], ""
+        except UpdateError as exc:
+            items, error = [], str(exc)
+        self.bridge.send({"type": "releases", "current": self.updater.status.current, "items": items, "error": error,
+                          "failed": self.updater.home.failed()})
+
     _HANDLERS: dict[str, Callable[[NativeHost, IppokoDaemon, dict[str, Any]], None]] = {
         "trace_history": lambda h, d, m: h.bridge.send({"type": "trace_history", "events": h.trace.history()}),
         "talk_now": lambda h, d, m: d.trigger_manual_listen(str(m.get("from") or "the app")),
@@ -251,6 +268,9 @@ class NativeHost:
         "test_pester": lambda h, d, m: _bg(d.scheduler.trigger_wake_pester),
         "mic_dead": _mic_dead,
         "aec_status": _aec_status,
+        "check_update": lambda h, d, m: _bg(lambda: h.updater.check(by_user=True)),
+        "install_update": lambda h, d, m: _bg(lambda: h._install_update(str(m.get("version", "")))),
+        "get_releases": lambda h, d, m: _bg(h._send_releases),
         "now_playing": lambda h, d, m: d.music.update(NowPlaying(playing=bool(m.get("playing")), artist=str(m.get("artist", "")),
                                                                  track=str(m.get("track", "")), app=str(m.get("app", "")))),
     }
@@ -296,6 +316,8 @@ class NativeHost:
         _bg(self._refresh_local_models)
         threading.Thread(target=self._watch_downloads, name="model-downloads", daemon=True).start()
         threading.Thread(target=self._mic_health_check, name="native-mic-check", daemon=True).start()
+        if self.config.updates.enabled:
+            threading.Thread(target=self.updater.run_forever, args=(self._stop,), name="updates", daemon=True).start()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda _signum, _frame: self.stop())
         try:

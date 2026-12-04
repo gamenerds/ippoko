@@ -23,6 +23,7 @@ from ippoko.nudges import NudgeContext
 from ippoko.promises import HOLD_PROMISE_PROMPT
 from ippoko.scheduler import ProactiveScheduler
 from ippoko.t3_client import ListenControl
+from ippoko.updater import Updater
 from ippoko.voice_settings import MODEL_REQUEST_PROMPT, MUSIC_FREQUENCY_PROMPT, SETTINGS_SYSTEM_PROMPT
 from ippoko.wake import FRAME_SAMPLES, HybridWakeDetector
 from ippoko.wake_schedule import WAKE_REQUEST_PROMPT
@@ -162,6 +163,7 @@ def make_host(config: IppokoConfig, daemon, **attrs) -> NativeHost:
     host.config, host.daemon, host.bridge = config, daemon, MagicMock()
     host._pending_lock, host._pending, host._push_lock, host._last_payload = threading.Lock(), [], threading.Lock(), None
     host._last_state, host._last_detail = DaemonState.IDLE, ""
+    host.updater = Updater()
     for name, value in attrs.items():
         setattr(host, name, value)
     return host

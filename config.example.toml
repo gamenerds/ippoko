@@ -246,3 +246,8 @@ interval_minutes = 5
 keep_days = 14
 # More apps to record only as "Private", e.g. ["Signal", "Messages"]. Password managers always are.
 private_apps = []
+
+[updates]
+# Check GitHub Releases for a new version (shortly after launch, then every 6 hours) and download it in the background.
+# Installing always waits for you to click "Restart to Update". "Check for Updates" in the menu works either way.
+enabled = true

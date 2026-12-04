@@ -14,6 +14,7 @@ from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
+from ippoko import CODE_ROOT
 from ippoko.config import IppokoConfig, ensure_config_file, update_toml_value
 from ippoko.local_llm import cached_mlx_snapshot
 from ippoko.models import (
@@ -262,8 +263,8 @@ def run_setup(
             if not needs_any_dl:
                 out.print("[green]All selected models are already cached on this Mac.[/green]")
 
-    app_bin = config.root_dir / "native" / "Ippoko.app" / "Contents" / "MacOS" / "IppokoApp"
-    build_script = config.root_dir / "native" / "build_app.sh"
+    app_bin = CODE_ROOT / "native" / "Ippoko.app" / "Contents" / "MacOS" / "IppokoApp"
+    build_script = CODE_ROOT / "native" / "build_app.sh"
     want_build = build_native
     if want_build is None and build_script.exists() and shutil.which("swift"):
         want_build = not app_bin.exists() if yes else confirm_fn(
@@ -271,7 +272,7 @@ def run_setup(
         )
     if want_build and build_script.exists():
         runner = build_native_fn or (lambda root: subprocess.run(["zsh", str(root / "native" / "build_app.sh")], check=False).returncode)
-        rc = runner(config.root_dir)
+        rc = runner(CODE_ROOT)
         if rc != 0:
             out.print("[red]Native build failed; you can retry later with `zsh native/build_app.sh`.[/red]")
             return 1

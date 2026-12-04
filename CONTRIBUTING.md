@@ -42,11 +42,15 @@ Explain what you changed, how you tested it, and what you observed. `"Tests pass
 - **Keep your branch mergeable:** PRs that conflict with `main` for 7 days without activity may be closed.
 - **AI-assisted PRs:** using coding agents is fine, provided you understand, test, and verify the diff yourself. End the PR description with the tool and model used. Automated low-effort PR spam will be closed and blocked.
 
+### Commit messages are the release notes
+
+Every `feat:`, `fix:`, or `perf:` commit that lands on `main` ships in a GitHub release that CI cuts automatically (`scripts/release.py`), and its subject becomes a line in What's New. Write the subject for users: `fix(audio): keep the mic after the Mac wakes`, not `fix: handle nil`. Each release bumps only the patch number (v0.4.1 → v0.4.2), breaking changes included. Other types (`docs`, `test`, `refactor`, `ci`, `chore`) don't release on their own.
+
 ## Local development
 
 ```bash
 uv sync --dev
-uv run ruff check src/ tests/
+uv run ruff check src/ tests/ scripts/
 uv run pytest
 cd native && swift test
 ```

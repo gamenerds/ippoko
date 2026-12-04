@@ -8,16 +8,12 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from ippoko import CODE_ROOT
 from ippoko.config import IppokoConfig, ensure_config_file, load_config
 from ippoko.models import LOCAL_CATALOG, UTILITY_MODEL
 from ippoko.setup_wizard import run_setup
 from ippoko.smart_turn import SMART_TURN_FILENAME
 from ippoko.tts import resolve_voice_settings
-
-
-def _seed_example(root: Path) -> None:
-    example = Path(__file__).resolve().parents[1] / "config.example.toml"
-    (root / "config.example.toml").write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
 
 
 def _fake_hf_cache(cache_dir: Path, repo: str, size: int) -> None:
@@ -27,10 +23,10 @@ def _fake_hf_cache(cache_dir: Path, repo: str, size: int) -> None:
 
 
 def test_ensure_config_file_is_idempotent(tmp_path: Path) -> None:
-    _seed_example(tmp_path)
     cfg = IppokoConfig(root_dir=tmp_path, config_file=tmp_path / "config.toml")
     path, created = ensure_config_file(cfg)
     assert created is True and path == tmp_path / "config.toml" and path.exists()
+    assert path.read_text() == (CODE_ROOT / "config.example.toml").read_text(), "seeded from the code, written to the data home"
 
     path.write_text('[assistant]\nname = "Nova"\n', encoding="utf-8")
     path2, created2 = ensure_config_file(cfg)
@@ -39,7 +35,6 @@ def test_ensure_config_file_is_idempotent(tmp_path: Path) -> None:
 
 
 def test_new_setup_speaks_in_the_playful_voice(tmp_path: Path) -> None:
-    _seed_example(tmp_path)
     cfg = IppokoConfig(root_dir=tmp_path, config_file=tmp_path / "config.toml")
     assert run_setup(cfg, console=Console(file=StringIO()), yes=True, no_download=True, build_native=False, cache_dir=tmp_path / "hub") == 0
     assert resolve_voice_settings(load_config(tmp_path / "config.toml")) == ("af_bella", 1.08, "en-us")
@@ -59,7 +54,6 @@ def test_playful_is_only_the_default_voice(tmp_path: Path, tts_section: str, spe
 
 
 def test_setup_downloads_missing_base_and_selected_model(tmp_path: Path) -> None:
-    _seed_example(tmp_path)
     cache = tmp_path / "hf-cache"
     cache.mkdir()
     cfg = IppokoConfig(root_dir=tmp_path, config_file=tmp_path / "config.toml")
@@ -90,7 +84,6 @@ def test_setup_downloads_missing_base_and_selected_model(tmp_path: Path) -> None
 
 
 def test_setup_skips_already_cached_assets_and_accepts_custom_repo(tmp_path: Path) -> None:
-    _seed_example(tmp_path)
     cache = tmp_path / "hf-cache"
     cfg = IppokoConfig(root_dir=tmp_path, config_file=tmp_path / "config.toml")
     cfg.models_dir.mkdir(parents=True, exist_ok=True)
@@ -124,7 +117,6 @@ def test_setup_skips_already_cached_assets_and_accepts_custom_repo(tmp_path: Pat
 
 
 def test_setup_no_download_only_writes_config(tmp_path: Path) -> None:
-    _seed_example(tmp_path)
     cfg = IppokoConfig(root_dir=tmp_path, config_file=tmp_path / "config.toml")
     hf_calls: list[str] = []
     rc = run_setup(
@@ -142,7 +134,6 @@ def test_setup_no_download_only_writes_config(tmp_path: Path) -> None:
 
 
 def test_setup_enter_keeps_a_custom_model(tmp_path: Path) -> None:
-    _seed_example(tmp_path)
     cfg = IppokoConfig(root_dir=tmp_path, config_file=tmp_path / "config.toml")
     cfg.local_llm.model = "someone/My-Chat-Model-4bit"
     buf = StringIO()

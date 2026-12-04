@@ -202,13 +202,29 @@ Once per day during idle hours, `src/ippoko/memory_tidy.py` removes placeholders
   - Check and capture the avatar: `native/.build/release/IppokoApp --render-avatar /tmp/ippoko-avatar`
   - Logs: `data/logs/launchd.stderr.log` and `data/logs/ippoko.log`
 
+## Updates
+
+Each release is a `vX.Y.Z` tag with notes on [GitHub Releases](https://github.com/gamenerds/ippoko/releases). Ippoko checks for one a minute after launch, then every 6 hours, or when you click **Check for Updates** in the menu bar popover.
+
+`ippoko service install --native` installs a copy of your clone's current version into `~/Library/Application Support/Ippoko/versions/<tag>/` (its own source, `.venv` and signed `Ippoko.app`) and points `current` at it; the LaunchAgent runs `current`. A new release downloads and builds beside it in the background. Click **Restart to Update** to switch `current` to it and relaunch into **What's New**. Every version is signed with the same local identity, so Microphone, Screen Recording, and Automation permissions carry over. If the new version's brain keeps crashing, or doesn't come online within 10 minutes, the app switches back on its own and never offers that version again. Your clone keeps `config.toml`, `data/` and `models/`; updates never touch it.
+
+Running from the clone itself (`uv run ippoko run`, or `service install --native --dev`) is a development checkout: update it with `git pull`. Turn the automatic checks off with `[updates] enabled = false` in `config.toml`.
+
+```bash
+uv run ippoko update             # check and print where this install stands
+uv run ippoko update --download  # also download and build the new version
+uv run ippoko update --install   # then switch to it (restart Ippoko to run it)
+uv run ippoko update --rollback  # switch back to the version before the last update
+uv run ippoko update --notes     # release notes of recent versions
+```
+
 ## Development & contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for PR rules and verification standards, and [SECURITY.md](SECURITY.md) for vulnerability reporting and privacy details.
 
 ```bash
 uv sync --dev
-uv run ruff check src/ tests/
+uv run ruff check src/ tests/ scripts/
 uv run pytest
 cd native && swift test
 ```

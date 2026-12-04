@@ -24,6 +24,10 @@ private struct BackendMessage: Decodable {
     var text, emoji: String?
     var event: TraceEvent?
     var events: [TraceEvent]?
+    var update: UpdateInfo?
+    var items: [ReleaseNote]?
+    var failed: [String]?
+    var current, error, from: String?
 
     static let decoder: JSONDecoder = {
         let d = JSONDecoder()
@@ -43,28 +47,9 @@ extension Published.Publisher {
 final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     let appState = AppState()
     let hotkeySettings = HotkeySettings()
-    let ippokoRoot = IppokoAppDelegate.resolveIppokoRoot()
-
-    static func resolveIppokoRoot() -> String {
-        if let env = ProcessInfo.processInfo.environment["IPPOKO_HOME"]?.nonEmpty { return env }
-        let fm = FileManager.default
-        func isRepo(_ url: URL) -> Bool {
-            fm.fileExists(atPath: url.appendingPathComponent("pyproject.toml").path)
-                && fm.fileExists(atPath: url.appendingPathComponent("src/ippoko").path)
-        }
-        var cur = Bundle.main.bundleURL.standardizedFileURL
-        for _ in 0..<6 {
-            if isRepo(cur) { return cur.path }
-            let parent = cur.deletingLastPathComponent()
-            if parent.path == cur.path { break }
-            cur = parent
-        }
-        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath).standardizedFileURL
-        if isRepo(cwd) { return cwd.path }
-        return NSHomeDirectory() + "/code/ippoko"
-    }
     private(set) var settingsWindow: SettingsWindowController!
     private var activityWindow: ActivityWindowController!
+    private var whatsNewWindow: WhatsNewWindowController!
     private(set) var bridge: BridgeServer!
     private var hotkeys: HotkeyManager?
     private var statusItem: NSStatusItem!
@@ -81,6 +66,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             NSLog("[IppokoApp] Another Ippoko is already running; quitting this copy")
             exit(0)
         }
+        IppokoPaths.holdRunningVersion()
         NSApp.setActivationPolicy(.accessory)
         // launchd stops us with SIGTERM; route it through NSApp.terminate so cleanup (and input restore) runs.
         signal(SIGTERM, SIG_IGN)
@@ -89,7 +75,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         sigtermSource?.resume()
 
         audioEngine = AudioWorkerHost()
-        bridge = BridgeServer(ippokoRoot: ippokoRoot)
+        bridge = BridgeServer()
         observeNowPlaying()
         if let catalog = AvatarAssets.catalog { appState.avatarLook = catalog.startupLook(saved: appState.avatarLook) }
         orbController = FloatingOrbController(state: appState, onTap: { [weak self] in self?.talkOrInterrupt(from: "the orb") },
@@ -104,6 +90,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         observeSessionChangesForStatusItem()
         settingsWindow = SettingsWindowController(app: self)
         activityWindow = ActivityWindowController(app: self)
+        whatsNewWindow = WhatsNewWindowController(app: self)
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
@@ -155,6 +142,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             if connected {
                 self.sendAudioStatus(self.audioEngine.status)
                 self.send("set_listening", ["enabled": self.appState.listeningEnabled])
+                if self.whatsNewWindow.isVisible { self.send("get_releases") }
             } else {
                 self.appState.daemonState = "starting"
                 self.appState.stateDetail = "Reconnecting to MLX brain..."
@@ -162,6 +150,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         bridge.onControlMessage = { [weak self] data in self?.handleBackendMessage(data) }
+        bridge.onBackendExited = { UpdateWatchdog.backendExited() }
 
         hotkeys = HotkeyManager { [weak self] action, pressed in
             if pressed { self?.hotkeyPressed(action) } else { self?.hotkeyReleased(action) }
@@ -183,6 +172,10 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         if AppRelauncher.handoff?.openSettings == true || firstLaunch {
             DispatchQueue.main.asyncAfter(deadline: .now() + (firstLaunch ? 1.0 : 0.5)) { [weak self] in self?.openSettings() }
         }
+        if let from = AppRelauncher.handoff?.updatedFrom {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.openWhatsNew(updatedFrom: from) }
+        }
+        UpdateWatchdog.armIfOnTrial(relaunch: { [weak self] in self?.restartApp() })
     }
 
     private func observeScriptTriggers() {
@@ -309,7 +302,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         send("aec_status", payload)
     }
 
-    func openFile(_ relativePath: String) { NSWorkspace.shared.open(URL(fileURLWithPath: ippokoRoot + "/" + relativePath)) }
+    func openFile(_ relativePath: String) { NSWorkspace.shared.open(URL(fileURLWithPath: IppokoPaths.dataHome + "/" + relativePath)) }
 
     func openSettings() {
         popover.performClose(nil)
@@ -319,6 +312,11 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     func openActivity() {
         popover.performClose(nil)
         activityWindow.show()
+    }
+
+    func openWhatsNew(updatedFrom: String? = nil) {
+        popover.performClose(nil)
+        whatsNewWindow.show(updatedFrom: updatedFrom)
     }
 
     func selectMic(_ uid: String) {
@@ -520,6 +518,15 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                     (s.pttHeld ? nil : msg.listening, \.listeningEnabled)])
             if let usage = msg.usage { s.usage = usage }
             if let speechModels = msg.speechModels { s.speechModels = speechModels }
+            if let update = msg.update { s.update = update }
+        case "releases":
+            s.releases.items = msg.items ?? []
+            s.releases.current = msg.current ?? ""
+            s.releases.error = msg.error ?? ""
+            s.releases.failed = msg.failed ?? []
+        case "restart_for_update":
+            AppRelauncher.updatedFrom = msg.from
+            restartApp()
         default: break
         }
     }
@@ -581,11 +588,14 @@ enum AppRelauncher {
     static var handoffPath: String { IppokoRuntimeDir.file("handoff.json") }
     private(set) static var isRelaunching = false
     private(set) static var handoffStarted = false
+    /// Set when the relaunch finishes an update, so the new copy opens What's New.
+    static var updatedFrom: String?
 
     struct Handoff: Codable {
         var backendPid: pid_t = 0
         var openSettings: Bool
         var relaunchedAt: Double
+        var updatedFrom: String?
     }
 
     static let handoff: Handoff? = {
@@ -601,17 +611,18 @@ enum AppRelauncher {
         guard !isRelaunching else { return }
         isRelaunching = true
         guard let app else { return startFreshProcess() }
-        let state = app.appState, root = app.ippokoRoot
+        let state = app.appState, root = IppokoPaths.codeRoot
         func restart() {
             state.stateDetail = "Restarting Ippoko..."
             startFreshProcess()
         }
-        guard needsNativeRebuild(ippokoRoot: root) else { return restart() }
+        // An installed copy is built once, when it is staged; only a development checkout rebuilds itself.
+        guard IppokoPaths.installedTag == nil, needsNativeRebuild(codeRoot: root) else { return restart() }
         NSLog("[IppokoApp] Native sources changed; rebuilding Ippoko.app before restarting")
         state.stateDetail = "Rebuilding Ippoko.app..."
         state.flash("Rebuilding…", seconds: 60)
         DispatchQueue.global(qos: .userInitiated).async {
-            let failure = rebuildNative(ippokoRoot: root)
+            let failure = rebuildNative(codeRoot: root)
             DispatchQueue.main.async {
                 guard let failure else { return restart() }
                 NSLog("[IppokoApp] Rebuild failed, keeping the running version: %@", failure)
@@ -624,8 +635,8 @@ enum AppRelauncher {
     }
 
     /// Directories count too: deleting or renaming a source file only touches its folder's date.
-    static func needsNativeRebuild(ippokoRoot: String) -> Bool {
-        let fm = FileManager.default, native = ippokoRoot + "/native"
+    static func needsNativeRebuild(codeRoot: String) -> Bool {
+        let fm = FileManager.default, native = codeRoot + "/native"
         func modified(_ path: String) -> Date? { (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date }
         guard let built = modified(native + "/Ippoko.app/Contents/MacOS/IppokoApp") else { return true }
         return ["Sources", "Package.swift", "Resources", "build_app.sh"].map { "\(native)/\($0)" }.contains { input in
@@ -635,10 +646,10 @@ enum AppRelauncher {
     }
 
     /// Blocks until `build_app.sh` ends. Returns nil on success, otherwise the reason with the tail of its output.
-    private static func rebuildNative(ippokoRoot: String) -> String? {
+    private static func rebuildNative(codeRoot: String) -> String? {
         let task = Process(), output = Pipe()
         task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        task.arguments = [ippokoRoot + "/native/build_app.sh"]
+        task.arguments = [codeRoot + "/native/build_app.sh"]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = [env["PATH"], "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"].compactMap { $0?.nonEmpty }.joined(separator: ":")
         env["HOME"] = env["HOME"] ?? NSHomeDirectory()
@@ -654,7 +665,8 @@ enum AppRelauncher {
     private static func startFreshProcess() {
         NSLog("[IppokoApp] Relaunching as a fresh process")
         UserDefaults.standard.synchronize()
-        let handoff = Handoff(openSettings: app?.settingsWindow?.isVisible ?? false, relaunchedAt: Date().timeIntervalSince1970)
+        let handoff = Handoff(openSettings: app?.settingsWindow?.isVisible ?? false, relaunchedAt: Date().timeIntervalSince1970,
+                              updatedFrom: updatedFrom)
         if let data = try? JSONEncoder().encode(handoff),
            FileManager.default.createFile(atPath: handoffPath + ".tmp", contents: data, attributes: [.posixPermissions: 0o600]) {
             rename(handoffPath + ".tmp", handoffPath)
@@ -761,6 +773,7 @@ func renderUISnapshots(to dir: String) {
         $0.micOptions = CoreAudioHelper.physicalInputs()
         $0.lastTranscript = "Make up a long reply, I want to see the tooltip scroll."
         $0.lastReply = "Oh! Testing out the UI elements? Cute. Let me give you something worth watching scroll by..."
+        $0.update = UpdateInfo(phase: "ready", current: "v0.4.0", latest: "v0.5.0")
     }
     let speaking = state(name: "Dopa", daemon: "speaking") {
         $0.emoji = "😏"
@@ -769,6 +782,14 @@ func renderUISnapshots(to dir: String) {
     let standby = state(name: "Dopa", mode: "wake_word", daemon: "listening", live: "wake_word") {
         $0.stateDetail = "Standby — say 'Dopa' to talk"
         $0.backendConnected = true
+        $0.update = UpdateInfo(phase: "unsupported", current: "v0.4.0", message: "Development checkout. Update with git.")
+    }
+    let updated = state(daemon: "listening") {
+        $0.releases = ReleaseList(items: [
+            ReleaseNote(version: "v0.5.0", date: "2026-12-04", notesMd: "### New\n- Restart to update from the menu\n- Show **What's New** after an update\n\n### Fixed\n- Keep the mic permission across updates"),
+            ReleaseNote(version: "v0.4.1", date: "2026-12-01", notesMd: "### Faster\n- Speak a reply from its first finished sentence"),
+            ReleaseNote(version: "v0.4.0", date: "2026-11-20", notesMd: "### New\n- Avatar, Smart Turn and configurable local models"),
+        ], current: "v0.5.0", updatedFrom: "v0.4.0")
     }
     let alwaysOn = state(name: "Dopa", daemon: "listening", live: "always_on")
     func render(_ name: String, _ view: some View, size: NSSize? = nil) {
@@ -817,6 +838,7 @@ func renderUISnapshots(to dir: String) {
         ("23:41:15", "system", "error", "native", "Mic delivers no audio after repeated relaunches (MacBook Pro Microphone)"),
     ].map { TraceEvent(ts: $0.0, kind: $0.1, level: $0.2, source: $0.3, text: $0.4) })
     render("activity", ActivityView(trace: trace, openLog: {}), size: NSSize(width: 720, height: 560))
+    render("whats_new", WhatsNewView(state: updated).frame(width: 480))
 }
 
 if CommandLine.arguments.contains("--audio-worker") {

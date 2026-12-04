@@ -24,7 +24,7 @@ jobs:
         run: uv sync --dev
 
       - name: Lint with ruff
-        run: uv run ruff check src/ tests/
+        run: uv run ruff check src/ tests/ scripts/
 
       - name: Run unit tests
         run: uv run pytest -q
@@ -42,3 +42,32 @@ jobs:
       - name: Build native release binary
         working-directory: native
         run: swift build -c release
+
+  release:
+    name: Release
+    needs: [python, swift]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Never cancel a release halfway; each run plans from the last tag, so a skipped run is picked up by the next.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Plan release from commits since the last tag
+        id: plan
+        run: |
+          version="$(python3 scripts/release.py --notes-file "$RUNNER_TEMP/notes.md")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        if: steps.plan.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md"

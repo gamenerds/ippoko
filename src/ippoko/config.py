@@ -14,12 +14,19 @@ from datetime import datetime, time
 from pathlib import Path
 from typing import Any
 
+from ippoko import CODE_ROOT
+from ippoko.updater import AppHome, app_home
+
 log = logging.getLogger("ippoko.settings")
 
 
 def _default_root() -> Path:
-    env_root = os.environ.get("IPPOKO_HOME")
-    return Path(env_root).expanduser().resolve() if env_root else Path(__file__).resolve().parents[2]
+    """The data home (config.toml, data/, models/): IPPOKO_HOME, else the one an installed copy was installed from,
+    else the code's own checkout."""
+    if env_root := os.environ.get("IPPOKO_HOME"):
+        return Path(env_root).expanduser().resolve()
+    home = AppHome(app_home())
+    return home.data_home() if home.holds(CODE_ROOT) else CODE_ROOT
 
 
 DEFAULT_VOICE_PRESET = "playful"
@@ -85,6 +92,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
         protect_days=2, max_removal_fraction=0.25, keep_backups=14,
     )),
     "activity": ("ActivityConfig", dict(enabled=False, interval_minutes=5, keep_days=14, private_apps=[])),
+    "updates": ("UpdatesConfig", dict(enabled=True)),
 }
 
 _DATA_FILES = {
@@ -235,7 +243,7 @@ def ensure_config_file(config: IppokoConfig) -> tuple[Path, bool]:
     path = config.config_file or (config.root_dir / "config.toml")
     if path.exists():
         return path, False
-    example = config.root_dir / "config.example.toml"
+    example = CODE_ROOT / "config.example.toml"
     content = example.read_text(encoding="utf-8") if example.exists() else ""
     write_atomic(path, content)
     config.config_file = path
