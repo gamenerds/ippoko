@@ -54,7 +54,7 @@ class NativeHost:
         self._pending_lock = threading.Lock()
         self._push_lock = threading.Lock()
         self._last_payload: dict[str, Any] | None = None
-        self.updater = Updater(config.root_dir, on_change=lambda _status: self._push_state())
+        self.updater = Updater(config.root_dir, on_change=lambda _status: self._push_state(), notify=self._update_failed)
 
     def _meta(self) -> dict[str, Any]:
         cfg, d = self.config, self.daemon
@@ -209,6 +209,9 @@ class NativeHost:
         if d.state in (DaemonState.IDLE, DaemonState.SESSION):
             d._set_idle_state()
 
+    def _update_failed(self, body: str) -> None:
+        send_macos_notification(f"{self.config.assistant.name.strip() or 'Dopa'} — Update Failed", body)
+
     def _install_update(self) -> None:
         if moved := self.updater.install():
             self.bridge.send({"type": "restart_for_update", "from": moved[0], "to": moved[1]})
@@ -250,7 +253,7 @@ class NativeHost:
         "test_pester": lambda h, d, m: _bg(d.scheduler.trigger_wake_pester),
         "mic_dead": _mic_dead,
         "aec_status": _aec_status,
-        "check_update": lambda h, d, m: _bg(h.updater.check),
+        "check_update": lambda h, d, m: _bg(lambda: h.updater.check(by_user=True)),
         "install_update": lambda h, d, m: _bg(h._install_update),
         "get_releases": lambda h, d, m: _bg(h._send_releases),
         "now_playing": lambda h, d, m: d.music.update(NowPlaying(playing=bool(m.get("playing")), artist=str(m.get("artist", "")),

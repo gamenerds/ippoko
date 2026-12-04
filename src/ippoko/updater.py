@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -67,18 +68,24 @@ class UpdateStatus:
 
 
 class UpdateError(Exception):
-    pass
+    """`str()` is one plain line for the user; `detail` is what the log keeps."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(reason)
+        self.detail = detail
 
 
 Runner = Callable[[list[str], Path, dict[str, str]], str]
 
 
 def run_command(args: list[str], cwd: Path, env: dict[str, str]) -> str:
-    """Runs a command with extra `env`; raises UpdateError with the tail of its output when it fails."""
+    """Runs a command with extra `env`. A failure names the step ("git merge failed") and keeps the output as detail."""
     full_env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"} | env
     proc = subprocess.run(args, cwd=cwd, env=full_env, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise UpdateError(f"{Path(args[0]).name} {args[1] if len(args) > 1 else ''} failed: {(proc.stderr or proc.stdout).strip()[-800:]}")
+        step = " ".join(Path(a).name for a in args[:2] if Path(a).name != "zsh")
+        tail = (proc.stderr or proc.stdout).strip()[-2000:]
+        raise UpdateError(f"{step} failed", f"{shlex.join(args)} exited {proc.returncode} in {cwd}\n{tail}")
     return proc.stdout
 
 
@@ -102,7 +109,7 @@ def fetch_releases(url: str) -> list[Release]:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return parse_releases(json.load(resp))
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise UpdateError(f"Couldn't check for updates: {getattr(exc, 'reason', exc)}") from exc
+        raise UpdateError("couldn't load the list of releases", f"{url}: {exc}") from exc
 
 
 def _uv() -> str:
@@ -112,10 +119,13 @@ def _uv() -> str:
 
 
 class Updater:
-    def __init__(self, root: Path, *, run: Runner = run_command, on_change: Callable[[UpdateStatus], None] = lambda status: None) -> None:
+    def __init__(self, root: Path, *, run: Runner = run_command, on_change: Callable[[UpdateStatus], None] = lambda status: None,
+                 notify: Callable[[str], None] = lambda body: None) -> None:
+        """`notify` tells the user about a failed update they asked for, even with the menu closed."""
         self.root = root
         self._run = run
         self._on_change = on_change
+        self._notify = notify
         self._busy = threading.Lock()
         self.status = UpdateStatus(Phase.IDLE, self._current_version())
 
@@ -143,6 +153,16 @@ class Updater:
         self.status = UpdateStatus(phase, self._current_version(), latest or self.status.latest, message)
         self._on_change(self.status)
         return self.status
+
+    def _fail(self, exc: Exception, *, by_user: bool) -> UpdateStatus:
+        """Failures of automatic checks show only in the menu and retry on schedule; one the user started also notifies."""
+        reason = str(exc).rstrip(".")
+        log.warning("Update failed: %s\n%s", reason, getattr(exc, "detail", ""))
+        still = f"Still on {self._current_version()}."
+        status = self._set(Phase.FAILED, message=f"Update failed: {reason}. {still}")
+        if by_user:
+            self._notify(f"{reason}. {still}")
+        return status
 
     @contextmanager
     def _exclusive(self) -> Iterator[bool]:
@@ -196,8 +216,8 @@ class Updater:
             return UpdateStatus(Phase.UNSUPPORTED, current, latest, problem)
         return UpdateStatus(Phase.READY if self._is_staged(latest.version) else Phase.AVAILABLE, current, latest)
 
-    def check(self, *, download: bool = True) -> UpdateStatus:
-        """Check for a newer release; with `download`, stage it right away."""
+    def check(self, *, download: bool = True, by_user: bool = False) -> UpdateStatus:
+        """Check for a newer release; with `download`, stage it right away. `by_user`: a click, not the schedule."""
         with self._exclusive() as mine:
             if not mine:
                 return self.status
@@ -205,19 +225,18 @@ class Updater:
             try:
                 found = self._assess()
             except UpdateError as exc:
-                return self._set(Phase.FAILED, message=str(exc))
+                return self._fail(exc, by_user=by_user)
             self._set(found.phase, latest=found.latest, message=found.message)
             if download and found.phase == Phase.AVAILABLE and found.latest:
-                return self._download(found.latest)
+                return self._download(found.latest, by_user=by_user)
             return self.status
 
-    def _download(self, release: Release) -> UpdateStatus:
+    def _download(self, release: Release, *, by_user: bool) -> UpdateStatus:
         self._set(Phase.DOWNLOADING, latest=release)
         try:
             self._stage(release.version)
         except (UpdateError, OSError, tarfile.TarError) as exc:
-            log.warning("Update download failed: %s", exc)
-            return self._set(Phase.FAILED, message=f"Couldn't download {release.version}: {exc}")
+            return self._fail(exc, by_user=by_user)
         log.info("Update %s is ready to install", release.version)
         return self._set(Phase.READY)
 
@@ -243,7 +262,7 @@ class Updater:
         ready.rename(stage / "ready.json")
 
     def install(self) -> tuple[str, str] | None:
-        """Move the checkout to the staged release. Returns (from, to) versions, or None when it didn't install."""
+        """Move the checkout to the staged release (always the user's call). Returns (from, to) versions, or None."""
         with self._exclusive() as mine:
             release = self.status.latest
             if not mine or self.status.phase != Phase.READY or release is None:
@@ -252,14 +271,12 @@ class Updater:
             self._set(Phase.INSTALLING)
             try:
                 if problem := self._install_problem(tag):
-                    self._set(Phase.UNSUPPORTED, message=problem)
-                    return None
+                    raise UpdateError(problem)
                 if not self._is_staged(tag):
-                    raise UpdateError(f"{tag} isn't downloaded yet.")
+                    raise UpdateError(f"{tag} isn't downloaded yet")
                 self._move_checkout(tag)
             except (UpdateError, OSError) as exc:
-                log.warning("Update install failed: %s", exc)
-                self._set(Phase.FAILED, message=f"Couldn't install {tag}: {exc}")
+                self._fail(exc, by_user=True)
                 return None
             log.info("Installed %s (was %s)", tag, before)
             return before, tag
@@ -277,7 +294,7 @@ class Updater:
             try:
                 self._run(sync, self.root, {})
             except UpdateError as exc:
-                log.error("Venv re-sync after a failed update also failed: %s", exc)
+                log.error("Venv re-sync after a failed update also failed: %s\n%s", exc, exc.detail)
             raise
         shutil.rmtree(self.updates_dir / tag, ignore_errors=True)
 

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import ippoko.native_host as native_host_mod
 from helpers import wait_for
 from ippoko.config import load_config
 from ippoko.native_host import NativeHost
@@ -25,12 +26,15 @@ class FakeTools:
 
     root: Path
     fail_live_sync: bool = False
+    fail_build: bool = False
     builds: list[str] = field(default_factory=list)
     syncs: list[Path] = field(default_factory=list)
 
     def __call__(self, args: list[str], cwd: Path, env: dict[str, str]) -> str:
         if args[0] == "/bin/zsh" and args[1].endswith("native/build_app.sh"):
             assert Path(args[1]).is_relative_to(cwd), "the update builds from its staged source"
+            if self.fail_build:
+                raise UpdateError("build_app.sh failed", "swift build exited 1: error: no such module 'IppokoAudioCore'")
             exe = Path(args[2]) / "Contents" / "MacOS" / "IppokoApp"
             exe.parent.mkdir(parents=True)
             exe.write_text(f"built {env['IPPOKO_VERSION']}")
@@ -40,7 +44,7 @@ class FakeTools:
         if args[1:] == ["sync", "--frozen"]:
             self.syncs.append(cwd)
             if self.fail_live_sync and cwd == self.root:
-                raise UpdateError("uv sync failed: no matching wheel")
+                raise UpdateError("uv sync failed", "uv sync --frozen exited 1: no matching wheel for mlx")
             return ""
         return run_command(args, cwd, env)
 
@@ -50,6 +54,7 @@ class Checkout:
     root: Path
     tools: FakeTools
     updater: Updater
+    banners: list[str]
 
     def bundle(self) -> str:
         return (self.root / "native" / "Ippoko.app" / "Contents" / "MacOS" / "IppokoApp").read_text()
@@ -91,8 +96,8 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Checkout:
         {"tag_name": "v0.5.0", "published_at": "2026-12-01T10:00:00Z", "body": "### Fixed\n- Second"},
     ]))
     monkeypatch.setenv(FEED_ENV, feed.as_uri())
-    tools = FakeTools(root)
-    return Checkout(root, tools, Updater(root, run=tools))
+    tools, banners = FakeTools(root), []
+    return Checkout(root, tools, Updater(root, run=tools, notify=banners.append), banners)
 
 
 V050 = Release("v0.5.0", "2026-12-01", "### Fixed\n- Second")
@@ -170,18 +175,56 @@ def test_install_fast_forwards_and_swaps_in_the_staged_bundle(checkout: Checkout
     assert not (root / "data" / "updates" / "v0.5.0").exists()
 
 
-def test_failed_sync_rolls_the_checkout_back(checkout: Checkout) -> None:
+def test_failed_install_rolls_back_and_always_tells_the_user(checkout: Checkout, caplog: pytest.LogCaptureFixture) -> None:
     root, u = checkout.root, checkout.updater
     before = git(root, "rev-parse", "HEAD")
     u.check()
     checkout.tools.fail_live_sync = True
 
     assert u.install() is None
-    assert u.status.phase == Phase.FAILED
-    assert "no matching wheel" in u.status.message
+    assert (u.status.phase, u.status.message) == (Phase.FAILED, "Update failed: uv sync failed. Still on v0.4.0.")
+    assert checkout.banners == ["uv sync failed. Still on v0.4.0."]
+    assert "no matching wheel for mlx" in caplog.text, "the log keeps the full error"
     assert git(root, "rev-parse", "HEAD") == before
     assert checkout.tools.syncs[-2:] == [root, root], "re-synced the venv for the old version"
     assert checkout.bundle() == "built v0.4.0"
+
+    checkout.tools.fail_live_sync = False
+    assert u.check(by_user=True).phase == Phase.READY, "Retry finds the download still staged"
+    assert u.install() == ("v0.4.0", "v0.5.0")
+
+
+def test_install_refused_by_a_since_edited_checkout_is_a_failure_too(checkout: Checkout) -> None:
+    checkout.updater.check()
+    (checkout.root / "VERSION").write_text("edited")
+    assert checkout.updater.install() is None
+    assert checkout.updater.status.message == "Update failed: Ippoko's files have local changes. Update with git. Still on v0.4.0."
+    assert checkout.banners == ["Ippoko's files have local changes. Update with git. Still on v0.4.0."]
+
+
+@pytest.mark.parametrize("by_user", [True, False])
+def test_only_a_check_the_user_started_announces_its_failure(checkout: Checkout, by_user: bool) -> None:
+    checkout.tools.fail_build = True
+    status = checkout.updater.check(by_user=by_user)
+    assert (status.phase, status.message) == (Phase.FAILED, "Update failed: build_app.sh failed. Still on v0.4.0.")
+    assert checkout.banners == (["build_app.sh failed. Still on v0.4.0."] if by_user else [])
+
+
+@pytest.mark.parametrize("by_user", [True, False])
+def test_an_unreachable_feed_fails_quietly_unless_the_user_asked(checkout: Checkout, monkeypatch: pytest.MonkeyPatch,
+                                                                 tmp_path: Path, by_user: bool) -> None:
+    monkeypatch.setenv(FEED_ENV, (tmp_path / "missing.json").as_uri())
+    status = checkout.updater.check(by_user=by_user)
+    assert status.message == "Update failed: couldn't load the list of releases. Still on v0.4.0."
+    assert checkout.banners == (["couldn't load the list of releases. Still on v0.4.0."] if by_user else [])
+
+
+def test_a_failed_command_is_one_line_for_the_user_and_in_full_for_the_log(checkout: Checkout) -> None:
+    with pytest.raises(UpdateError) as failure:
+        run_command(["git", "merge", "--ff-only", "no-such-tag"], checkout.root, {})
+    assert str(failure.value) == "git merge failed"
+    assert "git merge --ff-only no-such-tag exited 1" in failure.value.detail
+    assert "not something we can merge" in failure.value.detail
 
 
 def test_install_needs_a_downloaded_update(checkout: Checkout) -> None:
@@ -212,3 +255,18 @@ def test_app_drives_the_update_over_the_bridge(checkout: Checkout, monkeypatch: 
     host._on_message({"type": "install_update"})
     assert wait_for(lambda: sent[-1]["type"] == "restart_for_update", 10)
     assert sent[-1] == {"type": "restart_for_update", "from": "v0.4.0", "to": "v0.5.0"}
+
+
+def test_a_failed_check_from_the_menu_posts_a_banner(checkout: Checkout, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    banners: list[tuple[str, str]] = []
+    monkeypatch.setattr(native_host_mod, "send_macos_notification", lambda title, body, *a, **k: banners.append((title, body)))
+    monkeypatch.setenv("IPPOKO_HOME", str(checkout.root))
+    monkeypatch.setenv(FEED_ENV, (tmp_path / "missing.json").as_uri())
+    cfg = load_config(None)
+    cfg.assistant.name = "Mika"
+    host = NativeHost(cfg, "/tmp/x-audio.sock", "/tmp/x-ctrl.sock")
+    host.bridge.send, host.daemon = MagicMock(), MagicMock()
+
+    host._on_message({"type": "check_update"})
+    assert wait_for(lambda: banners)
+    assert banners == [("Mika — Update Failed", "couldn't load the list of releases. Still on v0.4.0.")]
