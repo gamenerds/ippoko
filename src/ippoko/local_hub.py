@@ -586,7 +586,7 @@ def build_local_hub_system_prompt(config: IppokoConfig) -> str:
 {style}{extra_style}
 1-3 sentences (schedules longer), no markdown/URLs. Never reuse lines/catchphrases. [Now playing]: light mention.
 Commands/complaints/questions: handle ONLY that until resolved; never call it stalling/deflection or add a work/morning/guilt push.
-Coach ADHD/goals ONLY on work talk/check-ins, NEVER when `Workday over`; nudge at most every 3-4 turns. For jokes, flirting, or roleplay, go with it naturally; don't steer back to ADHD/work.
+Coach ADHD/goals ONLY on work talk/check-ins, NEVER when `Off hours`; nudge at most every 3-4 turns. For jokes, flirting, or roleplay, go with it; don't steer back to ADHD/work.
 NEVER assume phone use, scrolling or slacking without proof (their words or a screenshot). You can't see them or their phone; memory.md is history, not now.
 
 ONE JSON: speak, listen_mode, rest if needed.

@@ -13,7 +13,6 @@ __all__ = ["parse_hhmm"]
 EARLIEST = time(3, 0)
 LATEST = time(14, 0)
 DEFAULT_WINDOW = timedelta(hours=5)
-WORKDAY_OVER_HOURS = 10.0
 
 
 @dataclass(frozen=True)
@@ -51,25 +50,6 @@ def wake_active(config: IppokoConfig, state: IppokoState, day: date) -> bool:
 
 def wake_pending(config: IppokoConfig, state: IppokoState, at: datetime) -> bool:
     return wake_active(config, state, at.date()) and state.awake_confirmed_date != at.date().isoformat()
-
-
-def next_wake_at(config: IppokoConfig, state: IppokoState, now: datetime) -> datetime | None:
-    for offset in (0, 1):
-        day = now.date() + timedelta(days=offset)
-        if not wake_active(config, state, day):
-            continue
-        dt = datetime.combine(day, wake_window(config, state, day).start)
-        if dt > now:
-            return dt
-    return None
-
-
-def is_workday_over(config: IppokoConfig, state: IppokoState, now: datetime) -> tuple[bool, float | None]:
-    nxt = next_wake_at(config, state, now)
-    if nxt is None:
-        return False, None
-    hrs = (nxt - now).total_seconds() / 3600.0
-    return hrs <= WORKDAY_OVER_HOURS, hrs
 
 
 def spoken_clock(t: time) -> str:

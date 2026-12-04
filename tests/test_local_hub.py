@@ -445,34 +445,21 @@ def test_live_context_drops_templates_and_old_noise_without_touching_the_files(t
     assert cfg.goals_path.read_text(encoding="utf-8") == goals
 
 
-def test_workday_over_window_and_off_work_prompt_rules(tmp_path: Path) -> None:
-    from ippoko.wake_schedule import is_workday_over
+def test_after_work_hours_every_hub_turn_says_the_workday_is_over(tmp_path: Path) -> None:
+    hub, brain = _hub(tmp_path)
+    hub.config.nudges.work_start, hub.config.nudges.work_end = "09:00", "20:00"
+    hub.config.goals_path.write_text("# Today's Top Priorities\n- Apply to 10 jobs\n", encoding="utf-8")
 
-    cfg = IppokoConfig(root_dir=tmp_path)
-    cfg.morning_pester.start_hour, cfg.morning_pester.start_minute = 6, 30
-    mem = MemoryStore(cfg)
-    state = mem.load_state()
+    def turn_sent(now: datetime) -> str:
+        hub.send("I'm playing a game now, I'm done with work for today", now=now)
+        return brain.calls[-1]["messages"][-1]["content"]
 
-    # 2:00 PM -> 16.5h until 6:30 AM tomorrow: workday active
-    assert is_workday_over(cfg, state, datetime(2026, 12, 1, 14, 0))[0] is False
-    assert "Workday over" not in mem.build_context_header(datetime(2026, 12, 1, 14, 0))
-    # 8:30 PM -> exactly 10.0h until 6:30 AM tomorrow: workday over
-    over, hrs = is_workday_over(cfg, state, datetime(2026, 12, 1, 20, 30))
-    assert over is True and hrs == pytest.approx(10.0)
-    assert "Workday over" in mem.build_context_header(datetime(2026, 12, 1, 20, 30))
-    # 12:50 AM -> 5.67h until 6:30 AM today: workday over
-    assert is_workday_over(cfg, state, datetime(2026, 12, 2, 0, 50))[0] is True
-    # 6:30 AM exact -> morning wake-up started, next wake is tomorrow (24h away): not workday-over
-    assert is_workday_over(cfg, state, datetime(2026, 12, 2, 6, 30))[0] is False
-    # One-off wake override (9:00 AM tomorrow): 10:30 PM is 10.5h away (False), 11:00 PM is 10.0h (True)
-    with mem.edit_state() as s:
-        s.wake_override_date, s.wake_override_time = "2026-12-02", "09:00"
-    state = mem.load_state()
-    assert is_workday_over(cfg, state, datetime(2026, 12, 1, 22, 30))[0] is False
-    assert is_workday_over(cfg, state, datetime(2026, 12, 1, 23, 0))[0] is True
+    assert "Off hours" not in turn_sent(datetime(2026, 12, 3, 14, 0))
+    for evening in (datetime(2026, 12, 3, 20, 0), datetime(2026, 12, 3, 22, 30), datetime(2026, 12, 4, 1, 0)):
+        sent = turn_sent(evening)
+        assert "Off hours: their workday is over" in sent and "Open tabs" in sent
 
-    prompt = build_local_hub_system_prompt(cfg)
-    assert "Workday over" in prompt and "flirting" in prompt and "roleplay" in prompt and "sexual roleplay" not in prompt
+    assert "NEVER when `Off hours`" in build_local_hub_system_prompt(hub.config)
 
 
 def test_the_hub_sees_its_own_volume_actions_in_the_history(tmp_path: Path) -> None:

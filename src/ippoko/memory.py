@@ -11,6 +11,11 @@ from ippoko.config import IppokoConfig, parse_iso, read_json, read_memory, stamp
 from ippoko.memory_tidy import read_review_items
 
 _STATE_LOCK = threading.RLock()
+OFF_WORK_HOURS_NOTE = (
+    "\n[Off hours: their workday is over. No coaching, and don't bring up work, goals, the schedule "
+    "or productivity unless they ask for help with work right now; telling you about their day isn't asking. "
+    "Open tabs and earlier check-ins don't show what they're doing now.]"
+)
 
 
 @dataclass
@@ -156,19 +161,19 @@ class MemoryStore:
         return data
 
     def build_context_header(self, now: datetime | None = None, *, include_full_files: bool = False) -> str:
-        from ippoko.wake_schedule import is_workday_over
+        from ippoko.nudges import is_work_time
 
         now = now or datetime.now()
         state = self.load_state()
         awake = "yes" if state.awake_confirmed_date == now.date().isoformat() else "no"
-        off_hours, hrs = is_workday_over(self.config, state, now)
-        workday_note = f" | Workday over (wake-up in {hrs:.1f}h — stop pushing work/goals)" if off_hours and hrs is not None else ""
+        off_hours = not is_work_time(self.config, now)
         pesters, _ = state.pesters_on(now.date().isoformat())
         pester_note = f" | Wake pesters today: {pesters}" if awake == "no" and pesters > 0 else ""
         header = (
             f"You are {self.config.assistant.name.strip() or 'Dopa'}, the user's ADHD accountability buddy.\n"
             f"[Ippoko Context | Local time: {now.strftime('%a %Y-%m-%d %I:%M %p')} "
-            f"| Awake confirmed today: {awake}{pester_note}{workday_note}]"
+            f"| Awake confirmed today: {awake}{pester_note}{' | Off hours' if off_hours else ''}]"
+            f"{OFF_WORK_HOURS_NOTE if off_hours else ''}"
         )
         if not include_full_files:
             return header
