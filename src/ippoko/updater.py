@@ -3,15 +3,18 @@
 A release is a `vX.Y.Z` tag. Downloading stages everything beside the live install (the tag's source, a signed app
 bundle built from it, a warm uv cache) under data/updates/<tag>/, so nothing the running app uses changes until
 "Restart to Update". Installing fast-forwards the checkout to the tag, syncs the venv, and renames the staged bundle
-over native/Ippoko.app. The bundle is signed with the same local identity, so macOS privacy grants carry over.
+over native/Ippoko.app. The bundle is signed with the same local identity, so macOS privacy grants carry over. A
+journal written before the first change lets the next start finish or undo an install that a crash cut short.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import http.client
 import json
 import logging
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -67,6 +70,16 @@ class UpdateStatus:
                 "message": self.message}
 
 
+@dataclass(frozen=True)
+class Install:
+    """data/updates/install.json: written before an install changes anything, removed once it finished or was undone."""
+
+    tag: str
+    commit: str
+    old_head: str
+    previous: str
+
+
 class UpdateError(Exception):
     """`str()` is one plain line for the user; `detail` is what the log keeps."""
 
@@ -120,12 +133,15 @@ def _uv() -> str:
 
 class Updater:
     def __init__(self, root: Path, *, run: Runner = run_command, on_change: Callable[[UpdateStatus], None] = lambda status: None,
-                 notify: Callable[[str], None] = lambda body: None) -> None:
-        """`notify` tells the user about a failed update they asked for, even with the menu closed."""
+                 notify: Callable[[str], None] = lambda body: None,
+                 on_installed: Callable[[str, str], None] = lambda before, after: None) -> None:
+        """`notify` tells the user about a failed update they asked for, even with the menu closed. `on_installed` gets
+        the versions of every finished install, including one finished after a crash cut it short."""
         self.root = root
         self._run = run
         self._on_change = on_change
         self._notify = notify
+        self._on_installed = on_installed
         self._busy = threading.Lock()
         self.status = UpdateStatus(Phase.IDLE, self._current_version())
 
@@ -233,6 +249,7 @@ class Updater:
                 return self.status
             self._set(Phase.CHECKING)
             try:
+                self._resume()
                 found = self._assess()
                 self._set(found.phase, latest=found.latest, message=found.message)
                 if not (download and found.phase == Phase.AVAILABLE and found.latest):
@@ -297,12 +314,22 @@ class Updater:
             try:
                 if problem := self._install_problem(tag):
                     raise UpdateError(problem)
-                self._move_checkout(tag, self._staged_commit(tag))
-            except (UpdateError, OSError) as exc:
+                journal = Install(tag, self._staged_commit(tag), self._git("rev-parse", "HEAD"), before)
+                self._write_journal(journal)
+                self._finish(journal)
+            except Exception as exc:
                 self._fail(exc, by_user=True)
                 return None
             log.info("Installed %s (was %s)", tag, before)
             return before, tag
+
+    def resume(self) -> None:
+        """Settle an install that a crash or quit cut short. Checks do this too; call it at startup."""
+        with self._exclusive(wait=True):
+            try:
+                self._resume()
+            except Exception as exc:
+                self._fail(exc, by_user=True)
 
     def _staged_commit(self, tag: str) -> str:
         """The commit the staged bundle was built from. A tag that moved since names other sources: stage it again."""
@@ -316,26 +343,73 @@ class Updater:
             raise UpdateError(f"{tag} changed since it was downloaded. Check for updates to download it again")
         return commit
 
-    def _move_checkout(self, tag: str, commit: str) -> None:
-        old_head = self._git("rev-parse", "HEAD")
-        detached = not self._succeeds("symbolic-ref", "-q", "HEAD")
-        sync = [_uv(), "sync", "--frozen"]
+    @property
+    def _journal(self) -> Path:
+        return self.updates_dir / "install.json"
+
+    def _write_journal(self, journal: Install) -> None:
+        partial = self._journal.with_suffix(".partial")
+        partial.write_text(json.dumps(dataclasses.asdict(journal)))
+        partial.replace(self._journal)
+
+    def _resume(self) -> None:
+        """An install journal outliving its run means the run was cut short. Settle it from what is on disk: finish
+        while the new bundle is still staged or already live, otherwise undo."""
         try:
-            self._git(*(["checkout", "--detach", commit] if detached else ["merge", "--ff-only", commit]))
-            self._run(sync, self.root, {})
-            self._swap_bundle(tag)
-        except (UpdateError, OSError):
-            self._git("reset", "--hard", old_head)
+            journal = Install(**json.loads(self._journal.read_text()))
+        except FileNotFoundError:
+            return
+        if self._git("rev-parse", "HEAD") not in (journal.old_head, journal.commit):
+            log.warning("The checkout moved since the update to %s was cut short; leaving it as it is", journal.tag)
+            self._journal.unlink()
+        elif (self.updates_dir / journal.tag / "Ippoko.app").exists() or self._live_bundle_version() == journal.tag:
+            log.warning("Finishing the update to %s that was cut short", journal.tag)
+            self._finish(journal)
+        else:
+            log.warning("Undoing the update to %s that was cut short", journal.tag)
+            self._roll_back(journal, resync=True)
+        self._set(Phase.IDLE)
+
+    def _live_bundle_version(self) -> str:
+        try:
+            with (self.root / "native" / "Ippoko.app" / "Contents" / "Info.plist").open("rb") as f:
+                return f"v{plistlib.load(f)['CFBundleShortVersionString']}"
+        except (OSError, plistlib.InvalidFileException, KeyError):
+            return ""
+
+    def _finish(self, journal: Install) -> None:
+        """Each step is a no-op once done, so this also completes an install a crash cut short."""
+        try:
+            if self._git("rev-parse", "HEAD") != journal.commit:
+                detached = not self._succeeds("symbolic-ref", "-q", "HEAD")
+                self._git(*(["checkout", "--detach", journal.commit] if detached else ["merge", "--ff-only", journal.commit]))
+            self._run([_uv(), "sync", "--frozen"], self.root, {})
+            self._swap_bundle(journal.tag)
+        except Exception:
             try:
-                self._run(sync, self.root, {})
-            except UpdateError as exc:
-                log.error("Venv re-sync after a failed update also failed: %s\n%s", exc, exc.detail)
+                self._roll_back(journal)
+            except Exception as exc:
+                log.error("Undoing the update to %s failed too; the next start tries again", journal.tag, exc_info=exc)
             raise
-        shutil.rmtree(self.updates_dir / tag, ignore_errors=True)
+        shutil.rmtree(self.updates_dir / journal.tag, ignore_errors=True)
+        self._journal.unlink()
+        self._on_installed(journal.previous, journal.tag)
+
+    def _roll_back(self, journal: Install, *, resync: bool = False) -> None:
+        """Undoes only what ran. The bundle swap is the last step and undoes itself, so this is git and the venv.
+        `reset --keep` refuses rather than overwrite an edit; the journal then stays for the next start."""
+        if self._git("rev-parse", "HEAD") != journal.old_head:
+            self._git("reset", "--keep", journal.old_head)
+            resync = True
+        if resync:
+            self._run([_uv(), "sync", "--frozen"], self.root, {})
+        self._journal.unlink()
 
     def _swap_bundle(self, tag: str) -> None:
         stage, live = self.updates_dir / tag, self.root / "native" / "Ippoko.app"
         staged, old = stage / "Ippoko.app", stage / "Ippoko.old.app"
+        if not staged.exists():
+            return
         # The sources were just checked out, so they are newer than the binary; mark the bundle as built from them so
         # the relaunch doesn't rebuild it. Done first, so nothing can fail once the bundle is swapped.
         os.utime(staged / "Contents" / "MacOS" / "IppokoApp")

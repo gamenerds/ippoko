@@ -3,6 +3,8 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import plistlib
+import shutil
 import subprocess
 import threading
 import time
@@ -29,32 +31,40 @@ SIGNED = 'designated => identifier "com.ippoko.assistant.app" and certificate le
 AD_HOC = '# designated => cdhash H"ea00"'
 
 
+def make_bundle(app: Path, version: str) -> None:
+    exe = app / "Contents" / "MacOS" / "IppokoApp"
+    exe.parent.mkdir(parents=True)
+    exe.write_text(f"built {version}")
+    os.utime(exe, (1, 1))  # built before the install checks out the sources it was built from
+    (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": version.removeprefix("v")}))
+
+
+class Crash(BaseException):
+    """The process dying mid-install (SIGKILL, power loss): no except or rollback runs."""
+
+
 @dataclass
 class FakeTools:
     """Real git; the app build and uv are stand-ins that record what they were asked to do."""
 
     root: Path
-    fail_live_sync: bool = False
+    fail_live_syncs: int = 0
     fail_build: bool = False
     staged_signature: str = SIGNED
     before: dict[str, Callable[[], None]] = field(default_factory=dict)
-    """`before[step]` runs right before a step of the live install (`git merge`, `uv sync`) or of the build."""
+    """`before[step]` runs right before each such step (`git merge`, `uv sync`, `build_app.sh`, …)."""
     builds: list[str] = field(default_factory=list)
     syncs: list[Path] = field(default_factory=list)
 
     def __call__(self, args: list[str], cwd: Path, env: dict[str, str]) -> str:
         step = "build_app.sh" if args[0] == "/bin/zsh" else f"{Path(args[0]).name} {args[1]}"
         if hook := self.before.get(step):
-            if step == "build_app.sh" or cwd == self.root:
-                hook()
+            hook()
         if args[0] == "/bin/zsh" and args[1].endswith("native/build_app.sh"):
             assert Path(args[1]).is_relative_to(cwd), "the update builds from its staged source"
             if self.fail_build:
                 raise UpdateError("build_app.sh failed", "swift build exited 1: error: no such module 'IppokoAudioCore'")
-            exe = Path(args[2]) / "Contents" / "MacOS" / "IppokoApp"
-            exe.parent.mkdir(parents=True)
-            exe.write_text(f"built {env['IPPOKO_VERSION']}")
-            os.utime(exe, (1, 1))  # built before the install checks out the sources it was built from
+            make_bundle(Path(args[2]), env["IPPOKO_VERSION"])
             self.builds.append(env["IPPOKO_VERSION"])
             return ""
         if args[:3] == ["codesign", "-d", "-r-"]:
@@ -63,7 +73,8 @@ class FakeTools:
             return ""
         if args[1:] == ["sync", "--frozen"]:
             self.syncs.append(cwd)
-            if self.fail_live_sync and cwd == self.root:
+            if self.fail_live_syncs and cwd == self.root:
+                self.fail_live_syncs -= 1
                 raise UpdateError("uv sync failed", "uv sync --frozen exited 1: no matching wheel for mlx")
             return ""
         return run_command(args, cwd, env)
@@ -107,10 +118,7 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Checkout:
     subprocess.run(["git", "clone", "-q", str(origin), str(root)], check=True)
     git(root, "reset", "-q", "--hard", "v0.4.0")
     git(root, "tag", "-d", "v0.5.0")  # the clone was made before v0.5.0 existed
-    exe = root / "native" / "Ippoko.app" / "Contents" / "MacOS" / "IppokoApp"
-    exe.parent.mkdir(parents=True)
-    exe.write_text("built v0.4.0")
-    os.utime(exe, (1, 1))
+    make_bundle(root / "native" / "Ippoko.app", "v0.4.0")
     feed = tmp_path / "releases.json"
     feed.write_text(json.dumps([
         {"tag_name": "v0.6.0", "draft": True, "body": "unpublished"},
@@ -216,7 +224,7 @@ def test_failed_install_rolls_back_and_always_tells_the_user(checkout: Checkout,
     root, u = checkout.root, checkout.updater
     before = git(root, "rev-parse", "HEAD")
     u.check()
-    checkout.tools.fail_live_sync = True
+    checkout.tools.fail_live_syncs = 1
 
     assert u.install() is None
     assert (u.status.phase, u.status.message) == (Phase.FAILED, "Update failed: uv sync failed. Still on v0.4.0.")
@@ -226,9 +234,98 @@ def test_failed_install_rolls_back_and_always_tells_the_user(checkout: Checkout,
     assert checkout.tools.syncs[-2:] == [root, root], "re-synced the venv for the old version"
     assert checkout.bundle() == "built v0.4.0"
 
-    checkout.tools.fail_live_sync = False
     assert u.check(by_user=True).phase == Phase.READY, "Retry finds the download still staged"
     assert u.install() == ("v0.4.0", "v0.5.0")
+
+
+def test_an_edit_made_while_the_install_starts_is_never_erased(checkout: Checkout) -> None:
+    root, u = checkout.root, checkout.updater
+    u.check()
+    checkout.tools.before["git merge"] = lambda: (root / "VERSION").write_text("edited")
+
+    assert u.install() is None
+    assert u.status.phase == Phase.FAILED
+    assert (root / "VERSION").read_text() == "edited"
+    assert git(root, "rev-parse", "HEAD") == git(root, "rev-parse", "v0.4.0")
+    assert checkout.bundle() == "built v0.4.0"
+    assert not (root / "data" / "updates" / "install.json").exists()
+
+
+def test_an_edit_that_blocks_the_undo_is_kept_and_the_next_check_finishes(checkout: Checkout) -> None:
+    root, u = checkout.root, checkout.updater
+    u.check()
+    checkout.tools.fail_live_syncs = 1
+    checkout.tools.before["uv sync"] = lambda: (root / "VERSION").write_text("edited")
+
+    assert u.install() is None
+    assert (root / "VERSION").read_text() == "edited"
+    assert (root / "data" / "updates" / "install.json").exists(), "left for the next start to settle"
+
+    checkout.tools.before.clear()
+    assert u.check().message == "Ippoko's files have local changes. Update with git."
+    assert (root / "VERSION").read_text() == "edited"
+    assert git(root, "rev-parse", "HEAD") == git(root, "rev-parse", "v0.5.0^{commit}")
+    assert checkout.bundle() == "built v0.5.0"
+    assert not (root / "data" / "updates" / "install.json").exists()
+
+
+def _crash_at_live_sync(checkout: Checkout) -> None:
+    """Restart to Update, killed after git moved to v0.5.0 and before the bundle swap."""
+    checkout.updater.check()
+
+    def crash() -> None:
+        raise Crash
+
+    checkout.tools.before["uv sync"] = crash
+    with pytest.raises(Crash):
+        checkout.updater.install()
+    checkout.tools.before.clear()
+    assert git(checkout.root, "describe", "--tags") == "v0.5.0"
+    assert checkout.bundle() == "built v0.4.0"
+
+
+def test_the_next_start_finishes_an_install_cut_short(checkout: Checkout) -> None:
+    root = checkout.root
+    _crash_at_live_sync(checkout)
+    installed: list[tuple[str, str]] = []
+
+    Updater(root, run=checkout.tools, on_installed=lambda *versions: installed.append(versions)).resume()
+    assert installed == [("v0.4.0", "v0.5.0")]
+    assert checkout.bundle() == "built v0.5.0"
+    assert checkout.tools.syncs[-1] == root
+    assert git(root, "describe", "--tags") == "v0.5.0"
+    assert not (root / "data" / "updates" / "install.json").exists()
+    assert Updater(root, run=checkout.tools).check().phase == Phase.UP_TO_DATE
+
+
+def test_the_next_start_undoes_an_install_cut_short_whose_bundle_is_gone(checkout: Checkout) -> None:
+    root = checkout.root
+    _crash_at_live_sync(checkout)
+    shutil.rmtree(root / "data" / "updates" / "v0.5.0")
+    syncs = len(checkout.tools.syncs)
+
+    assert Updater(root, run=checkout.tools).check(download=False).phase == Phase.AVAILABLE
+    assert git(root, "describe", "--tags") == "v0.4.0"
+    assert checkout.tools.syncs[syncs:] == [root], "re-synced the venv for the old version"
+    assert checkout.bundle() == "built v0.4.0"
+    assert not (root / "data" / "updates" / "install.json").exists()
+
+
+def test_a_journal_left_by_a_finished_install_settles_without_changes(checkout: Checkout) -> None:
+    root, journal = checkout.root, checkout.root / "data" / "updates" / "install.json"
+    checkout.updater.check()
+    left: list[str] = []
+    checkout.tools.before["uv sync"] = lambda: left.append(journal.read_text())
+    assert checkout.updater.install() == ("v0.4.0", "v0.5.0")
+    checkout.tools.before.clear()
+    journal.write_text(left[0])
+    head, exe = git(root, "rev-parse", "HEAD"), root / "native" / "Ippoko.app" / "Contents" / "MacOS" / "IppokoApp"
+    built_at = exe.stat().st_mtime
+
+    assert Updater(root, run=checkout.tools).check().phase == Phase.UP_TO_DATE
+    assert git(root, "rev-parse", "HEAD") == head
+    assert (checkout.bundle(), exe.stat().st_mtime) == ("built v0.5.0", built_at)
+    assert not journal.exists()
 
 
 def test_a_release_tag_moved_after_the_download_is_downloaded_again(checkout: Checkout) -> None:
@@ -359,7 +456,8 @@ def test_install_needs_a_downloaded_update(checkout: Checkout) -> None:
 def test_app_drives_the_update_over_the_bridge(checkout: Checkout, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("IPPOKO_HOME", str(checkout.root))
     host = NativeHost(load_config(None), "/tmp/x-audio.sock", "/tmp/x-ctrl.sock")
-    host.updater = Updater(checkout.root, run=checkout.tools, on_change=lambda _status: host._push_state())
+    host.updater = Updater(checkout.root, run=checkout.tools, on_change=lambda _status: host._push_state(),
+                           on_installed=host._restart_for_update)
     sent: list[dict] = []
     host.bridge.send, host.daemon = sent.append, MagicMock()
     states = lambda: [m["update"] for m in sent if m["type"] == "state"]  # noqa: E731
