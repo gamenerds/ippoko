@@ -460,6 +460,27 @@ def test_bootstrap_never_moves_current_back_to_an_older_clone(clone: Path, insta
     assert install.current() == "v0.5.0" and install.tools.builds == []
 
 
+def test_bootstrap_never_reactivates_a_version_that_failed(clone: Path, tmp_path: Path, install: Install) -> None:
+    home = AppHome(tmp_path / "fresh home")
+    make_version(home, "v0.3.0")
+    home.switch_to("v0.3.0")
+    (make_version(home, "v0.4.0") / ".failed").touch()
+
+    with pytest.raises(UpdateError, match="v0.4.0 didn't start on this Mac before"):
+        Updater(clone, home, run=install.tools).bootstrap(clone)
+    assert home.linked(CURRENT) == "v0.3.0" and install.tools.builds == []
+
+
+def test_rollback_never_goes_back_to_a_version_that_failed(install: Install) -> None:
+    install.updater.check()
+    install.updater.install()
+    install.updater.rollback()
+    (install.home.version("v0.5.0") / ".failed").touch()
+
+    assert install.updater.rollback() is None
+    assert install.current() == "v0.4.0"
+
+
 def test_version_comes_from_the_installed_copy_else_git(clone: Path, install: Install) -> None:
     assert release_tag(install.updater.code_root) == "v0.4.0"
     git(clone, "commit", "-q", "--allow-empty", "-m", "feat: second")

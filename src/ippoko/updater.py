@@ -391,10 +391,11 @@ class Updater:
             return self.current, release.version
 
     def rollback(self) -> tuple[str, str] | None:
-        """Switch `current` back to the previous version. Returns (from, to) versions, or None without one."""
+        """Switch `current` back to the previous version. Returns (from, to) versions, or None without one, or when that
+        version is one the app rolled back from."""
         with self.home.lock(wait=True):
             back, now = self.home.linked(PREVIOUS), self.home.linked(CURRENT)
-            if not back or back == now or not self.home.is_ready(back):
+            if not back or back == now or not self.home.is_ready(back) or self.home.has_failed(back):
                 return None
             self.home.switch_to(back)
             log.info("Rolled back to %s (was %s)", back, now)
@@ -402,12 +403,16 @@ class Updater:
 
     def bootstrap(self, clone: Path) -> str:
         """Make `current` an install of `clone`'s HEAD for the LaunchAgent to run. A ready version is reused, and a
-        newer `current` (an update since) is kept. Returns the tag `current` points at."""
+        newer `current` (an update since) is kept. A version the app rolled back from is never made current again.
+        Returns the tag `current` points at."""
         tag = release_tag(clone)
         with self.home.lock(wait=True):
             now = self.home.linked(CURRENT)
-            if now and self.home.is_ready(now) and version_key(now) >= version_key(tag):
+            if now and self.home.is_ready(now) and not self.home.has_failed(now) and version_key(now) >= version_key(tag):
                 return now
+            if self.home.has_failed(tag):
+                raise UpdateError(f"{tag} didn't start on this Mac before, so it won't be installed again. Commit a fix and "
+                                  f"tag a newer version, or delete {self.home.version(tag)} to try {tag} once more")
             self._stage(tag, git_archive(clone, self._run))
             self.home.switch_to(tag)
         return tag

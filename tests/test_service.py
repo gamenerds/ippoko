@@ -58,3 +58,14 @@ def test_dev_service_runs_the_clones_own_app(service: dict) -> None:
     assert agent["ProgramArguments"] == [str(service["clone"] / APP_EXE)]
     assert agent["EnvironmentVariables"]["IPPOKO_HOME"] == str(service["clone"])
     assert not service["home"].path.exists(), "a dev service installs nothing"
+
+
+def test_native_service_refuses_a_version_the_app_rolled_back_from(service: dict) -> None:
+    failed = service["home"].version("v0.4.0")
+    failed.mkdir(parents=True)
+    (failed / ".ready").touch()
+    (failed / ".failed").touch()
+
+    assert install("--native") == 1
+    assert not service["plist"].exists() and service["launchctl"] == []
+    assert service["home"].linked(CURRENT) is None
