@@ -38,6 +38,8 @@ APP_HOME_ENV = "IPPOKO_APP_HOME"
 FIRST_CHECK_DELAY_SEC = 60.0
 CHECK_INTERVAL_SEC = 6 * 3600.0
 CURRENT, PREVIOUS, READY = "current", "previous", ".ready"
+FAILED = ".failed"
+"""Written by the app into a version whose backend never started, after it rolled back from it."""
 _TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 _GITHUB_REPO = re.compile(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$")
 DEV_CHECKOUT = "Development checkout. Update with git."
@@ -288,6 +290,9 @@ class Updater:
             return UpdateStatus(Phase.UNSUPPORTED, self.current, latest, DEV_CHECKOUT)
         if latest is None or version_key(latest.version) <= version_key(self.current):
             return UpdateStatus(Phase.UP_TO_DATE, self.current, latest)
+        if (self.home.version(latest.version) / FAILED).exists():
+            return UpdateStatus(Phase.UP_TO_DATE, self.current, latest,
+                                f"{latest.version} didn't start here, so Ippoko stays on {self.current}.")
         return UpdateStatus(Phase.READY if self.home.is_ready(latest.version) else Phase.AVAILABLE, self.current, latest)
 
     def check(self, *, download: bool = True, by_user: bool = False) -> UpdateStatus:

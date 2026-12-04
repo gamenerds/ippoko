@@ -5,6 +5,8 @@ import Foundation
 /// installed copy it is `<app home>/versions/<tag>`, and the updater switches versions by repointing
 /// `<app home>/current`. The data home (config.toml, data/, models/) is the user's clone and never moves.
 enum IppokoPaths {
+    /// In `versions/<tag>/` when that version's backend never started (src/ippoko/updater.py reads it too).
+    static let failedMarker = ".failed"
     static let appHome = ProcessInfo.processInfo.environment["IPPOKO_APP_HOME"]?.nonEmpty
         ?? NSHomeDirectory() + "/Library/Application Support/Ippoko"
 
@@ -71,6 +73,8 @@ enum UpdateWatchdog {
                 let switched = IppokoPaths.switchCurrent(to: tag)
                 DispatchQueue.main.async {
                     guard switched else { return NSLog("[IppokoApp] Rolling back to %@ failed", tag) }
+                    // The updater skips a version marked so, instead of offering "Restart to Update" for it again.
+                    FileManager.default.createFile(atPath: "\(IppokoPaths.appHome)/versions/\(failed)/\(IppokoPaths.failedMarker)", contents: nil)
                     notify(title: "Ippoko — Update Failed", body: "\(failed) didn't start, so Ippoko went back to \(tag).")
                     relaunch()
                 }

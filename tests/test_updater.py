@@ -192,6 +192,16 @@ def test_up_to_date_on_the_latest_release(install: Install) -> None:
     assert install.tools.builds == []
 
 
+def test_a_release_the_app_rolled_back_from_is_not_offered_again(install: Install) -> None:
+    install.updater.check()
+    (install.home.version("v0.5.0") / ".failed").touch()
+
+    status = install.updater.check()
+    assert (status.phase, status.message) == (Phase.UP_TO_DATE, "v0.5.0 didn't start here, so Ippoko stays on v0.4.0.")
+    assert install.updater.install() is None
+    assert install.current() == "v0.4.0"
+
+
 def test_code_outside_the_app_home_is_a_development_checkout(install: Install, tmp_path: Path) -> None:
     clone = tmp_path / "code" / "ippoko"
     clone.mkdir(parents=True)

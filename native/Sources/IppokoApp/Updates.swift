@@ -83,7 +83,7 @@ struct UpdateFooter: View {
                 Label("Restart to Update (\(u.latest))", systemImage: "arrow.down.circle.fill").frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent).controlSize(.regular)
-        case "up_to_date": note("checkmark.circle", "Ippoko is up to date")
+        case "up_to_date": note("checkmark.circle", u.message.nonEmpty ?? "Ippoko is up to date")
         case "failed":
             HStack(alignment: .firstTextBaseline) {
                 Text(u.message).font(.caption2).foregroundStyle(.red).lineLimit(2)
