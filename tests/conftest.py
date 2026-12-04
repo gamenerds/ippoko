@@ -22,8 +22,15 @@ from ippoko.daemon import IppokoDaemon
 from ippoko.memory import MemoryStore
 from ippoko.scheduler import ProactiveScheduler
 from ippoko.t3_client import T3Reply
+from ippoko.updater import APP_HOME_ENV
 
 _REAL_CONFIG = (load_config(None).root_dir / "config.toml").resolve()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_app_home(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Updates install under a throwaway app home, never the user's ~/Library/Application Support/Ippoko."""
+    monkeypatch.setenv(APP_HOME_ENV, str(tmp_path_factory.getbasetemp() / "app home"))
 
 
 @pytest.fixture(autouse=True)

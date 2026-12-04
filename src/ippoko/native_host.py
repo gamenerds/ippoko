@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import logging
 import os
 import signal
@@ -54,8 +53,7 @@ class NativeHost:
         self._pending_lock = threading.Lock()
         self._push_lock = threading.Lock()
         self._last_payload: dict[str, Any] | None = None
-        self.updater = Updater(config.root_dir, on_change=lambda _status: self._push_state(), notify=self._update_failed,
-                               on_installed=self._restart_for_update)
+        self.updater = Updater(on_change=lambda _status: self._push_state(), notify=self._update_failed)
 
     def _meta(self) -> dict[str, Any]:
         cfg, d = self.config, self.daemon
@@ -213,12 +211,13 @@ class NativeHost:
     def _update_failed(self, body: str) -> None:
         send_macos_notification(f"{self.config.assistant.name.strip() or 'Dopa'} — Update Failed", body)
 
-    def _restart_for_update(self, before: str, after: str) -> None:
-        self.bridge.send({"type": "restart_for_update", "from": before, "to": after})
+    def _install_update(self) -> None:
+        if moved := self.updater.install():
+            self.bridge.send({"type": "restart_for_update", "from": moved[0], "to": moved[1]})
 
     def _send_releases(self) -> None:
         try:
-            items, error = [dataclasses.asdict(r) for r in self.updater.releases()], ""
+            items, error = [{"version": r.version, "date": r.date, "notes_md": r.notes_md} for r in self.updater.releases()], ""
         except UpdateError as exc:
             items, error = [], str(exc)
         self.bridge.send({"type": "releases", "current": self.updater.status.current, "items": items, "error": error})
@@ -254,7 +253,7 @@ class NativeHost:
         "mic_dead": _mic_dead,
         "aec_status": _aec_status,
         "check_update": lambda h, d, m: _bg(lambda: h.updater.check(by_user=True)),
-        "install_update": lambda h, d, m: _bg(h.updater.install),
+        "install_update": lambda h, d, m: _bg(h._install_update),
         "get_releases": lambda h, d, m: _bg(h._send_releases),
         "now_playing": lambda h, d, m: d.music.update(NowPlaying(playing=bool(m.get("playing")), artist=str(m.get("artist", "")),
                                                                  track=str(m.get("track", "")), app=str(m.get("app", "")))),
@@ -296,7 +295,6 @@ class NativeHost:
         _bg(self._refresh_local_models)
         threading.Thread(target=self._watch_downloads, name="model-downloads", daemon=True).start()
         threading.Thread(target=self._mic_health_check, name="native-mic-check", daemon=True).start()
-        _bg(self.updater.resume)
         if self.config.updates.enabled:
             threading.Thread(target=self.updater.run_forever, args=(self._stop,), name="updates", daemon=True).start()
         for sig in (signal.SIGINT, signal.SIGTERM):

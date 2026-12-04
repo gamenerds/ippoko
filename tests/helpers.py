@@ -163,7 +163,7 @@ def make_host(config: IppokoConfig, daemon, **attrs) -> NativeHost:
     host.config, host.daemon, host.bridge = config, daemon, MagicMock()
     host._pending_lock, host._pending, host._push_lock, host._last_payload = threading.Lock(), [], threading.Lock(), None
     host._last_state, host._last_detail = DaemonState.IDLE, ""
-    host.updater = Updater(config.root_dir)
+    host.updater = Updater()
     for name, value in attrs.items():
         setattr(host, name, value)
     return host
