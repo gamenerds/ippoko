@@ -5,7 +5,6 @@ import IppokoAudioCore
 final class BridgeServer {
     let audioSockPath = IppokoRuntimeDir.file("audio.sock")
     let ctrlSockPath = IppokoRuntimeDir.file("ctrl.sock")
-    let ippokoRoot: String
     var onControlMessage: ((Data) -> Void)?
     var onBackendConnected: ((Bool) -> Void)?
 
@@ -18,8 +17,6 @@ final class BridgeServer {
     private var stopped = false
 
     var backendPid: pid_t { backendProc.flatMap { $0.isRunning ? $0.processIdentifier : nil } ?? adoptedPid }
-
-    init(ippokoRoot: String) { self.ippokoRoot = ippokoRoot }
 
     func start() {
         stopped = false
@@ -206,18 +203,19 @@ final class BridgeServer {
     private func launchBackend() {
         guard !stopped else { return }
         let fm = FileManager.default
-        let venvIppoko = ippokoRoot + "/.venv/bin/ippoko", uv = NSHomeDirectory() + "/.local/bin/uv"
+        let code = IppokoPaths.codeRoot, data = IppokoPaths.dataHome
+        let venvIppoko = code + "/.venv/bin/ippoko", uv = NSHomeDirectory() + "/.local/bin/uv"
         let bridgeArgs = ["run", "--bridge", "--audio-sock", audioSockPath, "--ctrl-sock", ctrlSockPath]
-        let uvArgs = ["run", "--directory", ippokoRoot, "ippoko"] + bridgeArgs
+        let uvArgs = ["run", "--directory", code, "ippoko"] + bridgeArgs
         let (exe, args) = fm.isExecutableFile(atPath: venvIppoko) ? (venvIppoko, bridgeArgs)
             : fm.isExecutableFile(atPath: uv) ? (uv, uvArgs) : ("/usr/bin/env", ["uv"] + uvArgs)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: exe)
         proc.arguments = args
-        proc.currentDirectoryURL = URL(fileURLWithPath: ippokoRoot)
+        proc.currentDirectoryURL = URL(fileURLWithPath: data)
         var env = ProcessInfo.processInfo.environment
         env["OMP_NUM_THREADS"] = "1"
-        env["IPPOKO_HOME"] = ippokoRoot
+        env["IPPOKO_HOME"] = data
         env["PATH"] = env["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         proc.environment = env
         proc.terminationHandler = { [weak self] p in self?.relaunchBackendSoon("Python backend exited (code=\(p.terminationStatus))") }

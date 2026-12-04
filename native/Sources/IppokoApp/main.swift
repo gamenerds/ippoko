@@ -43,26 +43,6 @@ extension Published.Publisher {
 final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     let appState = AppState()
     let hotkeySettings = HotkeySettings()
-    let ippokoRoot = IppokoAppDelegate.resolveIppokoRoot()
-
-    static func resolveIppokoRoot() -> String {
-        if let env = ProcessInfo.processInfo.environment["IPPOKO_HOME"]?.nonEmpty { return env }
-        let fm = FileManager.default
-        func isRepo(_ url: URL) -> Bool {
-            fm.fileExists(atPath: url.appendingPathComponent("pyproject.toml").path)
-                && fm.fileExists(atPath: url.appendingPathComponent("src/ippoko").path)
-        }
-        var cur = Bundle.main.bundleURL.standardizedFileURL
-        for _ in 0..<6 {
-            if isRepo(cur) { return cur.path }
-            let parent = cur.deletingLastPathComponent()
-            if parent.path == cur.path { break }
-            cur = parent
-        }
-        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath).standardizedFileURL
-        if isRepo(cwd) { return cwd.path }
-        return NSHomeDirectory() + "/code/ippoko"
-    }
     private(set) var settingsWindow: SettingsWindowController!
     private var whatsNewWindow: WhatsNewWindowController!
     private(set) var bridge: BridgeServer!
@@ -89,7 +69,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         sigtermSource?.resume()
 
         audioEngine = AudioWorkerHost()
-        bridge = BridgeServer(ippokoRoot: ippokoRoot)
+        bridge = BridgeServer()
         observeNowPlaying()
         if let catalog = AvatarAssets.catalog { appState.avatarLook = catalog.startupLook(saved: appState.avatarLook) }
         orbController = FloatingOrbController(state: appState, onTap: { [weak self] in self?.talkOrInterrupt() },
@@ -313,7 +293,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         send("aec_status", payload)
     }
 
-    func openFile(_ relativePath: String) { NSWorkspace.shared.open(URL(fileURLWithPath: ippokoRoot + "/" + relativePath)) }
+    func openFile(_ relativePath: String) { NSWorkspace.shared.open(URL(fileURLWithPath: IppokoPaths.dataHome + "/" + relativePath)) }
 
     func openSettings() {
         popover.performClose(nil)
@@ -606,17 +586,18 @@ enum AppRelauncher {
         guard !isRelaunching else { return }
         isRelaunching = true
         guard let app else { return startFreshProcess() }
-        let state = app.appState, root = app.ippokoRoot
+        let state = app.appState, root = IppokoPaths.codeRoot
         func restart() {
             state.stateDetail = "Restarting Ippoko..."
             startFreshProcess()
         }
-        guard needsNativeRebuild(ippokoRoot: root) else { return restart() }
+        // An installed copy is built once, when it is staged; only a development checkout rebuilds itself.
+        guard IppokoPaths.installedTag == nil, needsNativeRebuild(codeRoot: root) else { return restart() }
         NSLog("[IppokoApp] Native sources changed; rebuilding Ippoko.app before restarting")
         state.stateDetail = "Rebuilding Ippoko.app..."
         state.flash("Rebuilding…", seconds: 60)
         DispatchQueue.global(qos: .userInitiated).async {
-            let failure = rebuildNative(ippokoRoot: root)
+            let failure = rebuildNative(codeRoot: root)
             DispatchQueue.main.async {
                 guard let failure else { return restart() }
                 NSLog("[IppokoApp] Rebuild failed, keeping the running version: %@", failure)
@@ -629,8 +610,8 @@ enum AppRelauncher {
     }
 
     /// Directories count too: deleting or renaming a source file only touches its folder's date.
-    static func needsNativeRebuild(ippokoRoot: String) -> Bool {
-        let fm = FileManager.default, native = ippokoRoot + "/native"
+    static func needsNativeRebuild(codeRoot: String) -> Bool {
+        let fm = FileManager.default, native = codeRoot + "/native"
         func modified(_ path: String) -> Date? { (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date }
         guard let built = modified(native + "/Ippoko.app/Contents/MacOS/IppokoApp") else { return true }
         return ["Sources", "Package.swift", "Resources", "build_app.sh"].map { "\(native)/\($0)" }.contains { input in
@@ -640,10 +621,10 @@ enum AppRelauncher {
     }
 
     /// Blocks until `build_app.sh` ends. Returns nil on success, otherwise the reason with the tail of its output.
-    private static func rebuildNative(ippokoRoot: String) -> String? {
+    private static func rebuildNative(codeRoot: String) -> String? {
         let task = Process(), output = Pipe()
         task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        task.arguments = [ippokoRoot + "/native/build_app.sh"]
+        task.arguments = [codeRoot + "/native/build_app.sh"]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = [env["PATH"], "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"].compactMap { $0?.nonEmpty }.joined(separator: ":")
         env["HOME"] = env["HOME"] ?? NSHomeDirectory()
