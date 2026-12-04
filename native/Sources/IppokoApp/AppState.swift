@@ -201,7 +201,7 @@ final class AppState: ObservableObject {
     var orbTooltip: String {
         let said = lastSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !said.isEmpty else { return "\(assistantName) · click to talk, drag to move" }
-        return "\(assistantName): \(said.count > 400 ? String(said.prefix(400)) + "…" : said)"
+        return "\(assistantName): \(said)"
     }
 
     var initial: String { assistantName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1).uppercased().nonEmpty ?? "J" }

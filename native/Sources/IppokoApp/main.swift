@@ -790,6 +790,9 @@ func renderUISnapshots(to dir: String) {
     render("menu", MenuBarView(state: main, hotkeys: hk, app: app))
     render("orb", FloatingOrbView(state: speaking, onTap: {}))
     render("orb_tooltip", OrbTooltipView(state: speaking))
+    render("orb_tooltip_long", OrbTooltipView(state: state(name: "Dopa", daemon: "speaking") {
+        $0.lastSpoken = String(repeating: "A long reply keeps going past the bubble's height, so it scrolls instead of being cut off. ", count: 8) + "The end."
+    }))
     render("orb_standby", FloatingOrbView(state: standby, onTap: {}))
     render("orb_always_on", FloatingOrbView(state: alwaysOn, onTap: {}))
     render("menu_standby", MenuBarView(state: standby, hotkeys: hk, app: app))

@@ -104,14 +104,37 @@ struct OrbTooltipView: View {
     /// Transparent room around the bubble for its shadow.
     static let margin: CGFloat = 16
 
+    static let width: CGFloat = 300
+    static let maxTextHeight: CGFloat = 220
+    static let font = NSFont.systemFont(ofSize: 12)
+
+    static func textHeight(_ text: String) -> CGFloat {
+        ceil(NSAttributedString(string: text, attributes: [.font: font])
+            .boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading])
+            .height)
+    }
+
     var body: some View {
-        let long = state.orbTooltip.count > 44
-        Text(state.orbTooltip)
-            .font(.system(size: 12))
+        let text = state.orbTooltip, long = text.count > 44
+        let label = Text(text)
+            .font(Font(Self.font))
             .multilineTextAlignment(.leading)
             .lineLimit(nil)
             .fixedSize(horizontal: !long, vertical: true)
-            .frame(width: long ? 300 : nil, alignment: .leading)
+            .frame(width: long ? Self.width : nil, alignment: .leading)
+        Group {
+            if long && Self.textHeight(text) > Self.maxTextHeight {
+                // Past the cap it scrolls, and follows the reply to its end as it streams in.
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) { label.id("text") }
+                        .frame(width: Self.width, height: Self.maxTextHeight)
+                        .onAppear { proxy.scrollTo("text", anchor: .bottom) }
+                        .onChange(of: text) { proxy.scrollTo("text", anchor: .bottom) }
+                }
+            } else {
+                label
+            }
+        }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
