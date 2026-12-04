@@ -1,4 +1,5 @@
 import AppKit
+import IppokoUpdateCore
 import SwiftUI
 
 /// The Python updater's status (`update` in every state message).
@@ -13,22 +14,24 @@ struct ReleaseNote: Identifiable, Equatable, Decodable {
     var id: String { version }
 }
 
-/// What the What's New window shows: the releases, the installed version, and the version an update came from.
+/// What the What's New window shows: the releases, the installed version, the versions the app rolled back from, and
+/// the version an update came from.
 struct ReleaseList: Equatable {
     /// nil until the brain first answers.
     var items: [ReleaseNote]?
     var current = "", error = ""
+    var failed: [String] = []
     var updatedFrom: String?
 
-    /// `v1.2.3` → [1, 2, 3], so versions compare in numeric order.
-    static func key(_ version: String) -> [Int] { version.drop { $0 == "v" }.split(separator: ".").map { Int($0) ?? 0 } }
-
-    func badge(_ version: String) -> (label: String, color: Color)? {
-        let v = Self.key(version)
-        if version == current { return ("Installed", .green) }
-        if !current.isEmpty, Self.key(current).lexicographicallyPrecedes(v) { return ("Available", .orange) }
-        if let from = updatedFrom, Self.key(from).lexicographicallyPrecedes(v) { return ("New", .accentColor) }
-        return nil
+    func badge(_ version: String, update: UpdateInfo) -> (label: String, color: Color)? {
+        let offered = ["available", "downloading", "ready"].contains(update.phase) ? update.latest : nil
+        switch ReleaseBadge.of(version, current: current, offered: offered, failed: failed, updatedFrom: updatedFrom) {
+        case .installed: return ("Installed", .green)
+        case .didntStart: return ("Didn't start", .red)
+        case .available: return ("Available", .orange)
+        case .new: return ("New", .accentColor)
+        case nil: return nil
+        }
     }
 }
 
@@ -117,18 +120,18 @@ struct WhatsNewView: View {
                 if list.items?.isEmpty != false {
                     Text(list.items == nil ? "Loading release notes…" : list.error.nonEmpty ?? "No releases yet.").foregroundStyle(.secondary)
                 }
-                ForEach(list.items ?? []) { release($0, list) }
+                ForEach(list.items ?? []) { release($0, list, state.update) }
             }
             .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func release(_ r: ReleaseNote, _ list: ReleaseList) -> some View {
+    private func release(_ r: ReleaseNote, _ list: ReleaseList, _ update: UpdateInfo) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(r.version).font(.title3.weight(.semibold))
-                if let badge = list.badge(r.version) {
+                if let badge = list.badge(r.version, update: update) {
                     Text(badge.label).font(.caption2.weight(.bold)).padding(.horizontal, 6).padding(.vertical, 2)
                         .background(badge.color.opacity(0.18)).foregroundStyle(badge.color).clipShape(Capsule())
                 }

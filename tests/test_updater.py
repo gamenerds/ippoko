@@ -548,7 +548,7 @@ def test_app_drives_the_update_over_the_bridge(install: Install, monkeypatch: py
     assert wait_for(lambda: any(m["type"] == "releases" for m in sent))
     assert next(m for m in sent if m["type"] == "releases") == {"type": "releases", "current": "v0.4.0", "error": "", "items": [
         {"version": "v0.5.0", "date": "2026-12-01", "notes_md": "### Fixed\n- Second"},
-        {"version": "v0.4.0", "date": "2026-11-20", "notes_md": "### New\n- First"}]}
+        {"version": "v0.4.0", "date": "2026-11-20", "notes_md": "### New\n- First"}], "failed": []}
 
     host._on_message({"type": "check_update"})
     assert wait_for(lambda: states() and states()[-1]["phase"] == "ready", 10)
@@ -559,6 +559,19 @@ def test_app_drives_the_update_over_the_bridge(install: Install, monkeypatch: py
     assert wait_for(lambda: sent[-1]["type"] == "restart_for_update", 10)
     assert sent[-1] == {"type": "restart_for_update", "from": "v0.4.0", "to": "v0.5.0"}
     assert install.current() == "v0.5.0"
+
+
+def test_whats_new_hears_which_versions_didnt_start(install: Install, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("IPPOKO_HOME", str(tmp_path))
+    host = NativeHost(load_config(None), "/tmp/x-audio.sock", "/tmp/x-ctrl.sock")
+    host.updater = Updater(install.updater.code_root, install.home, run=install.tools)
+    (make_version(install.home, "v0.5.0") / ".failed").touch()
+    sent: list[dict] = []
+    host.bridge.send, host.daemon = sent.append, MagicMock()
+
+    host._on_message({"type": "get_releases"})
+    assert wait_for(lambda: sent)
+    assert sent[0]["failed"] == ["v0.5.0"]
 
 
 def test_a_failed_check_from_the_menu_posts_a_banner(install: Install, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

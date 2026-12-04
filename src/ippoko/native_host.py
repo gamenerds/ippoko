@@ -220,7 +220,8 @@ class NativeHost:
             items, error = [{"version": r.version, "date": r.date, "notes_md": r.notes_md} for r in self.updater.releases()], ""
         except UpdateError as exc:
             items, error = [], str(exc)
-        self.bridge.send({"type": "releases", "current": self.updater.status.current, "items": items, "error": error})
+        self.bridge.send({"type": "releases", "current": self.updater.status.current, "items": items, "error": error,
+                          "failed": self.updater.home.failed()})
 
     _HANDLERS: dict[str, Callable[[NativeHost, IppokoDaemon, dict[str, Any]], None]] = {
         "talk_now": lambda h, d, m: d.trigger_manual_listen(),

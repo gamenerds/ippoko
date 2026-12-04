@@ -23,6 +23,7 @@ private struct BackendMessage: Decodable {
     var text, emoji: String?
     var update: UpdateInfo?
     var items: [ReleaseNote]?
+    var failed: [String]?
     var current, error, from: String?
 
     static let decoder: JSONDecoder = {
@@ -501,6 +502,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             s.releases.items = msg.items ?? []
             s.releases.current = msg.current ?? ""
             s.releases.error = msg.error ?? ""
+            s.releases.failed = msg.failed ?? []
         case "restart_for_update":
             AppRelauncher.updatedFrom = msg.from
             restartApp()
