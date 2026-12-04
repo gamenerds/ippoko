@@ -4,7 +4,8 @@ import IppokoUpdateCore
 
 /// Where Ippoko's code and the user's data live. The code root holds the Python package, its .venv and native/. In an
 /// installed copy it is `<app home>/versions/<tag>`, and the updater switches versions by repointing
-/// `<app home>/current`. The data home (config.toml, data/, models/) is the user's clone and never moves.
+/// `<app home>/current`. The data home (config.toml, data/, models/) is the user's clone and never moves; installing
+/// records it in `<app home>/data-home`.
 enum IppokoPaths {
     static let appHome = ProcessInfo.processInfo.environment["IPPOKO_APP_HOME"]?.nonEmpty
         ?? NSHomeDirectory() + "/Library/Application Support/Ippoko"
@@ -30,6 +31,8 @@ enum IppokoPaths {
 
     static let dataHome: String = {
         if let env = ProcessInfo.processInfo.environment["IPPOKO_HOME"]?.nonEmpty { return env }
+        if installedTag != nil, let recorded = try? String(contentsOfFile: appHome + "/data-home", encoding: .utf8),
+           let path = recorded.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty { return path }
         if installedTag == nil, let root = bundleRoot { return root }
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).standardizedFileURL
         return isCheckout(cwd) ? cwd.path : NSHomeDirectory() + "/code/ippoko"
@@ -57,23 +60,43 @@ enum IppokoPaths {
     }
 
     static func markers(_ tag: String) -> VersionMarkers {
-        let dir = "\(appHome)/versions/\(tag)/"
-        let files: [(String, VersionMarkers)] = [(".ready", .ready), (".good", .good), (".failed", .failed)]
-        return VersionMarkers(files.filter { FileManager.default.fileExists(atPath: dir + $0.0) }.map(\.1))
+        VersionMarkers(files: Set((try? FileManager.default.contentsOfDirectory(atPath: "\(appHome)/versions/\(tag)")) ?? []))
+    }
+
+    static var failedPath: String { appHome + "/failed" }
+
+    static func failedVersions() -> Set<String> {
+        FailedVersions.parse((try? String(contentsOfFile: failedPath, encoding: .utf8)) ?? "")
     }
 }
 
 /// A broken Python can't roll itself back. A version is on trial until its daemon comes fully online and writes `.good`.
-/// If it still hasn't 90 seconds after launch, the app marks it `.failed`, points `current` back at `previous` and
-/// relaunches into it.
+/// Once the trial is over without it (the backend crashed `UpdateTrial.crashLimit` times, or `UpdateTrial.timeLimit`
+/// passed), the app adds the version to the failed list, points `current` back at `previous` and relaunches into it.
+/// Everything here runs on the main thread except the rollback itself, which waits for the updater's lock.
 enum UpdateWatchdog {
-    static let deadline: TimeInterval = 90
+    private static var trial: (running: String, launched: Date, relaunch: () -> Void)?
+    private static var crashes = 0
 
     static func armIfOnTrial(relaunch: @escaping () -> Void) {
         guard let running = IppokoPaths.installedTag, rollbackTarget(from: running) != nil else { return }
         NSLog("[IppokoApp] %@ is on trial until its brain comes online", running)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + deadline) {
-            guard let back = rollBack(from: running) else { return }
+        trial = (running, Date(), relaunch)
+        DispatchQueue.main.asyncAfter(deadline: .now() + UpdateTrial.timeLimit) { considerRollback() }
+    }
+
+    /// Counted from BridgeServer relaunching the backend after it exited.
+    static func backendExited() {
+        guard trial != nil else { return }
+        crashes += 1
+        considerRollback()
+    }
+
+    private static func considerRollback() {
+        guard let (running, launched, relaunch) = trial else { return }
+        let crashes = crashes
+        DispatchQueue.global(qos: .utility).async {
+            guard let back = rollBack(from: running, crashes: crashes, launched: launched) else { return }
             DispatchQueue.main.async {
                 notify(title: "Ippoko — Update Failed", body: "\(running) didn't start, so Ippoko went back to \(back).")
                 relaunch()
@@ -84,21 +107,28 @@ enum UpdateWatchdog {
     private static func rollbackTarget(from running: String) -> String? {
         let previous = IppokoPaths.linked("previous")
         return UpdateTrial.rollbackTarget(running: running, markers: IppokoPaths.markers(running), current: IppokoPaths.linked("current"),
-                                          previous: previous, previousMarkers: previous.map(IppokoPaths.markers) ?? [])
+                                          previous: previous, previousMarkers: previous.map(IppokoPaths.markers) ?? [],
+                                          failed: IppokoPaths.failedVersions())
     }
 
     /// Decides again under the updater's lock, so an install, rollback or `.good` since launch wins. Returns the version
     /// `current` now points at, or nil when it did nothing.
-    private static func rollBack(from running: String) -> String? {
+    private static func rollBack(from running: String, crashes: Int, launched: Date) -> String? {
         let home = IppokoPaths.appHome
         let fd = open(home + "/.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         flock(fd, LOCK_EX)
-        guard let back = rollbackTarget(from: running) else { return nil }
-        NSLog("[IppokoApp] %@ never brought its brain online; rolling back to %@", running, back)
-        // The updater skips a version marked so, instead of offering "Restart to Update" for it again.
-        FileManager.default.createFile(atPath: "\(home)/versions/\(running)/.failed", contents: nil)
+        guard UpdateTrial.isOver(crashes: crashes, elapsed: Date().timeIntervalSince(launched)),
+              let back = rollbackTarget(from: running) else { return nil }
+        NSLog("[IppokoApp] %@ never brought its brain online (%d crashes); rolling back to %@", running, crashes, back)
+        // The updater skips a version on this list, instead of offering "Restart to Update" for it again.
+        let failed = (try? String(contentsOfFile: IppokoPaths.failedPath, encoding: .utf8)) ?? ""
+        do {
+            try FailedVersions.adding(running, to: failed).write(toFile: IppokoPaths.failedPath, atomically: true, encoding: .utf8)
+        } catch {
+            NSLog("[IppokoApp] Couldn't record %@ as failed: %@", running, error.localizedDescription)
+        }
         let tmp = home + "/current.tmp"
         unlink(tmp)
         guard symlink("versions/" + back, tmp) == 0, rename(tmp, home + "/current") == 0 else {

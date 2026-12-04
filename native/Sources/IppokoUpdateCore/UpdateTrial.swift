@@ -1,22 +1,53 @@
-/// The marker files in `versions/<tag>/`: src/ippoko/updater.py writes `.ready` once a version is built and `.good` once
-/// its daemon is fully online; the app writes `.failed` when it rolls back from a version that never got `.good`.
+import Foundation
+
+/// The marker files in `versions/<tag>/`, all written by src/ippoko/updater.py: `.staging` while a version is built,
+/// `.ready` once it is complete and `.good` once its daemon is fully online.
 public struct VersionMarkers: OptionSet, Sendable {
     public let rawValue: Int
     public init(rawValue: Int) { self.rawValue = rawValue }
 
     public static let ready = VersionMarkers(rawValue: 1)
     public static let good = VersionMarkers(rawValue: 2)
-    public static let failed = VersionMarkers(rawValue: 4)
+
+    /// From the names of the files in a version's dir. A version still `.staging` isn't ready, whatever else it holds.
+    public init(files: Set<String>) {
+        self = []
+        if files.contains(".ready") && !files.contains(".staging") { insert(.ready) }
+        if files.contains(".good") { insert(.good) }
+    }
+}
+
+/// `<app home>/failed`: the versions the app rolled back from, one tag per line. The updater never activates them again.
+public enum FailedVersions {
+    public static func parse(_ text: String) -> Set<String> {
+        Set(text.split(whereSeparator: \.isWhitespace).map(String.init))
+    }
+
+    /// The file's text with `tag` added once.
+    public static func adding(_ tag: String, to text: String) -> String {
+        if parse(text).contains(tag) { return text }
+        return text + (text.isEmpty || text.hasSuffix("\n") ? "" : "\n") + tag + "\n"
+    }
 }
 
 /// A version is on trial until it has `.good`.
 public enum UpdateTrial {
+    public static let crashLimit = 3
+    public static let timeLimit: TimeInterval = 10 * 60
+
+    /// Whether a version still on trial has had its chance: its backend exited `crashLimit` times since launch, or
+    /// `timeLimit` passed. A healthy version downloading a big model at startup neither crashes nor takes that long.
+    public static func isOver(crashes: Int, elapsed: TimeInterval) -> Bool {
+        crashes >= crashLimit || elapsed >= timeLimit
+    }
+
     /// The version to go back to if the running one is still on trial: `current` still points at it, it has no `.good`,
-    /// and `previous` is complete and never failed. The app asks at launch and again, with fresh reads, at the deadline.
+    /// and `previous` is complete and never failed. The app asks at launch and again, with fresh reads, once the trial
+    /// is over.
     public static func rollbackTarget(running: String, markers: VersionMarkers, current: String?, previous: String?,
-                                      previousMarkers: VersionMarkers) -> String? {
+                                      previousMarkers: VersionMarkers, failed: Set<String>) -> String? {
         guard current == running, !markers.contains(.good), let previous, previous != running,
-              previousMarkers.contains(.ready), !previousMarkers.contains(.failed) else { return nil }
+              previousMarkers.contains(.ready), !failed.contains(previous) else { return nil }
         return previous
     }
 }

@@ -145,6 +145,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         bridge.onControlMessage = { [weak self] data in self?.handleBackendMessage(data) }
+        bridge.onBackendExited = { UpdateWatchdog.backendExited() }
 
         hotkeys = HotkeyManager { [weak self] action, pressed in
             if pressed { self?.hotkeyPressed(action) } else { self?.hotkeyReleased(action) }

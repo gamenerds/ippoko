@@ -7,6 +7,8 @@ final class BridgeServer {
     let ctrlSockPath = IppokoRuntimeDir.file("ctrl.sock")
     var onControlMessage: ((Data) -> Void)?
     var onBackendConnected: ((Bool) -> Void)?
+    /// On the main thread, each time the backend exits on its own and is relaunched.
+    var onBackendExited: (() -> Void)?
 
     private var audioListenFD: Int32 = -1, ctrlListenFD: Int32 = -1
     private var audioClientFD: Int32 = -1, ctrlClientFD: Int32 = -1
@@ -197,6 +199,7 @@ final class BridgeServer {
     private func relaunchBackendSoon(_ why: String) {
         guard !stopped else { return }
         NSLog("[IppokoBridge] %@; relaunching in 2s...", why)
+        DispatchQueue.main.async { [weak self] in self?.onBackendExited?() }
         DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { self.launchBackend() }
     }
 

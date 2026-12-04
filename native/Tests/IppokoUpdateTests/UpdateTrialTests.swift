@@ -3,13 +3,13 @@ import XCTest
 
 final class UpdateTrialTests: XCTestCase {
     private func target(running: VersionMarkers = [.ready], current: String? = "v0.5.0", previous: String? = "v0.4.0",
-                        previousMarkers: VersionMarkers = [.ready, .good]) -> String? {
-        UpdateTrial.rollbackTarget(running: "v0.5.0", markers: running, current: current, previous: previous, previousMarkers: previousMarkers)
+                        previousMarkers: VersionMarkers = [.ready, .good], failed: Set<String> = []) -> String? {
+        UpdateTrial.rollbackTarget(running: "v0.5.0", markers: running, current: current, previous: previous,
+                                   previousMarkers: previousMarkers, failed: failed)
     }
 
     func testAVersionWithoutGoodRollsBackToACompletePrevious() {
         XCTAssertEqual(target(), "v0.4.0")
-        XCTAssertEqual(target(previousMarkers: [.ready]), "v0.4.0", "a previous version from before .good existed still counts")
     }
 
     func testAVersionThatCameOnlineStays() {
@@ -25,11 +25,35 @@ final class UpdateTrialTests: XCTestCase {
         XCTAssertNil(target(previous: nil))
         XCTAssertNil(target(previous: "v0.5.0"))
         XCTAssertNil(target(previousMarkers: []), "previous isn't complete")
-        XCTAssertNil(target(previousMarkers: [.ready, .failed]), "previous never started either")
+        XCTAssertNil(target(failed: ["v0.4.0"]), "previous never started either")
     }
 
     func testAFailedVersionStillCurrentAfterACrashRollsBackAgain() {
-        XCTAssertEqual(target(running: [.ready, .failed]), "v0.4.0")
+        XCTAssertEqual(target(failed: ["v0.5.0"]), "v0.4.0")
+    }
+
+    func testTheTrialEndsAfterThreeCrashesOrTenMinutes() {
+        XCTAssertFalse(UpdateTrial.isOver(crashes: 0, elapsed: 0))
+        XCTAssertFalse(UpdateTrial.isOver(crashes: 2, elapsed: 9 * 60 + 59), "a slow, healthy start keeps its trial")
+        XCTAssertTrue(UpdateTrial.isOver(crashes: 3, elapsed: 5), "a crash loop ends it in seconds")
+        XCTAssertTrue(UpdateTrial.isOver(crashes: 0, elapsed: 10 * 60), "so does a long silence")
+    }
+}
+
+final class VersionMarkersTests: XCTestCase {
+    func testAVersionStillStagingIsNeverReady() {
+        XCTAssertEqual(VersionMarkers(files: [".ready", ".good", "VERSION"]), [.ready, .good])
+        XCTAssertEqual(VersionMarkers(files: [".staging", ".ready"]), [], "a .ready that came with the source")
+        XCTAssertEqual(VersionMarkers(files: [".failed"]), [], "the failed list lives in the app home")
+    }
+}
+
+final class FailedVersionsTests: XCTestCase {
+    func testAddingKeepsEveryTagOnItsOwnLineOnce() {
+        XCTAssertEqual(FailedVersions.adding("v0.5.0", to: ""), "v0.5.0\n")
+        XCTAssertEqual(FailedVersions.adding("v0.6.0", to: "v0.5.0"), "v0.5.0\nv0.6.0\n")
+        XCTAssertEqual(FailedVersions.adding("v0.5.0", to: "v0.4.0\nv0.5.0\n"), "v0.4.0\nv0.5.0\n")
+        XCTAssertEqual(FailedVersions.parse("v0.4.0\n\nv0.5.0\n"), ["v0.4.0", "v0.5.0"])
     }
 }
 
