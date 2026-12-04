@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -10,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import ippoko.native_host as native_host_mod
+import ippoko.updater as updater_mod
 from helpers import wait_for
 from ippoko.config import load_config
 from ippoko.native_host import NativeHost
@@ -27,10 +30,16 @@ class FakeTools:
     root: Path
     fail_live_sync: bool = False
     fail_build: bool = False
+    before: dict[str, Callable[[], None]] = field(default_factory=dict)
+    """`before[step]` runs right before a step of the live install (`git merge`, `uv sync`) or of the build."""
     builds: list[str] = field(default_factory=list)
     syncs: list[Path] = field(default_factory=list)
 
     def __call__(self, args: list[str], cwd: Path, env: dict[str, str]) -> str:
+        step = "build_app.sh" if args[0] == "/bin/zsh" else f"{Path(args[0]).name} {args[1]}"
+        if hook := self.before.get(step):
+            if step == "build_app.sh" or cwd == self.root:
+                hook()
         if args[0] == "/bin/zsh" and args[1].endswith("native/build_app.sh"):
             assert Path(args[1]).is_relative_to(cwd), "the update builds from its staged source"
             if self.fail_build:
@@ -217,6 +226,23 @@ def test_an_unreachable_feed_fails_quietly_unless_the_user_asked(checkout: Check
     status = checkout.updater.check(by_user=by_user)
     assert status.message == "Update failed: couldn't load the list of releases. Still on v0.4.0."
     assert checkout.banners == (["couldn't load the list of releases. Still on v0.4.0."] if by_user else [])
+
+
+def test_a_dropped_connection_fails_the_check(checkout: Checkout, monkeypatch: pytest.MonkeyPatch) -> None:
+    def drop(*_args: object, **_kwargs: object) -> None:
+        raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+    monkeypatch.setattr(updater_mod.urllib.request, "urlopen", drop)
+    status = checkout.updater.check(by_user=True)
+    assert status.message == "Update failed: couldn't load the list of releases. Still on v0.4.0."
+    assert checkout.banners == ["couldn't load the list of releases. Still on v0.4.0."]
+
+
+def test_an_unexpected_error_fails_the_check_instead_of_escaping(checkout: Checkout, caplog: pytest.LogCaptureFixture) -> None:
+    checkout.tools.before["build_app.sh"] = lambda: [][0]
+    status = checkout.updater.check()
+    assert status.message == "Update failed: something unexpected went wrong. Still on v0.4.0."
+    assert "IndexError" in caplog.text, "the log keeps the traceback"
 
 
 def test_a_failed_command_is_one_line_for_the_user_and_in_full_for_the_log(checkout: Checkout) -> None:

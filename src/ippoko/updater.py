@@ -8,6 +8,7 @@ over native/Ippoko.app. The bundle is signed with the same local identity, so ma
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -17,7 +18,6 @@ import shutil
 import subprocess
 import tarfile
 import threading
-import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -108,7 +108,7 @@ def fetch_releases(url: str) -> list[Release]:
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return parse_releases(json.load(resp))
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         raise UpdateError("couldn't load the list of releases", f"{url}: {exc}") from exc
 
 
@@ -156,8 +156,12 @@ class Updater:
 
     def _fail(self, exc: Exception, *, by_user: bool) -> UpdateStatus:
         """Failures of automatic checks show only in the menu and retry on schedule; one the user started also notifies."""
-        reason = str(exc).rstrip(".")
-        log.warning("Update failed: %s\n%s", reason, getattr(exc, "detail", ""))
+        if isinstance(exc, (UpdateError, OSError, tarfile.TarError)):
+            reason = str(exc).rstrip(".")
+            log.warning("Update failed: %s\n%s", reason, getattr(exc, "detail", ""))
+        else:
+            reason = "something unexpected went wrong"
+            log.error("Update failed unexpectedly", exc_info=exc)
         still = f"Still on {self._current_version()}."
         status = self._set(Phase.FAILED, message=f"Update failed: {reason}. {still}")
         if by_user:
@@ -224,21 +228,15 @@ class Updater:
             self._set(Phase.CHECKING)
             try:
                 found = self._assess()
-            except UpdateError as exc:
+                self._set(found.phase, latest=found.latest, message=found.message)
+                if not (download and found.phase == Phase.AVAILABLE and found.latest):
+                    return self.status
+                self._set(Phase.DOWNLOADING, latest=found.latest)
+                self._stage(found.latest.version)
+            except Exception as exc:
                 return self._fail(exc, by_user=by_user)
-            self._set(found.phase, latest=found.latest, message=found.message)
-            if download and found.phase == Phase.AVAILABLE and found.latest:
-                return self._download(found.latest, by_user=by_user)
-            return self.status
-
-    def _download(self, release: Release, *, by_user: bool) -> UpdateStatus:
-        self._set(Phase.DOWNLOADING, latest=release)
-        try:
-            self._stage(release.version)
-        except (UpdateError, OSError, tarfile.TarError) as exc:
-            return self._fail(exc, by_user=by_user)
-        log.info("Update %s is ready to install", release.version)
-        return self._set(Phase.READY)
+            log.info("Update %s is ready to install", found.latest.version)
+            return self._set(Phase.READY)
 
     def _stage(self, tag: str) -> None:
         """Called only when `tag` has no ready.json, so whatever is in its dir is a crashed attempt: start over."""
