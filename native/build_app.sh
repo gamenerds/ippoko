@@ -1,21 +1,30 @@
 #!/bin/zsh
 set -euo pipefail
 
+# Usage: build_app.sh [OUTPUT.app]   (default: native/Ippoko.app)
+# The bundle is built and signed beside the output, then renamed over it: launchd refuses to spawn a bundle that is
+# rewritten in place (OS_REASON_CODESIGNING), and a running copy keeps its own files until it exits.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_BUNDLE="$SCRIPT_DIR/Ippoko.app"
+TARGET="${1:-$SCRIPT_DIR/Ippoko.app}"
+[[ "$TARGET" = /* ]] || TARGET="$PWD/$TARGET"
+mkdir -p "$(dirname "$TARGET")"
+APP_BUNDLE="$(mktemp -d "$(dirname "$TARGET")/.Ippoko-build.XXXXXX")/Ippoko.app"
+trap 'rm -rf "$(dirname "$APP_BUNDLE")"' EXIT
 CONTENTS="$APP_BUNDLE/Contents"
+# The release tag is the version (an update builds from a `git archive` with no .git, so it passes IPPOKO_VERSION).
+VERSION="${IPPOKO_VERSION:-$(git -C "$SCRIPT_DIR" describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || echo v0.0.0)}"
+VERSION="${VERSION#v}"
 
-echo "Building IppokoApp (release, arm64)..."
+echo "Building IppokoApp $VERSION (release, arm64)..."
 cd "$SCRIPT_DIR"
 swift build -c release
-rm -rf "$APP_BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp "$(swift build -c release --show-bin-path)/IppokoApp" "$CONTENTS/MacOS/IppokoApp"
 [[ -f Resources/AppIcon.icns ]] || swift make_icon.swift
 cp Resources/AppIcon.icns "$CONTENTS/Resources/AppIcon.icns"
 cp -R Resources/Avatars "$CONTENTS/Resources/Avatars"
 
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -23,8 +32,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>Ippoko</string>
     <key>CFBundleDisplayName</key><string>Ippoko</string>
     <key>CFBundleIdentifier</key><string>com.ippoko.assistant.app</string>
-    <key>CFBundleVersion</key><string>0.3.0</string>
-    <key>CFBundleShortVersionString</key><string>0.3.0</string>
+    <key>CFBundleVersion</key><string>$VERSION</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleExecutable</key><string>IppokoApp</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
@@ -88,4 +97,6 @@ else
     codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
 
-echo "Built native macOS app bundle: $APP_BUNDLE"
+if [[ -e "$TARGET" ]]; then mv "$TARGET" "$(dirname "$APP_BUNDLE")/Ippoko.old.app"; fi
+mv "$APP_BUNDLE" "$TARGET"
+echo "Built native macOS app bundle: $TARGET"

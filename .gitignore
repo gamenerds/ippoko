@@ -67,6 +67,7 @@ data/*
 
 # Native Swift app build artifacts
 native/Ippoko.app/
+native/.Ippoko-build.*/
 native/.build/
 native/.swiftpm/
 native/Resources/AppIcon.iconset/
