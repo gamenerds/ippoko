@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 
 import ippoko.cli as cli
+import ippoko.config as config_mod
 from ippoko.config import load_config
-from ippoko.updater import APP_HOME_ENV, CURRENT, AppHome
+from ippoko.updater import APP_HOME_ENV, CURRENT, FEED_ENV, AppHome
 
 APP_EXE = Path("native") / "Ippoko.app" / "Contents" / "MacOS" / "IppokoApp"
 
@@ -49,6 +50,7 @@ def test_native_service_runs_the_installed_copy_with_the_clone_as_data_home(serv
     assert agent["EnvironmentVariables"][APP_HOME_ENV] == str(home.path)
     assert home.linked(CURRENT) == "v0.4.0"
     assert (clone / "config.toml").exists(), "config stays in the data home"
+    assert (home.path / "data-home").read_text() == str(clone)
     assert [args[0] for args in service["launchctl"]] == ["bootout", "bootstrap"]
 
 
@@ -69,3 +71,36 @@ def test_native_service_refuses_a_version_the_app_rolled_back_from(service: dict
     assert install("--native") == 1
     assert not service["plist"].exists() and service["launchctl"] == []
     assert service["home"].linked(CURRENT) is None
+
+
+def ready_version(home: AppHome, tag: str) -> Path:
+    root = home.version(tag)
+    root.mkdir(parents=True)
+    (root / "VERSION").write_text(f"{tag}\n")
+    (root / ".ready").touch()
+    return root
+
+
+def test_update_run_from_the_clone_acts_on_the_installed_copy(service: dict, tmp_path: Path,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    home = service["home"]
+    ready_version(home, "v0.4.0")
+    home.switch_to("v0.4.0")
+    ready_version(home, "v0.5.0")
+    feed = tmp_path / "releases.json"
+    feed.write_text('[{"tag_name": "v0.5.0", "published_at": "2026-12-01T10:00:00Z"}]')
+    monkeypatch.setenv(FEED_ENV, feed.as_uri())
+
+    flags = argparse.Namespace(download=False, install=True, rollback=False, notes=False)
+    assert cli._cmd_update(load_config(None), flags) == 0
+    assert (home.linked(CURRENT), home.linked("previous")) == ("v0.5.0", "v0.4.0")
+
+
+def test_an_installed_copy_run_by_hand_keeps_its_data_in_the_data_home(service: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, clone = service["home"], service["clone"]
+    ready_version(home, "v0.4.0")
+    assert install("--native") is None
+
+    monkeypatch.delenv("IPPOKO_HOME")
+    monkeypatch.setattr(config_mod, "CODE_ROOT", home.path / CURRENT)
+    assert load_config(None).root_dir == clone

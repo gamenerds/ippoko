@@ -15,14 +15,18 @@ from pathlib import Path
 from typing import Any
 
 from ippoko import CODE_ROOT
+from ippoko.updater import AppHome, app_home
 
 log = logging.getLogger("ippoko.settings")
 
 
 def _default_root() -> Path:
-    """The data home (config.toml, data/, models/): IPPOKO_HOME, else the code's own checkout."""
-    env_root = os.environ.get("IPPOKO_HOME")
-    return Path(env_root).expanduser().resolve() if env_root else CODE_ROOT
+    """The data home (config.toml, data/, models/): IPPOKO_HOME, else the one an installed copy was installed from,
+    else the code's own checkout."""
+    if env_root := os.environ.get("IPPOKO_HOME"):
+        return Path(env_root).expanduser().resolve()
+    home = AppHome(app_home())
+    return home.data_home() if home.holds(CODE_ROOT) else CODE_ROOT
 
 
 DEFAULT_VOICE_PRESET = "playful"

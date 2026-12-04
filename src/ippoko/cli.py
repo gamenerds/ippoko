@@ -28,7 +28,7 @@ from ippoko.router import route_utterance
 from ippoko.scheduler import ProactiveScheduler, restore_wake_volume
 from ippoko.t3_client import PERSONALITY_PROMPTS, T3CodeClient
 from ippoko.tts import VOICE_PRESETS, SpeechSynthesizer, resolve_voice_settings
-from ippoko.updater import APP_HOME_ENV, CURRENT, Phase, UpdateError, Updater, UpdateStatus
+from ippoko.updater import APP_HOME_ENV, CURRENT, Phase, UpdateError, Updater, UpdateStatus, app_home
 from ippoko.voice_settings import MODES, apply_setting, parse_settings, switch_model
 from ippoko.watcher import ThreadWatcher
 
@@ -407,7 +407,8 @@ def _print_update_status(s: UpdateStatus) -> None:
 
 
 def _cmd_update(config: IppokoConfig, args: argparse.Namespace) -> int | None:
-    updater = Updater(on_change=_print_update_status)
+    installed = app_home() / CURRENT
+    updater = Updater(installed.resolve() if installed.exists() else CODE_ROOT, on_change=_print_update_status)
     if args.rollback:
         if moved := updater.rollback():
             console.print(f"Rolled back {moved[0]} → {moved[1]}. Restart Ippoko to run it.", markup=False)
@@ -553,7 +554,7 @@ def _cmd_service(config: IppokoConfig, args: argparse.Namespace) -> int | None:
         updater = Updater()
         console.print(f"[yellow]Installing Ippoko into {updater.home.path} (the first time builds it)...[/yellow]")
         try:
-            tag = updater.bootstrap(CODE_ROOT)
+            tag = updater.bootstrap(CODE_ROOT, config.root_dir)
         except UpdateError as exc:
             console.print(f"[red]Install failed: {exc}[/red]\n{exc.detail}", highlight=False)
             return 1

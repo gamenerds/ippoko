@@ -206,6 +206,13 @@ class AppHome:
         except OSError:
             return None
 
+    def data_home(self) -> Path:
+        """The user's data home that installed this copy, else the clone the app looks for by default."""
+        try:
+            return Path((self.path / DATA_HOME).read_text().strip())
+        except OSError:
+            return Path.home() / "code" / "ippoko"
+
     def holds(self, code_root: Path) -> bool:
         """Whether `code_root` is one of these versions, i.e. an install that updates itself."""
         return code_root.resolve().parent == self.versions.resolve()
@@ -405,12 +412,15 @@ class Updater:
             log.info("Rolled back to %s (was %s)", back, now)
             return now or "", back
 
-    def bootstrap(self, clone: Path) -> str:
+    def bootstrap(self, clone: Path, data_home: Path) -> str:
         """Make `current` an install of `clone`'s HEAD for the LaunchAgent to run. A ready version is reused, and a
         newer `current` (an update since) is kept. A version the app rolled back from is never made current again.
         Returns the tag `current` points at."""
         tag = release_tag(clone)
         with self.home.lock(wait=True):
+            tmp = self.home.path / f"{DATA_HOME}.tmp"
+            tmp.write_text(str(data_home))
+            tmp.replace(self.home.path / DATA_HOME)
             now = self.home.linked(CURRENT)
             if now and self.home.is_ready(now) and not self.home.has_failed(now) and version_key(now) >= version_key(tag):
                 return now

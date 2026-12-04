@@ -456,20 +456,20 @@ def clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_bootstrap_installs_the_clones_head_and_reuses_it(clone: Path, install: Install, tmp_path: Path) -> None:
     home = AppHome(tmp_path / "fresh home")
     updater = Updater(clone, home, run=install.tools)
-    assert updater.bootstrap(clone) == "v0.4.0"
+    assert updater.bootstrap(clone, clone) == "v0.4.0"
     assert home.linked(CURRENT) == "v0.4.0" and home.is_ready("v0.4.0")
     assert (home.version("v0.4.0") / "native" / "build_app.sh").read_text() == "exit 1\n", "the committed tree only"
     assert not (home.version("v0.4.0") / "config.toml").exists()
     assert git(clone, "status", "--porcelain") == "M native/build_app.sh"
 
-    assert updater.bootstrap(clone) == "v0.4.0"
+    assert updater.bootstrap(clone, clone) == "v0.4.0"
     assert install.tools.builds == ["v0.4.0"]
 
 
 def test_bootstrap_never_moves_current_back_to_an_older_clone(clone: Path, install: Install) -> None:
     make_version(install.home, "v0.5.0")
     install.home.switch_to("v0.5.0")
-    assert Updater(clone, install.home, run=install.tools).bootstrap(clone) == "v0.5.0"
+    assert Updater(clone, install.home, run=install.tools).bootstrap(clone, clone) == "v0.5.0"
     assert install.current() == "v0.5.0" and install.tools.builds == []
 
 
@@ -480,7 +480,7 @@ def test_bootstrap_never_reactivates_a_version_that_failed(clone: Path, tmp_path
     (make_version(home, "v0.4.0") / ".failed").touch()
 
     with pytest.raises(UpdateError, match="v0.4.0 didn't start on this Mac before"):
-        Updater(clone, home, run=install.tools).bootstrap(clone)
+        Updater(clone, home, run=install.tools).bootstrap(clone, clone)
     assert home.linked(CURRENT) == "v0.3.0" and install.tools.builds == []
 
 
