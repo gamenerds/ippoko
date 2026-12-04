@@ -186,6 +186,17 @@ def test_a_stage_cut_short_is_wiped_and_built_again(install: Install) -> None:
     assert install.tools.syncs == [staged, staged]
 
 
+def test_markers_in_the_release_source_never_count(install: Install, tmp_path: Path) -> None:
+    source_tarball(tmp_path / "v0.5.0.tar.gz", V050_FILES | {".ready": "", ".good": "", ".failed": "", ".inuse": ""})
+    install.tools.fail_build = True
+    assert install.updater.check().phase == Phase.FAILED
+    assert not [m for m in (".ready", ".good", ".failed", ".inuse") if (install.home.version("v0.5.0") / m).exists()]
+
+    install.tools.fail_build = False
+    assert install.updater.check().phase == Phase.READY
+    assert install.tools.builds == ["v0.5.0"], "the next check builds it again"
+
+
 def test_up_to_date_on_the_latest_release(install: Install) -> None:
     updater = Updater(make_version(install.home, "v0.5.0"), install.home, run=install.tools)
     assert updater.check().phase == Phase.UP_TO_DATE

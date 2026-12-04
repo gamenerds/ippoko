@@ -6,6 +6,10 @@ symlink to the version the LaunchAgent runs and `previous` to the one before it.
 beside the running one; "Restart to Update" repoints `current` with one rename and relaunches. Every app bundle is
 signed with the same local identity, so macOS privacy grants carry over. Code running from anywhere else, such as a git
 clone, is a development checkout and updates with git. The user's data (IPPOKO_HOME) never moves.
+
+A version is on trial until its daemon first comes online and writes `.good`. The app rolls back from a version still on
+trial 90 seconds after launch and marks it `.failed`, which nothing activates again. While the app runs from a version it
+holds a shared lock on that version's `.inuse`, so cleanup never deletes it.
 """
 
 from __future__ import annotations
@@ -38,8 +42,14 @@ APP_HOME_ENV = "IPPOKO_APP_HOME"
 FIRST_CHECK_DELAY_SEC = 60.0
 CHECK_INTERVAL_SEC = 6 * 3600.0
 CURRENT, PREVIOUS, READY = "current", "previous", ".ready"
+GOOD = ".good"
+"""Written by the daemon into its version once it is fully online, which ends that version's trial."""
 FAILED = ".failed"
-"""Written by the app into a version whose backend never started, after it rolled back from it."""
+"""Written by the app into a version whose backend never came online, when it rolls back from it."""
+INUSE = ".inuse"
+"""Share-locked by the app running from that version (native/Sources/IppokoApp/Install.swift)."""
+DATA_HOME = "data-home"
+"""In the app home: the user's data home, for running an installed copy by hand without IPPOKO_HOME."""
 _TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 _GITHUB_REPO = re.compile(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$")
 DEV_CHECKOUT = "Development checkout. Update with git."
@@ -181,6 +191,13 @@ class AppHome:
 
     def is_ready(self, tag: str) -> bool:
         return (self.version(tag) / READY).exists()
+
+    def has_failed(self, tag: str) -> bool:
+        return (self.version(tag) / FAILED).exists()
+
+    def failed(self) -> list[str]:
+        """The versions the app rolled back from."""
+        return sorted((p.parent.name for p in self.versions.glob(f"*/{FAILED}")), key=version_key)
 
     def linked(self, link: str) -> str | None:
         """The tag `current` or `previous` points at."""
@@ -325,6 +342,8 @@ class Updater:
             shutil.rmtree(dest)
         dest.mkdir(parents=True)
         source(dest)
+        for marker in (READY, GOOD, FAILED, INUSE):
+            (dest / marker).unlink(missing_ok=True)
         self._run([_uv(), "sync", "--frozen"], dest, {"UV_PROJECT_ENVIRONMENT": str(dest / ".venv")})
         app = dest / "native" / "Ippoko.app"
         self._run(["/bin/zsh", str(dest / "native" / "build_app.sh"), str(app)], dest, {"IPPOKO_VERSION": tag})
