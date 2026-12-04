@@ -336,6 +336,9 @@ class Updater:
     def _swap_bundle(self, tag: str) -> None:
         stage, live = self.updates_dir / tag, self.root / "native" / "Ippoko.app"
         staged, old = stage / "Ippoko.app", stage / "Ippoko.old.app"
+        # The sources were just checked out, so they are newer than the binary; mark the bundle as built from them so
+        # the relaunch doesn't rebuild it. Done first, so nothing can fail once the bundle is swapped.
+        os.utime(staged / "Contents" / "MacOS" / "IppokoApp")
         if live.exists():
             live.rename(old)
         try:
@@ -344,9 +347,6 @@ class Updater:
             if old.exists():
                 old.rename(live)
             raise
-        # The sources were just checked out, so they are newer than the binary; mark the bundle as built from them so
-        # the relaunch doesn't rebuild it.
-        os.utime(live / "Contents" / "MacOS" / "IppokoApp")
 
     def run_forever(self, stop: threading.Event) -> None:
         """Automatic checks: the first shortly after launch, then every few hours, until `stop` is set."""

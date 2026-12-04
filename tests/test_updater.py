@@ -249,6 +249,18 @@ def test_a_release_tag_moved_after_the_download_is_downloaded_again(checkout: Ch
     assert git(root, "rev-parse", "HEAD") == git(seed, "rev-parse", "v0.5.0")
 
 
+def test_a_failure_to_date_the_new_bundle_leaves_the_old_install_whole(checkout: Checkout, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout.updater.check()
+
+    def refuse(*_args: object) -> None:
+        raise PermissionError("Operation not permitted")
+
+    monkeypatch.setattr(updater_mod.os, "utime", refuse)
+    assert checkout.updater.install() is None
+    assert git(checkout.root, "describe", "--tags") == "v0.4.0"
+    assert checkout.bundle() == "built v0.4.0"
+
+
 def test_install_refused_by_a_since_edited_checkout_is_a_failure_too(checkout: Checkout) -> None:
     checkout.updater.check()
     (checkout.root / "VERSION").write_text("edited")
