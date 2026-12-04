@@ -1,12 +1,11 @@
 import Darwin
 import Foundation
+import IppokoUpdateCore
 
 /// Where Ippoko's code and the user's data live. The code root holds the Python package, its .venv and native/. In an
 /// installed copy it is `<app home>/versions/<tag>`, and the updater switches versions by repointing
 /// `<app home>/current`. The data home (config.toml, data/, models/) is the user's clone and never moves.
 enum IppokoPaths {
-    /// In `versions/<tag>/` when that version's backend never started (src/ippoko/updater.py reads it too).
-    static let failedMarker = ".failed"
     static let appHome = ProcessInfo.processInfo.environment["IPPOKO_APP_HOME"]?.nonEmpty
         ?? NSHomeDirectory() + "/Library/Application Support/Ippoko"
 
@@ -52,44 +51,62 @@ enum IppokoPaths {
         if fd >= 0 { flock(fd, LOCK_SH) }
     }
 
-    /// Points `current` back at `versions/<tag>` with one rename, holding the updater's lock. False when that version
-    /// isn't complete or the switch failed.
-    static func switchCurrent(to tag: String) -> Bool {
-        guard FileManager.default.fileExists(atPath: "\(appHome)/versions/\(tag)/.ready") else { return false }
-        let fd = open(appHome + "/.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        flock(fd, LOCK_EX)
-        let tmp = appHome + "/current.tmp"
-        unlink(tmp)
-        return symlink("versions/" + tag, tmp) == 0 && rename(tmp, appHome + "/current") == 0
+    /// The tag `current` or `previous` points at.
+    static func linked(_ link: String) -> String? {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: "\(appHome)/\(link)")).map { ($0 as NSString).lastPathComponent }
+    }
+
+    static func markers(_ tag: String) -> VersionMarkers {
+        let dir = "\(appHome)/versions/\(tag)/"
+        let files: [(String, VersionMarkers)] = [(".ready", .ready), (".good", .good), (".failed", .failed)]
+        return VersionMarkers(files.filter { FileManager.default.fileExists(atPath: dir + $0.0) }.map(\.1))
     }
 }
 
-/// A broken Python can't roll itself back, so after a relaunch into an update the app gives the new version's backend
-/// 90 seconds to connect. If it never does, `current` goes back to the version the update came from and the app
+/// A broken Python can't roll itself back. A version is on trial until its daemon comes fully online and writes `.good`.
+/// If it still hasn't 90 seconds after launch, the app marks it `.failed`, points `current` back at `previous` and
 /// relaunches into it.
 enum UpdateWatchdog {
     static let deadline: TimeInterval = 90
 
-    static func arm(updatedFrom tag: String, backendConnected: @escaping () -> Bool, relaunch: @escaping () -> Void) {
-        guard let failed = IppokoPaths.installedTag else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + deadline) {
-            guard !backendConnected() else { return }
-            NSLog("[IppokoApp] %@ never connected its Python backend; rolling back to %@", failed, tag)
-            DispatchQueue.global(qos: .userInitiated).async {
-                let switched = IppokoPaths.switchCurrent(to: tag)
-                DispatchQueue.main.async {
-                    guard switched else { return NSLog("[IppokoApp] Rolling back to %@ failed", tag) }
-                    // The updater skips a version marked so, instead of offering "Restart to Update" for it again.
-                    FileManager.default.createFile(atPath: "\(IppokoPaths.appHome)/versions/\(failed)/\(IppokoPaths.failedMarker)", contents: nil)
-                    notify(title: "Ippoko — Update Failed", body: "\(failed) didn't start, so Ippoko went back to \(tag).")
-                    relaunch()
-                }
+    static func armIfOnTrial(relaunch: @escaping () -> Void) {
+        guard let running = IppokoPaths.installedTag, rollbackTarget(from: running) != nil else { return }
+        NSLog("[IppokoApp] %@ is on trial until its brain comes online", running)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + deadline) {
+            guard let back = rollBack(from: running) else { return }
+            DispatchQueue.main.async {
+                notify(title: "Ippoko — Update Failed", body: "\(running) didn't start, so Ippoko went back to \(back).")
+                relaunch()
             }
         }
     }
 
+    private static func rollbackTarget(from running: String) -> String? {
+        let previous = IppokoPaths.linked("previous")
+        return UpdateTrial.rollbackTarget(running: running, markers: IppokoPaths.markers(running), current: IppokoPaths.linked("current"),
+                                          previous: previous, previousMarkers: previous.map(IppokoPaths.markers) ?? [])
+    }
+
+    /// Decides again under the updater's lock, so an install, rollback or `.good` since launch wins. Returns the version
+    /// `current` now points at, or nil when it did nothing.
+    private static func rollBack(from running: String) -> String? {
+        let home = IppokoPaths.appHome
+        let fd = open(home + "/.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        flock(fd, LOCK_EX)
+        guard let back = rollbackTarget(from: running) else { return nil }
+        NSLog("[IppokoApp] %@ never brought its brain online; rolling back to %@", running, back)
+        // The updater skips a version marked so, instead of offering "Restart to Update" for it again.
+        FileManager.default.createFile(atPath: "\(home)/versions/\(running)/.failed", contents: nil)
+        let tmp = home + "/current.tmp"
+        unlink(tmp)
+        guard symlink("versions/" + back, tmp) == 0, rename(tmp, home + "/current") == 0 else {
+            NSLog("[IppokoApp] Rolling back to %@ failed: %s", back, strerror(errno))
+            return nil
+        }
+        return back
+    }
     /// The same banner the Python side posts for a failed update.
     private static func notify(title: String, body: String) {
         func quoted(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
