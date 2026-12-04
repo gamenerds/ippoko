@@ -83,6 +83,7 @@ struct MenuBarView: View, AppControls {
             }
             Divider()
             VStack(spacing: 8) {
+                UpdateFooter(state: state, app: app)
                 HStack(spacing: 8) {
                     Button("I'm Awake") { app.send("confirm_awake") }
                     Button("Goals") { app.openFile("data/goals.md") }

@@ -105,6 +105,8 @@ final class AppState: ObservableObject {
     @Published var audioLevel: Float = 0
     @Published var backendConnected = false
     @Published var restarting = false
+    @Published var update = UpdateInfo()
+    @Published var releases = ReleaseList()
     @Published var showFloatingOrb = AppState.stored("showFloatingOrb", true) { didSet { Self.persist(showFloatingOrb, "showFloatingOrb") } }
     @Published var showAvatar = AppState.stored("showAvatar", true) { didSet { Self.persist(showAvatar, "showAvatar") } }
     /// The worn `AvatarCatalog.Look`, as its key.

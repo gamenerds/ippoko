@@ -21,6 +21,9 @@ private struct BackendMessage: Decodable {
     var wake: Wake?
     var usage: UsageCounts?
     var text, emoji: String?
+    var update: UpdateInfo?
+    var items: [ReleaseNote]?
+    var current, error, from: String?
 
     static let decoder: JSONDecoder = {
         let d = JSONDecoder()
@@ -61,6 +64,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         return NSHomeDirectory() + "/code/ippoko"
     }
     private(set) var settingsWindow: SettingsWindowController!
+    private var whatsNewWindow: WhatsNewWindowController!
     private(set) var bridge: BridgeServer!
     private var hotkeys: HotkeyManager?
     private var statusItem: NSStatusItem!
@@ -99,6 +103,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         updateStatusBarButton()
         observeSessionChangesForStatusItem()
         settingsWindow = SettingsWindowController(app: self)
+        whatsNewWindow = WhatsNewWindowController(app: self)
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
@@ -150,6 +155,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             if connected {
                 self.sendAudioStatus(self.audioEngine.status)
                 self.send("set_listening", ["enabled": self.appState.listeningEnabled])
+                if self.whatsNewWindow.isVisible { self.send("get_releases") }
             } else {
                 self.appState.daemonState = "starting"
                 self.appState.stateDetail = "Reconnecting to MLX brain..."
@@ -177,6 +183,9 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(true, forKey: "onboardingShown.v1")
         if AppRelauncher.handoff?.openSettings == true || firstLaunch {
             DispatchQueue.main.asyncAfter(deadline: .now() + (firstLaunch ? 1.0 : 0.5)) { [weak self] in self?.openSettings() }
+        }
+        if let from = AppRelauncher.handoff?.updatedFrom {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.openWhatsNew(updatedFrom: from) }
         }
     }
 
@@ -309,6 +318,11 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     func openSettings() {
         popover.performClose(nil)
         settingsWindow.show()
+    }
+
+    func openWhatsNew(updatedFrom: String? = nil) {
+        popover.performClose(nil)
+        whatsNewWindow.show(updatedFrom: updatedFrom)
     }
 
     func selectMic(_ uid: String) {
@@ -500,6 +514,15 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             assign([(msg.muted, \.muted), (msg.musicComments, \.musicComments), (w?.enabled, \.wakeEnabled),
                     (s.pttHeld ? nil : msg.listening, \.listeningEnabled)])
             if let usage = msg.usage { s.usage = usage }
+            if let update = msg.update { s.update = update }
+        case "releases":
+            s.releases.items = msg.items ?? []
+            s.releases.current = msg.current ?? ""
+            s.releases.error = msg.error ?? ""
+            s.releases.loaded = true
+        case "restart_for_update":
+            AppRelauncher.updatedFrom = msg.from
+            restartApp()
         default: break
         }
     }
@@ -561,11 +584,14 @@ enum AppRelauncher {
     static var handoffPath: String { IppokoRuntimeDir.file("handoff.json") }
     private(set) static var isRelaunching = false
     private(set) static var handoffStarted = false
+    /// Set when the relaunch finishes an update, so the new copy opens What's New.
+    static var updatedFrom: String?
 
     struct Handoff: Codable {
         var backendPid: pid_t = 0
         var openSettings: Bool
         var relaunchedAt: Double
+        var updatedFrom: String?
     }
 
     static let handoff: Handoff? = {
@@ -634,7 +660,8 @@ enum AppRelauncher {
     private static func startFreshProcess() {
         NSLog("[IppokoApp] Relaunching as a fresh process")
         UserDefaults.standard.synchronize()
-        let handoff = Handoff(openSettings: app?.settingsWindow?.isVisible ?? false, relaunchedAt: Date().timeIntervalSince1970)
+        let handoff = Handoff(openSettings: app?.settingsWindow?.isVisible ?? false, relaunchedAt: Date().timeIntervalSince1970,
+                              updatedFrom: updatedFrom)
         if let data = try? JSONEncoder().encode(handoff),
            FileManager.default.createFile(atPath: handoffPath + ".tmp", contents: data, attributes: [.posixPermissions: 0o600]) {
             rename(handoffPath + ".tmp", handoffPath)
@@ -732,6 +759,7 @@ func renderUISnapshots(to dir: String) {
         $0.localModelDownload = LocalModelDownload(id: $0.localModels[2].id, sizeBytes: 4_210_000_000, totalBytes: 13_300_000_000)
         $0.localModelId = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
         $0.micOptions = CoreAudioHelper.physicalInputs()
+        $0.update = UpdateInfo(phase: "ready", current: "v0.4.0", latest: "v0.5.0")
     }
     let speaking = state(name: "Mika", daemon: "speaking") {
         $0.emoji = "😏"
@@ -740,6 +768,14 @@ func renderUISnapshots(to dir: String) {
     let standby = state(name: "Mika", mode: "wake_word", daemon: "listening", live: "wake_word") {
         $0.stateDetail = "Standby — say 'Mika' to talk"
         $0.backendConnected = true
+        $0.update = UpdateInfo(phase: "unsupported", current: "v0.4.0", message: "Development checkout. Update with git.")
+    }
+    let updated = state(daemon: "listening") {
+        $0.releases = ReleaseList(items: [
+            ReleaseNote(version: "v0.5.0", date: "2026-12-04", notesMd: "### New\n- Restart to update from the menu\n- Show **What's New** after an update\n\n### Fixed\n- Keep the mic permission across updates"),
+            ReleaseNote(version: "v0.4.1", date: "2026-12-01", notesMd: "### Faster\n- Speak a reply from its first finished sentence"),
+            ReleaseNote(version: "v0.4.0", date: "2026-11-20", notesMd: "### New\n- Avatar, Smart Turn and configurable local models"),
+        ], current: "v0.5.0", updatedFrom: "v0.4.0", loaded: true)
     }
     let alwaysOn = state(name: "Mika", daemon: "listening", live: "always_on")
     func render(_ name: String, _ view: some View) {
@@ -764,6 +800,7 @@ func renderUISnapshots(to dir: String) {
     render("orb_standby", FloatingOrbView(state: standby, onTap: {}))
     render("orb_always_on", FloatingOrbView(state: alwaysOn, onTap: {}))
     render("menu_standby", MenuBarView(state: standby, hotkeys: hk, app: app))
+    render("whats_new", WhatsNewView(state: updated).frame(width: 480))
 }
 
 if CommandLine.arguments.contains("--audio-worker") {
