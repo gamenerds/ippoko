@@ -45,14 +45,15 @@ class WakeEvent:
 
 
 class WakeLog:
-    def __init__(self, path: Path, *, keep: int = 300, context: Callable[[], dict] = dict) -> None:
-        self.path, self.keep, self.context = path, keep, context
+    def __init__(self, path: Path, *, keep: int = 300, context: Callable[[], dict] = dict,
+                 clean: Callable[[str], str] = str) -> None:
+        self.path, self.keep, self.context, self.clean = path, keep, context, clean
 
     def record(self, **fields: object) -> None:
         entry = {"ts": datetime.now().isoformat(timespec="seconds"), **self.context(), **fields}
         try:
             lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.exists() else []
-            lines = [*lines, json.dumps(entry, ensure_ascii=False)][-self.keep :]
+            lines = [*lines, self.clean(json.dumps(entry, ensure_ascii=False))][-self.keep :]
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         except OSError as exc:
@@ -163,7 +164,7 @@ class HybridWakeDetector:
             return None
         name = self.assistant_name
         speech_sec = audio.size / SAMPLE_RATE
-        # Unprompted FIRST: initial_prompt can eat a leading "Hey Mika" as already said, and plain chatter or
+        # Unprompted FIRST: initial_prompt can eat a leading "Hey Dopa" as already said, and plain chatter or
         # silence then never pays for a second pass.
         plain = self.whisper.transcribe(audio)
         if not plain:

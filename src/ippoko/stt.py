@@ -196,7 +196,7 @@ def _segment_ok(seg: Mapping[str, object]) -> bool:
     }
     if not text or not all(math.isfinite(v) for v in stats.values()):
         return False
-    # Short proper nouns ("Mika", "Hey Mika") score low unprompted; allow -1.45 when speech is clearly present
+    # Short proper nouns ("Dopa", "Hey Dopa") score low unprompted; allow -1.45 when speech is clearly present
     short_speech = 1 <= len(re.findall(r"[A-Za-z0-9']+", text)) <= 2 and stats.get("no_speech_prob", 1.0) < 0.5
     return (
         stats.get("compression_ratio", 0.0) <= 2.4

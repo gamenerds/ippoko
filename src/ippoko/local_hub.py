@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from ippoko.activity import asks_about_day, timeline_for_local_hub
 from ippoko.audio import adjust_macos_volume
 from ippoko.cancel import TurnCancelled, check_cancelled
-from ippoko.config import IppokoConfig, parse_hhmm, write_atomic, write_json_atomic
+from ippoko.config import IppokoConfig, parse_hhmm, read_memory, write_atomic, write_json_atomic, write_memory
 from ippoko.local_llm import CLASSIFIER_SLOT, HUB_SLOT
 from ippoko.memory import MemoryStore
 from ippoko.models import current as current_model
@@ -218,8 +218,7 @@ def _update_goals(config: IppokoConfig, action: str, item: dict[str, Any], today
 
 
 def _update_memory(config: IppokoConfig, action: str, item: dict[str, Any], today: str) -> str | None:
-    path = config.memory_path
-    text = path.read_text(encoding="utf-8") if path.exists() else "# Ippoko Memory & Working Style\n"
+    text = read_memory(config) if config.memory_path.exists() else "# Ippoko Memory & Working Style\n"
     lines = text.splitlines()
     if action in ("add", "append"):
         body = str(item.get("text") or item.get("note") or "").strip()
@@ -231,7 +230,7 @@ def _update_memory(config: IppokoConfig, action: str, item: dict[str, Any], toda
         updated, changed = _insert_bullet_in_section(lines, heading, f"- {dated}", dedupe_text=body)
         if not changed:
             return None
-        write_atomic(path, "\n".join(updated).rstrip() + "\n")
+        write_memory(config, "\n".join(updated).rstrip() + "\n")
         return f"memory.md: added '{body[:60]}'"
     if action in ("replace", "update"):
         match = str(item.get("match") or "").strip()
@@ -242,12 +241,12 @@ def _update_memory(config: IppokoConfig, action: str, item: dict[str, Any], toda
         idx = _best_line_index(lines, match) if match else None
         if idx is not None:
             lines[idx] = f"- {dated}"
-            write_atomic(path, "\n".join(lines).rstrip() + "\n")
+            write_memory(config, "\n".join(lines).rstrip() + "\n")
             return f"memory.md: updated '{body[:60]}'"
         updated, changed = _insert_bullet_in_section(lines, "Known Patterns & Excuses", f"- {dated}", dedupe_text=body)
         if not changed:
             return None
-        write_atomic(path, "\n".join(updated).rstrip() + "\n")
+        write_memory(config, "\n".join(updated).rstrip() + "\n")
         return f"memory.md: added '{body[:60]}'"
     if action in ("remove", "delete"):
         match = str(item.get("match") or item.get("text") or "").strip()
@@ -257,7 +256,7 @@ def _update_memory(config: IppokoConfig, action: str, item: dict[str, Any], toda
         if idx is None:
             return None
         removed = lines.pop(idx).strip()
-        write_atomic(path, "\n".join(lines).rstrip() + "\n")
+        write_memory(config, "\n".join(lines).rstrip() + "\n")
         return f"memory.md: removed '{removed[:60]}'"
     return None
 

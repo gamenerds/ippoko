@@ -24,7 +24,7 @@ enum AvatarRenderCheck {
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         guard let catalog = AvatarAssets.catalog else { fail("no catalog") }
         let state = AppState()
-        state.assistantName = "Mika"
+        state.assistantName = "Dopa"
         state.showFloatingOrb = true
         state.showAvatar = true
         state.avatarLook = catalog.characters[0].looks[0].key

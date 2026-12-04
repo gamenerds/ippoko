@@ -16,7 +16,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from ippoko.audio import list_devices, select_input_device
-from ippoko.config import IppokoConfig, ensure_config_file, ensure_macos, load_config, update_toml_value
+from ippoko.config import IppokoConfig, ensure_config_file, ensure_macos, hide_name, load_config, update_toml_value
 from ippoko.daemon import DaemonState, IppokoDaemon
 from ippoko.local_llm import LocalBrain
 from ippoko.memory import MemoryStore
@@ -77,13 +77,24 @@ def _speak(config: IppokoConfig, text: str, silent: bool = False) -> None:
         SpeechSynthesizer(config).speak(text)
 
 
+class _NamelessFormatter(logging.Formatter):
+    """Keeps the assistant's name out of the logs, except in the line that records a rename."""
+
+    def __init__(self, config: IppokoConfig) -> None:
+        super().__init__("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        self.config = config
+
+    def format(self, record: logging.LogRecord) -> str:
+        line = super().format(record)
+        return line if record.getMessage().startswith("Setting assistant.name:") else hide_name(self.config, line)
+
+
 def _setup_logging(verbose: bool, config: IppokoConfig) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=[logging.FileHandler(config.logs_dir / "ippoko.log", encoding="utf-8"),
-                  logging.StreamHandler(sys.stderr) if verbose else logging.NullHandler()],
-    )
+    handlers = [logging.FileHandler(config.logs_dir / "ippoko.log", encoding="utf-8"),
+                logging.StreamHandler(sys.stderr) if verbose else logging.NullHandler()]
+    for handler in handlers:
+        handler.setFormatter(_NamelessFormatter(config))
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers)
 
 
 def _claim_brain(config: IppokoConfig) -> bool:
@@ -567,7 +578,7 @@ COMMANDS: list[tuple[str, Callable[[IppokoConfig, argparse.Namespace], int | Non
         _a("--audio-sock", default=None), _a("--ctrl-sock", default=None)]),
     ("menubar", _cmd_menubar, "Run as a native macOS Menu Bar app", []),
     ("rename", _cmd_rename, "Rename your assistant (and optionally set personality/voice)", [
-        _a("name", nargs="+", help="New assistant name (e.g. Mika, Yuki, Nova)"),
+        _a("name", nargs="+", help="New assistant name (e.g. Yuki, Nova)"),
         _a("--personality", choices=list(PERSONALITY_PROMPTS), default=None), _a("--voice", choices=list(VOICE_PRESETS), default=None)]),
     ("mode", _cmd_mode, "Set listening mode (always_on, session, wake_word)", [_a("mode", choices=list(MODES))]),
     ("voices", _cmd_voices, "List built-in voice presets (including cute anime blends)", []),

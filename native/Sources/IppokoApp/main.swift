@@ -762,12 +762,12 @@ func renderUISnapshots(to dir: String) {
         $0.lastTranscript = "Make up a long reply, I want to see the tooltip scroll."
         $0.lastReply = "Oh! Testing out the UI elements? Cute. Let me give you something worth watching scroll by..."
     }
-    let speaking = state(name: "Mika", daemon: "speaking") {
+    let speaking = state(name: "Dopa", daemon: "speaking") {
         $0.emoji = "😏"
         $0.lastSpoken = "Oh, hilarious, very clever — and absolutely not what counts as being awake. Swing both legs over the edge of the bed right now and go splash some cold water on your face."
     }
-    let standby = state(name: "Mika", mode: "wake_word", daemon: "listening", live: "wake_word") {
-        $0.stateDetail = "Standby — say 'Mika' to talk"
+    let standby = state(name: "Dopa", mode: "wake_word", daemon: "listening", live: "wake_word") {
+        $0.stateDetail = "Standby — say 'Dopa' to talk"
         $0.backendConnected = true
     }
     let alwaysOn = state(name: "Dopa", daemon: "listening", live: "always_on")

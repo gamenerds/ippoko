@@ -89,7 +89,7 @@ none   anything else: greetings like "good morning", chatting, questions, or unc
 
 Examples:
 good morning -> none
-good morning Mika, I'm up -> up
+good morning Dopa, I'm up -> up
 I'm out of bed -> up
 okay okay I'm at my desk now -> up
 I'm not up, I just said good morning -> bed
@@ -115,7 +115,7 @@ that wasn't for you -> quiet
 it's not raining anymore -> talk
 okay I'll walk the dog now -> talk
 the résumé, opening it now -> talk
-thanks Mika -> talk
+thanks Dopa -> talk
 good night -> talk
 I'm going to play a game for a bit -> talk"""
 
@@ -144,7 +144,7 @@ even though you're in standby, after you answer me you don't just go directly of
 why do you keep going into standby -> stay
 not now -> stay
 what time is it -> stay
-thanks Mika -> stay"""
+thanks Dopa -> stay"""
 
 BUILD_INTENT_PROMPT = """You decide whether a voice assistant should start a coding job. Read what the user just said (speech recognition, may be garbled) and the assistant's previous line.
 

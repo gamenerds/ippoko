@@ -2,7 +2,7 @@
 # Copy this file to `config.toml` and customize for your setup.
 
 [assistant]
-# Rename your assistant to anything you want! (Or run: `uv run ippoko rename Mika`)
+# Rename your assistant to anything you want! (Or run: `uv run ippoko rename Nova`)
 name = "Dopa"
 # Personality preset: "blunt_friend" | "cute_anime" | "cozy_pal" | "custom"
 personality = "blunt_friend"

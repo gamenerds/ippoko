@@ -159,6 +159,24 @@ def write_json_atomic(path: Path, data: Any) -> None:
     write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
+def hide_name(config: IppokoConfig, text: str) -> str:
+    """`text` with "{assistant_name}" where the assistant's name is. "Ippoko" stays: it is the app, whatever the assistant is called."""
+    name = config.assistant.name.strip() or "Dopa"
+    if name.lower() == "ippoko":
+        return text
+    # Not inside a word, path or hyphenated term like "L-dopa"
+    return re.sub(rf"(?i)(?<![\w/~.-]){re.escape(name)}(?![\w/-])", "{assistant_name}", text)
+
+
+def read_memory(config: IppokoConfig) -> str:
+    """memory.md with the current name filled in. Read and write the file only through these two."""
+    return config.memory_path.read_text(encoding="utf-8").replace("{assistant_name}", config.assistant.name.strip() or "Dopa")
+
+
+def write_memory(config: IppokoConfig, text: str) -> None:
+    write_atomic(config.memory_path, hide_name(config, text))
+
+
 def read_json(path: Path, default: Any) -> Any:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))

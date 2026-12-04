@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Iterator
 
-from ippoko.config import IppokoConfig, parse_iso, read_json, stamp, write_json_atomic
+from ippoko.config import IppokoConfig, parse_iso, read_json, read_memory, stamp, write_json_atomic
 from ippoko.memory_tidy import read_review_items
 
 _STATE_LOCK = threading.RLock()
@@ -166,6 +166,7 @@ class MemoryStore:
         pesters, _ = state.pesters_on(now.date().isoformat())
         pester_note = f" | Wake pesters today: {pesters}" if awake == "no" and pesters > 0 else ""
         header = (
+            f"You are {self.config.assistant.name.strip() or 'Dopa'}, the user's ADHD accountability buddy.\n"
             f"[Ippoko Context | Local time: {now.strftime('%a %Y-%m-%d %I:%M %p')} "
             f"| Awake confirmed today: {awake}{pester_note}{workday_note}]"
         )
@@ -180,6 +181,7 @@ class MemoryStore:
             for b in blocks
         ]
         sched_text = "\n".join(sched_lines) if blocks else "(No schedule blocks set yet.)"
+        memory = read_memory(cfg).strip() if cfg.memory_path.exists() else ""
         review = read_review_items(cfg)
         review_block = (
             f"\n\n### Memory review queue ({cfg.memory_review_path}, {len(review)} open)\n"
@@ -191,6 +193,6 @@ class MemoryStore:
             f"{header}\n\n"
             f"### Current goals.md ({cfg.goals_path})\n{self.read_goals()}\n\n"
             f"### Current schedule.json ({cfg.schedule_path})\n{sched_text}\n\n"
-            f"### Current memory.md ({cfg.memory_path})\n{_read_text(cfg.memory_path)}"
+            f"### Current memory.md ({cfg.memory_path})\n{memory}"
             f"{review_block}"
         )

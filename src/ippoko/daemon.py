@@ -34,7 +34,7 @@ from ippoko.audio import (
 )
 from ippoko.bridge import NativeBridge
 from ippoko.cancel import TurnCancelled, cancellable, check_cancelled
-from ippoko.config import IppokoConfig, ensure_macos, on_setting_change, set_setting, sync_from_disk
+from ippoko.config import IppokoConfig, ensure_macos, hide_name, on_setting_change, set_setting, sync_from_disk
 from ippoko.file_watch import FileWatcher
 from ippoko.local_llm import LocalBrain, is_local_model_cached
 from ippoko.memory import MemoryStore
@@ -439,7 +439,7 @@ class IppokoDaemon:
 
     def _wake_detector(self, name: str) -> HybridWakeDetector:
         tracker = getattr(self, "_noise_floor", None)
-        wake_log = WakeLog(self.config.data_dir / "wake_log.jsonl", context=lambda: {
+        wake_log = WakeLog(self.config.data_dir / "wake_log.jsonl", clean=lambda line: hide_name(self.config, line), context=lambda: {
             "listen_mode": self.config.conversation.mode,
             "followup_window": self._in_session,
             "ambient_rms": round(tracker.floor, 4) if tracker is not None else 0.0,

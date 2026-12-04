@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from ippoko.config import IppokoConfig, write_atomic
+from ippoko.config import IppokoConfig, hide_name, read_memory, write_memory
 
 log = logging.getLogger("ippoko.memory_tidy")
 
@@ -230,7 +230,7 @@ def tidy_memory(
     path = config.memory_path
     try:
         st = path.stat()
-        before = path.read_text(encoding="utf-8")
+        before = hide_name(config, read_memory(config))
     except OSError:
         return TidyResult(skipped="memory.md not found")
     result = plan_tidy(
@@ -241,7 +241,7 @@ def tidy_memory(
     if result.removed:
         try:
             st2 = path.stat()
-            unchanged = (st2.st_mtime, st2.st_size) == (st.st_mtime, st.st_size) and path.read_text(encoding="utf-8") == before
+            unchanged = (st2.st_mtime, st2.st_size) == (st.st_mtime, st.st_size) and hide_name(config, read_memory(config)) == before
         except OSError:
             unchanged = False
         if not unchanged:
@@ -255,7 +255,7 @@ def tidy_memory(
         for old in backups[: max(0, len(backups) - max(1, cfg.keep_backups))]:
             with contextlib.suppress(OSError):
                 old.unlink()
-        write_atomic(path, result.new_text)
+        write_memory(config, result.new_text)
         result.written = True
     if result.queued:
         review = config.memory_review_path
