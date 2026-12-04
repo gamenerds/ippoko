@@ -66,7 +66,7 @@ def test_native_service_refuses_a_version_the_app_rolled_back_from(service: dict
     failed = service["home"].version("v0.4.0")
     failed.mkdir(parents=True)
     (failed / ".ready").touch()
-    (failed / ".failed").touch()
+    (service["home"].path / "failed").write_text("v0.4.0\n")
 
     assert install("--native") == 1
     assert not service["plist"].exists() and service["launchctl"] == []
@@ -84,7 +84,7 @@ def ready_version(home: AppHome, tag: str) -> Path:
 def test_update_run_from_the_clone_acts_on_the_installed_copy(service: dict, tmp_path: Path,
                                                               monkeypatch: pytest.MonkeyPatch) -> None:
     home = service["home"]
-    ready_version(home, "v0.4.0")
+    (ready_version(home, "v0.4.0") / ".good").touch()
     home.switch_to("v0.4.0")
     ready_version(home, "v0.5.0")
     feed = tmp_path / "releases.json"

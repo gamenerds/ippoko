@@ -57,6 +57,12 @@ def make_version(home: AppHome, tag: str, *, ready: bool = True) -> Path:
     return root
 
 
+def fail(home: AppHome, tag: str) -> None:
+    """What the app's watchdog does when it rolls back from `tag`."""
+    with (home.path / "failed").open("a") as f:
+        f.write(f"{tag}\n")
+
+
 class Crash(BaseException):
     """The process dying mid-stage (SIGKILL, power loss): no except or cleanup runs."""
 
@@ -126,6 +132,7 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Install:
     home = AppHome(tmp_path / "Application Support" / "Ippoko")
     monkeypatch.setenv(APP_HOME_ENV, str(home.path))
     running = make_version(home, "v0.4.0")
+    (running / ".good").touch()
     home.switch_to("v0.4.0")
     tarball = tmp_path / "v0.5.0.tar.gz"
     source_tarball(tarball, V050_FILES)
@@ -186,11 +193,31 @@ def test_a_stage_cut_short_is_wiped_and_built_again(install: Install) -> None:
     assert install.tools.syncs == [staged, staged]
 
 
+def test_a_stage_cut_short_while_unpacking_never_counts_as_ready(install: Install, tmp_path: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    source_tarball(tmp_path / "v0.5.0.tar.gz", V050_FILES | {".ready": ""})
+    real_extract = updater_mod._extract
+
+    def extract_then_die(archive: Path, dest: Path) -> None:
+        real_extract(archive, dest)
+        raise Crash
+
+    monkeypatch.setattr(updater_mod, "_extract", extract_then_die)
+    with pytest.raises(Crash):
+        install.updater.check()
+    assert not install.home.is_ready("v0.5.0")
+
+    monkeypatch.setattr(updater_mod, "_extract", real_extract)
+    assert install.updater.check().phase == Phase.READY
+    assert install.tools.builds == ["v0.5.0"], "the next check builds it instead of offering half a version"
+
+
 def test_markers_in_the_release_source_never_count(install: Install, tmp_path: Path) -> None:
-    source_tarball(tmp_path / "v0.5.0.tar.gz", V050_FILES | {".ready": "", ".good": "", ".failed": "", ".inuse": ""})
+    source_tarball(tmp_path / "v0.5.0.tar.gz", V050_FILES | {".ready": "", ".good": "", ".inuse": "", ".staging": ""})
     install.tools.fail_build = True
     assert install.updater.check().phase == Phase.FAILED
-    assert not [m for m in (".ready", ".good", ".failed", ".inuse") if (install.home.version("v0.5.0") / m).exists()]
+    assert not [m for m in (".ready", ".good", ".inuse") if (install.home.version("v0.5.0") / m).exists()]
+    assert not install.home.is_ready("v0.5.0")
 
     install.tools.fail_build = False
     assert install.updater.check().phase == Phase.READY
@@ -205,12 +232,31 @@ def test_up_to_date_on_the_latest_release(install: Install) -> None:
 
 def test_a_release_the_app_rolled_back_from_is_not_offered_again(install: Install) -> None:
     install.updater.check()
-    (install.home.version("v0.5.0") / ".failed").touch()
+    fail(install.home, "v0.5.0")
 
     status = install.updater.check()
     assert (status.phase, status.message) == (Phase.UP_TO_DATE, "v0.5.0 didn't start here, so Ippoko stays on v0.4.0.")
     assert install.updater.install("v0.5.0") is None
     assert install.current() == "v0.4.0"
+
+
+def test_a_failed_release_stays_failed_after_cleanup_deletes_it(install: Install) -> None:
+    make_version(install.home, "v0.5.0")
+    fail(install.home, "v0.5.0")
+    install.home.clean()
+    assert not install.home.version("v0.5.0").exists()
+
+    assert install.updater.check().phase == Phase.UP_TO_DATE
+    assert install.tools.builds == [], "never downloaded again"
+
+
+def test_install_refuses_a_release_that_failed_since_it_was_downloaded(install: Install) -> None:
+    install.updater.check()
+    fail(install.home, "v0.5.0")
+
+    assert install.updater.install("v0.5.0") is None
+    assert install.current() == "v0.4.0"
+    assert install.banners == ["v0.5.0 didn't start here before. Still on v0.4.0."]
 
 
 def test_code_outside_the_app_home_is_a_development_checkout(install: Install, tmp_path: Path) -> None:
@@ -257,10 +303,20 @@ def test_rollback_switches_back_and_forth(install: Install) -> None:
     assert install.updater.rollback() is None, "nothing to go back to yet"
     install.updater.check()
     install.updater.install("v0.5.0")
+    (install.home.version("v0.5.0") / ".good").touch()
 
     assert install.updater.rollback() == ("v0.5.0", "v0.4.0")
     assert (install.current(), install.home.linked(PREVIOUS)) == ("v0.4.0", "v0.5.0")
     assert install.updater.rollback() == ("v0.4.0", "v0.5.0")
+
+
+def test_previous_is_always_a_version_that_proved_good(install: Install) -> None:
+    """v0.4.0 is good; v0.5.0 is still on trial when the user moves on to v0.6.0, which then fails."""
+    for tag in ("v0.5.0", "v0.6.0"):
+        make_version(install.home, tag)
+        install.home.switch_to(tag)
+    assert install.home.linked(PREVIOUS) == "v0.4.0"
+    assert install.updater.rollback() == ("v0.6.0", "v0.4.0")
 
 
 def test_rollback_needs_a_complete_previous_version(install: Install) -> None:
@@ -502,31 +558,50 @@ def test_bootstrap_never_reactivates_a_version_that_failed(clone: Path, tmp_path
     home = AppHome(tmp_path / "fresh home")
     make_version(home, "v0.3.0")
     home.switch_to("v0.3.0")
-    (make_version(home, "v0.4.0") / ".failed").touch()
+    fail(home, "v0.4.0")
 
     with pytest.raises(UpdateError, match="v0.4.0 didn't start on this Mac before"):
         Updater(clone, home, run=install.tools).bootstrap(clone, clone)
     assert home.linked(CURRENT) == "v0.3.0" and install.tools.builds == []
+    assert not (home.path / "data-home").exists(), "a refused install records no data home"
 
 
 def test_rollback_never_goes_back_to_a_version_that_failed(install: Install) -> None:
     install.updater.check()
     install.updater.install("v0.5.0")
+    (install.home.version("v0.5.0") / ".good").touch()
     install.updater.rollback()
-    (install.home.version("v0.5.0") / ".failed").touch()
+    fail(install.home, "v0.5.0")
 
     assert install.updater.rollback() is None
     assert install.current() == "v0.4.0"
 
 
 def test_a_version_proves_itself_good_once_its_daemon_is_online(install: Install, clone: Path) -> None:
-    running = install.updater.code_root
-    assert not (running / ".good").exists(), "on trial until then"
-    updater_mod.mark_good(running, install.home)
-    assert (running / ".good").exists()
+    staged = make_version(install.home, "v0.5.0")
+    assert not (staged / ".good").exists(), "on trial until then"
+    updater_mod.mark_good(staged, install.home)
+    assert (staged / ".good").exists()
 
     updater_mod.mark_good(clone, install.home)
     assert not (clone / ".good").exists(), "a development checkout has no trial"
+
+
+def test_a_version_the_app_rolled_back_from_is_never_marked_good(install: Install) -> None:
+    staged = make_version(install.home, "v0.5.0")
+    fail(install.home, "v0.5.0")
+    updater_mod.mark_good(staged, install.home)
+    assert not (staged / ".good").exists()
+
+
+def test_marking_good_waits_for_the_lock(install: Install) -> None:
+    staged = make_version(install.home, "v0.5.0")
+    holder = subprocess.Popen([sys.executable, "-c", _HOLD_LOCK, str(install.home.path), "1"], stdout=subprocess.PIPE, text=True)
+    assert holder.stdout and holder.stdout.readline() == "locked\n"
+    started = time.monotonic()
+    updater_mod.mark_good(staged, install.home)
+    assert time.monotonic() - started > 0.5 and (staged / ".good").exists()
+    holder.wait(5)
 
 
 def test_version_comes_from_the_installed_copy_else_git(clone: Path, install: Install) -> None:
@@ -565,7 +640,7 @@ def test_whats_new_hears_which_versions_didnt_start(install: Install, monkeypatc
     monkeypatch.setenv("IPPOKO_HOME", str(tmp_path))
     host = NativeHost(load_config(None), "/tmp/x-audio.sock", "/tmp/x-ctrl.sock")
     host.updater = Updater(install.updater.code_root, install.home, run=install.tools)
-    (make_version(install.home, "v0.5.0") / ".failed").touch()
+    fail(install.home, "v0.5.0")
     sent: list[dict] = []
     host.bridge.send, host.daemon = sent.append, MagicMock()
 

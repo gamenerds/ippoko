@@ -795,7 +795,8 @@ class IppokoDaemon:
             cfg.tts.voice_preset, cfg.local_llm.model if cfg.local_llm.enabled else "disabled",
             hub_desc, cfg.t3.provider, cfg.t3.model, cfg.t3.build_thought_level,
         )
-        mark_good()
+        # It waits for the updater's lock, which a download can hold for minutes.
+        threading.Thread(target=mark_good, name="mark-good", daemon=True).start()
 
         preroll: deque[np.ndarray] = deque(maxlen=PREROLL_FRAMES)
         pending: np.ndarray | None = None

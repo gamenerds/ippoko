@@ -1,15 +1,17 @@
 """Updates from the repo's GitHub Releases, installed side by side.
 
 The app home (~/Library/Application Support/Ippoko) holds `versions/<tag>/`, each a complete install: the release's
-source, its own .venv, a signed native/Ippoko.app and a VERSION file, with `.ready` written last. `current` is a
-symlink to the version the LaunchAgent runs and `previous` to the one before it. Downloading builds the next version
+source, its own .venv, a signed native/Ippoko.app and a VERSION file. `.staging` is written first and swapped for
+`.ready` last. `current` is a symlink to the version the LaunchAgent runs and `previous` to the last good version before
+it. Downloading builds the next version
 beside the running one; "Restart to Update" repoints `current` with one rename and relaunches. Every app bundle is
 signed with the same local identity, so macOS privacy grants carry over. Code running from anywhere else, such as a git
 clone, is a development checkout and updates with git. The user's data (IPPOKO_HOME) never moves.
 
 A version is on trial until its daemon first comes online and writes `.good`. The app rolls back from a version still on
-trial 90 seconds after launch and marks it `.failed`, which nothing activates again. While the app runs from a version it
-holds a shared lock on that version's `.inuse`, so cleanup never deletes it.
+trial once its backend has crashed 3 times or 10 minutes have passed, and adds it to the app home's `failed` list, which
+nothing activates again. While the app runs from a version it holds a shared lock on that version's `.inuse`, so cleanup
+never deletes it.
 """
 
 from __future__ import annotations
@@ -42,10 +44,12 @@ APP_HOME_ENV = "IPPOKO_APP_HOME"
 FIRST_CHECK_DELAY_SEC = 60.0
 CHECK_INTERVAL_SEC = 6 * 3600.0
 CURRENT, PREVIOUS, READY = "current", "previous", ".ready"
+STAGING = ".staging"
+"""In a version from the start of its build until `.ready`, so a half-built version never counts as ready."""
 GOOD = ".good"
 """Written by the daemon into its version once it is fully online, which ends that version's trial."""
-FAILED = ".failed"
-"""Written by the app into a version whose backend never came online, when it rolls back from it."""
+FAILED = "failed"
+"""In the app home: the versions the app rolled back from, one tag per line. It outlives their version dirs."""
 INUSE = ".inuse"
 """Share-locked by the app running from that version (native/Sources/IppokoApp/Install.swift)."""
 DATA_HOME = "data-home"
@@ -196,14 +200,21 @@ class AppHome:
         return self.versions / tag
 
     def is_ready(self, tag: str) -> bool:
-        return (self.version(tag) / READY).exists()
+        return (self.version(tag) / READY).exists() and not (self.version(tag) / STAGING).exists()
+
+    def is_good(self, tag: str) -> bool:
+        return (self.version(tag) / GOOD).exists()
 
     def has_failed(self, tag: str) -> bool:
-        return (self.version(tag) / FAILED).exists()
+        return tag in self.failed()
 
     def failed(self) -> list[str]:
-        """The versions the app rolled back from."""
-        return sorted((p.parent.name for p in self.versions.glob(f"*/{FAILED}")), key=version_key)
+        """The versions the app rolled back from (native/Sources/IppokoApp/Install.swift appends to the list)."""
+        try:
+            lines = (self.path / FAILED).read_text().split()
+        except FileNotFoundError:
+            return []
+        return sorted(set(lines), key=version_key)
 
     def linked(self, link: str) -> str | None:
         """The tag `current` or `previous` points at."""
@@ -231,8 +242,8 @@ class AppHome:
 
     def switch_to(self, tag: str) -> None:
         """Repoints `current` with one rename, so a crash leaves either the old version or the new one. `previous`
-        keeps the version `current` left, for a rollback."""
-        if (left := self.linked(CURRENT)) and left != tag:
+        moves to the version `current` left only once that version proved good, so a rollback lands on one that ran."""
+        if (left := self.linked(CURRENT)) and left != tag and self.is_good(left):
             self._point(PREVIOUS, left)
         self._point(CURRENT, tag)
 
@@ -265,11 +276,17 @@ class AppHome:
 
 
 def mark_good(code_root: Path = CODE_ROOT, home: AppHome | None = None) -> None:
-    """Ends the trial of the installed version at `code_root`, once its daemon is fully online."""
-    if not (home or AppHome(app_home())).holds(code_root):
+    """Ends the trial of the installed version at `code_root`, once its daemon is fully online. Waits for the lock, so
+    it never races the app's rollback, and a version the app already rolled back from stays failed."""
+    home = home or AppHome(app_home())
+    if not home.holds(code_root):
         return
     try:
-        _write_atomic(code_root / GOOD, "")
+        with home.lock(wait=True):
+            if home.has_failed(code_root.name):
+                log.warning("Not marking %s good: the app already rolled back from it", code_root.name)
+                return
+            _write_atomic(code_root / GOOD, "")
     except OSError as exc:
         log.warning("Couldn't mark %s good, so the app will roll back from it: %s", code_root.name, exc)
 
@@ -363,15 +380,16 @@ class Updater:
 
     def _stage(self, tag: str, source: Source) -> None:
         """Builds versions/<tag> at its final path, since the venv's scripts and its editable install embed it. A ready
-        version is kept as it is; a dir without `.ready` is a crashed attempt, so it starts over. Caller holds the lock."""
+        version is kept as it is; any other dir is a crashed attempt, so it starts over. Caller holds the lock."""
         dest = self.home.version(tag)
         if self.home.is_ready(tag):
             return
         if dest.exists():
             shutil.rmtree(dest)
         dest.mkdir(parents=True)
+        (dest / STAGING).touch()
         source(dest)
-        for marker in (READY, GOOD, FAILED, INUSE):
+        for marker in (READY, GOOD, INUSE):
             (dest / marker).unlink(missing_ok=True)
         self._run([_uv(), "sync", "--frozen"], dest, {"UV_PROJECT_ENVIRONMENT": str(dest / ".venv")})
         app = dest / "native" / "Ippoko.app"
@@ -379,6 +397,7 @@ class Updater:
         shutil.rmtree(dest / "native" / ".build", ignore_errors=True)
         self._check_signature(app)
         (dest / "VERSION").write_text(f"{tag}\n")
+        (dest / STAGING).unlink()
         (dest / READY).touch()
 
     def _designated_requirement(self, app: Path) -> str:
@@ -416,6 +435,8 @@ class Updater:
             try:
                 if not self.home.is_ready(release.version):
                     raise UpdateError(f"{release.version} isn't downloaded yet")
+                if self.home.has_failed(release.version):
+                    raise UpdateError(f"{release.version} didn't start here before")
                 self.home.switch_to(release.version)
             except Exception as exc:
                 self._fail(exc, by_user=True)
@@ -440,16 +461,18 @@ class Updater:
         Returns the tag `current` points at."""
         tag = release_tag(clone)
         with self.home.lock(wait=True):
-            _write_atomic(self.home.path / DATA_HOME, str(data_home))
             now = self.home.linked(CURRENT)
-            if now and self.home.is_ready(now) and not self.home.has_failed(now) and version_key(now) >= version_key(tag):
-                return now
-            if self.home.has_failed(tag):
-                raise UpdateError(f"{tag} didn't start on this Mac before, so it won't be installed again. Commit a fix and "
-                                  f"tag a newer version, or delete {self.home.version(tag)} to try {tag} once more")
-            self._stage(tag, git_archive(clone, self._run))
-            self.home.switch_to(tag)
-        return tag
+            if not (now and self.home.is_ready(now) and not self.home.has_failed(now)
+                    and version_key(now) >= version_key(tag)):
+                if self.home.has_failed(tag):
+                    raise UpdateError(f"{tag} didn't start on this Mac before, so it won't be installed again. Commit a fix "
+                                      f"and tag a newer version, or remove {tag} from {self.home.path / FAILED} to try it "
+                                      "once more")
+                self._stage(tag, git_archive(clone, self._run))
+                self.home.switch_to(tag)
+                now = tag
+            _write_atomic(self.home.path / DATA_HOME, str(data_home))
+        return now
 
     def run_forever(self, stop: threading.Event) -> None:
         """Automatic checks: the first shortly after launch, then every few hours, until `stop` is set."""
