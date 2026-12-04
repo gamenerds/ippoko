@@ -55,6 +55,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     private var sigtermSource: DispatchSourceSignal?
     private var modeSeen = false
     private var speechTimeline = SpeechTimeline()
+    private var backendHasConnected = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard SingleInstance.claim() else {
@@ -133,6 +134,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.appState.backendConnected = connected
             if connected {
+                self.backendHasConnected = true
                 self.sendAudioStatus(self.audioEngine.status)
                 self.send("set_listening", ["enabled": self.appState.listeningEnabled])
                 if self.whatsNewWindow.isVisible { self.send("get_releases") }
@@ -166,6 +168,8 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         }
         if let from = AppRelauncher.handoff?.updatedFrom {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.openWhatsNew(updatedFrom: from) }
+            UpdateWatchdog.arm(updatedFrom: from, backendConnected: { [weak self] in self?.backendHasConnected ?? true },
+                               relaunch: { [weak self] in self?.restartApp() })
         }
     }
 

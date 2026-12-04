@@ -41,4 +41,49 @@ enum IppokoPaths {
         return fm.fileExists(atPath: url.appendingPathComponent("pyproject.toml").path)
             && fm.fileExists(atPath: url.appendingPathComponent("src/ippoko").path)
     }
+
+    /// Points `current` back at `versions/<tag>` with one rename, holding the updater's lock. False when that version
+    /// isn't complete or the switch failed.
+    static func switchCurrent(to tag: String) -> Bool {
+        guard FileManager.default.fileExists(atPath: "\(appHome)/versions/\(tag)/.ready") else { return false }
+        let fd = open(appHome + "/.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        flock(fd, LOCK_EX)
+        let tmp = appHome + "/current.tmp"
+        unlink(tmp)
+        return symlink("versions/" + tag, tmp) == 0 && rename(tmp, appHome + "/current") == 0
+    }
+}
+
+/// A broken Python can't roll itself back, so after a relaunch into an update the app gives the new version's backend
+/// 90 seconds to connect. If it never does, `current` goes back to the version the update came from and the app
+/// relaunches into it.
+enum UpdateWatchdog {
+    static let deadline: TimeInterval = 90
+
+    static func arm(updatedFrom tag: String, backendConnected: @escaping () -> Bool, relaunch: @escaping () -> Void) {
+        guard let failed = IppokoPaths.installedTag else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + deadline) {
+            guard !backendConnected() else { return }
+            NSLog("[IppokoApp] %@ never connected its Python backend; rolling back to %@", failed, tag)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let switched = IppokoPaths.switchCurrent(to: tag)
+                DispatchQueue.main.async {
+                    guard switched else { return NSLog("[IppokoApp] Rolling back to %@ failed", tag) }
+                    notify(title: "Ippoko — Update Failed", body: "\(failed) didn't start, so Ippoko went back to \(tag).")
+                    relaunch()
+                }
+            }
+        }
+    }
+
+    /// The same banner the Python side posts for a failed update.
+    private static func notify(title: String, body: String) {
+        func quoted(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        task.arguments = ["-e", "display notification \(quoted(body)) with title \(quoted(title))"]
+        try? task.run()
+    }
 }

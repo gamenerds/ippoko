@@ -208,7 +208,7 @@ class AppHome:
         """Deletes the version dirs other than `current`, `previous` and `keep`. Anything not named like a tag is never
         touched."""
         kept = {*keep, self.linked(CURRENT), self.linked(PREVIOUS)}
-        for entry in self.versions.iterdir() if self.versions.is_dir() else []:
+        for entry in self.versions.iterdir():
             if _TAG.match(entry.name) and entry.name not in kept and entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)
 
