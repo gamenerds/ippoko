@@ -479,11 +479,13 @@ class Updater:
                 now = tag
         return now
 
-    def run_forever(self, stop: threading.Event) -> None:
-        """Automatic checks: the first shortly after launch, then every few hours, until `stop` is set."""
+    def run_forever(self, stop: threading.Event, enabled: Callable[[], bool] = lambda: True) -> None:
+        """Automatic checks: the first shortly after launch, then every few hours, until `stop` is set. `enabled` is
+        asked before each one, so turning automatic updates off or on takes effect without a restart."""
         if stop.wait(FIRST_CHECK_DELAY_SEC):
             return
         while True:
-            self.check()
+            if enabled():
+                self.check()
             if stop.wait(CHECK_INTERVAL_SEC):
                 return

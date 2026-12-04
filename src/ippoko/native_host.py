@@ -66,7 +66,8 @@ class NativeHost:
                                "speech_model": cfg.stt.model, "speech_models": self._speech_models(),
                                "assistant_name": cfg.assistant.name.strip() or "Dopa",
                                "personality": cfg.assistant.personality, "custom_persona": cfg.assistant.custom_persona,
-                               "mode": cfg.conversation.mode, "voice": cfg.tts.voice_preset, "update": self.updater.status.to_dict()}
+                               "mode": cfg.conversation.mode, "voice": cfg.tts.voice_preset, "update": self.updater.status.to_dict(),
+                               "auto_update": cfg.updates.enabled}
         if d is None:
             return out
         out.update(listening=d.listening_enabled, muted=d.muted)
@@ -221,6 +222,12 @@ class NativeHost:
         if d.state in (DaemonState.IDLE, DaemonState.SESSION):
             d._set_idle_state()
 
+    def _set_auto_update(self, enabled: bool) -> None:
+        """Turning automatic updates on checks right away instead of waiting for the next scheduled check."""
+        set_setting(self.config, "updates", "enabled", enabled, source="app")
+        if enabled:
+            _bg(self.updater.check)
+
     def _update_failed(self, body: str) -> None:
         send_macos_notification(f"{self.config.assistant.name.strip() or 'Dopa'} — Update Failed", body)
 
@@ -254,6 +261,7 @@ class NativeHost:
         "refresh_local_models": lambda h, d, m: _bg(h._refresh_local_models),
         "delete_local_model": _delete_local_model,
         "set_music_comments": lambda h, d, m: d.set_music_comments(bool(m.get("enabled", True)), source="app"),
+        "set_auto_update": lambda h, d, m: h._set_auto_update(bool(m.get("enabled", True))),
         "set_muted": lambda h, d, m: d.set_muted(bool(m.get("muted"))),
         "set_mode": lambda h, d, m: str(m.get("mode", "")) in MODES and d.set_mode(str(m["mode"]), source="app"),
         "set_voice": _set_voice,
@@ -316,8 +324,8 @@ class NativeHost:
         _bg(self._refresh_local_models)
         threading.Thread(target=self._watch_downloads, name="model-downloads", daemon=True).start()
         threading.Thread(target=self._mic_health_check, name="native-mic-check", daemon=True).start()
-        if self.config.updates.enabled:
-            threading.Thread(target=self.updater.run_forever, args=(self._stop,), name="updates", daemon=True).start()
+        threading.Thread(target=self.updater.run_forever, args=(self._stop, lambda: self.config.updates.enabled),
+                         name="updates", daemon=True).start()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda _signum, _frame: self.stop())
         try:

@@ -695,3 +695,41 @@ def test_a_failed_check_from_the_menu_posts_a_banner(install: Install, monkeypat
     host._on_message({"type": "check_update"})
     assert wait_for(lambda: banners)
     assert banners == [("Mika — Update Failed", "couldn't load the list of releases. Still on v0.4.0.")]
+
+
+def test_automatic_checks_follow_the_setting_without_a_restart(install: Install, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(updater_mod, "FIRST_CHECK_DELAY_SEC", 0.0)
+    monkeypatch.setattr(updater_mod, "CHECK_INTERVAL_SEC", 0.0)
+    stop, setting, ticks, checks = threading.Event(), {"on": False}, [], []
+
+    def enabled() -> bool:
+        ticks.append(setting["on"])
+        if len(ticks) == 2:
+            setting["on"] = True
+        if len(ticks) == 4:
+            stop.set()
+        return ticks[-1]
+
+    monkeypatch.setattr(install.updater, "check", lambda: checks.append(True))
+    install.updater.run_forever(stop, enabled)
+    assert ticks == [False, False, True, True] and len(checks) == 2
+
+
+def test_the_settings_toggle_saves_the_choice_and_checks_when_turned_on(install: Install, monkeypatch: pytest.MonkeyPatch,
+                                                                         tmp_path: Path) -> None:
+    monkeypatch.setenv("IPPOKO_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text("[assistant]\nname = 'Mika'\n")
+    cfg = load_config(None)
+    host = NativeHost(cfg, "/tmp/x-audio.sock", "/tmp/x-ctrl.sock")
+    host.bridge.send, host.daemon = MagicMock(), MagicMock()
+    checks: list[bool] = []
+    monkeypatch.setattr(host.updater, "check", lambda *a, **k: checks.append(True))
+
+    host._on_message({"type": "set_auto_update", "enabled": False})
+    assert load_config(None).updates.enabled is False and host._meta()["auto_update"] is False
+    time.sleep(0.2)
+    assert checks == [], "turning it off checks nothing"
+
+    host._on_message({"type": "set_auto_update", "enabled": True})
+    assert load_config(None).updates.enabled is True and host._meta()["auto_update"] is True
+    assert wait_for(lambda: checks == [True])

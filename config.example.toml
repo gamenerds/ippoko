@@ -250,4 +250,5 @@ private_apps = []
 [updates]
 # Check GitHub Releases for a new version (shortly after launch, then every 6 hours) and download it in the background.
 # Installing always waits for you to click "Restart to Update". "Check for Updates" in the menu works either way.
+# Also in Settings → Updates.
 enabled = true

@@ -95,6 +95,7 @@ final class AppState: ObservableObject {
     @Published var listeningEnabled = AppState.stored("listeningEnabled", true) { didSet { Self.persist(listeningEnabled, "listeningEnabled") } }
     @Published var pttHeld = false
     @Published var musicComments = true
+    @Published var autoUpdate = true
     @Published var wakeEnabled = true
     @Published var wakeTime = "07:00"
     @Published var wakeOnceTime = ""

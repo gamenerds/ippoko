@@ -86,6 +86,11 @@ struct SettingsView: View, AppControls {
                     }
                 }
             }
+            section("Updates", footer: "Installing always waits for “Restart to Update” in the menu, and “Check for Updates” works either way.") {
+                toggle("Download updates automatically", "Checks GitHub every 6 hours and downloads a new version in the background.",
+                       Binding(state.autoUpdate) { update(\.autoUpdate, $0, "set_auto_update", ["enabled": $0]) })
+                    .disabled(!state.backendConnected)
+            }
             Section {
                 ForEach(HotkeyAction.allCases) { action in
                     HStack(alignment: .center) {

@@ -18,7 +18,7 @@ private struct BackendMessage: Decodable {
     var sizeBytes: Int64?, totalBytes: Int64?
     var state, detail, assistantName, mode, liveMode, liveLabel, voice, focus, music, model, localModel, speechModel: String?
     var personality, customPersona: String?
-    var muted, listening, musicComments, speech: Bool?
+    var muted, listening, musicComments, speech, autoUpdate: Bool?
     var wake: Wake?
     var usage: UsageCounts?
     var text, emoji: String?
@@ -514,7 +514,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                     (w?.onceTime, \.wakeOnceTime), (w?.onceLabel, \.wakeOnceLabel),
                     (msg.assistantName?.nonEmpty, \.assistantName), (w?.time?.nonEmpty, \.wakeTime),
                     (w?.earliest?.nonEmpty, \.wakeEarliest), (w?.latest?.nonEmpty, \.wakeLatest)])
-            assign([(msg.muted, \.muted), (msg.musicComments, \.musicComments), (w?.enabled, \.wakeEnabled),
+            assign([(msg.muted, \.muted), (msg.musicComments, \.musicComments), (msg.autoUpdate, \.autoUpdate), (w?.enabled, \.wakeEnabled),
                     (s.pttHeld ? nil : msg.listening, \.listeningEnabled)])
             if let usage = msg.usage { s.usage = usage }
             if let speechModels = msg.speechModels { s.speechModels = speechModels }
@@ -807,7 +807,7 @@ func renderUISnapshots(to dir: String) {
         }
     }
     let hk = app.hotkeySettings
-    render("settings", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2000))
+    render("settings", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2800))
     render("menu", MenuBarView(state: main, hotkeys: hk, app: app))
     render("orb", FloatingOrbView(state: speaking, onTap: {}))
     render("orb_tooltip", OrbTooltipView(state: speaking))
