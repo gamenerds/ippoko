@@ -109,6 +109,14 @@ def test_apply_file_updates_covers_all_personal_data_files(tmp_path: Path) -> No
     assert Pronouncer(cfg.pronunciations_path).user_table() == {}
 
 
+def test_reply_max_tokens_caps_the_repair_pass_and_gives_the_reply_100_more_for_its_json(tmp_path: Path) -> None:
+    hub, brain = _hub(tmp_path, ["not json at all", '{"speak":"Okay.","listen_mode":"conversation"}'])
+    assert hub.config.local_llm.reply_max_tokens == 690
+    hub.config.local_llm.reply_max_tokens = 1000
+    hub.send("tell me a long story", now=NOW)
+    assert [c["max_tokens"] for c in brain.calls] == [1100, 1000]
+
+
 def test_local_hub_parses_full_schema_and_repairs_bad_json(tmp_path: Path) -> None:
     cfg = IppokoConfig(root_dir=tmp_path)
     mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
@@ -533,6 +541,11 @@ def test_context_header_mentions_wake_pesters_only_until_the_user_is_up(tmp_path
         ('{"speak": "Here you go.” }', "Here you go."),
         ('{"speak": "Want more?” }  \n{"listen_mode": "conversation"}', "Want more?"),
         ('{"speak": "Hi..." *soft tone* "...again?",\n"listen_mode": "confirm"\n}\n\n*leans in*', 'Hi..." *soft tone* "...again?'),
+        ('{"speak": "For example..." \n"listen_mode": "conversation"}', "For example..."),
+        ('{"speak": "For example... \n"listen_mode": "conversation"}', "For example..."),
+        ('{"speak": "For example..., "listen_mode": conversation}', "For example..."),
+        ('{"speak": "For example..."\nlisten_mode: "conversation"}', "For example..."),
+        ('{"speak": "For example...\\", \\"listen_mode\\": \\"conversation\\"", "volume": "up"}', "For example..."),
         ('{"speak": "Cut off at the token lim', "Cut off at the token lim"),
         ('Just plain words. {"listen_mode": "conversation"}', "Just plain words."),
         ('{"speak": "Sure. {\\"listen_mode\\": \\"standby\\"}", "listen_mode": "conversation"}', "Sure."),
@@ -552,5 +565,5 @@ def test_broken_json_is_never_spoken(tmp_path: Path, raw: str, said: str) -> Non
 
 
 def test_speakable_keeps_ordinary_text() -> None:
-    for text in ("Volume: up a bit!", 'She said "speak up", so I did.', "Use {braces} freely."):
+    for text in ("Volume: up a bit!", 'She said "speak up", so I did.', 'Set "volume": up. Done.', "Use {braces} freely."):
         assert speakable(text) == text

@@ -76,6 +76,9 @@ use_for_routing_fallback = true
 llama_server_path = ""
 llama_port = 8431
 llama_ctx_size = 12288
+# Most tokens a Voice Hub reply may use (the JSON repair pass gets this; the reply itself 100 more for its JSON keys).
+# A safety net against a runaway model: the prompt sets how long replies are.
+reply_max_tokens = 690
 
 [music]
 enabled = true

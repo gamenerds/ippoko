@@ -49,6 +49,7 @@ def hub_json(speak: str, listen_mode: str = "conversation", **extra: object) -> 
         ('{"speak": "One. Two "quoted. words" here. Three. Four', ["One."]),  # a stray quote may be the end of the string
         ('{"speak": "Sure. Yes. {\\"listen_mode\\": \\"standby. x\\"} y. z', ["Sure."]),
         ('{"speak": "Here. You go. ” , listen_mode: "a. b. c', ["Here."]),
+        ('{"speak": "Here. You go.” “listen_mode”: “a. b. c', ["Here."]),
         ('{"speak": "Hi. Yes.","mood":"Happy. So. Very', ["Hi."]),
         ('{speak: “Okay. Quiet', ["Okay."]),
         ('```json\n{"speak": "Hi. There', ["Hi."]),
@@ -326,6 +327,8 @@ def test_a_reply_without_a_plan_or_with_a_build_is_said_whole(talk, monkeypatch:
         ('{"speak": "Want more? Just ask.” }  \n{"listen_mode": "conversation"}', "Want more? Just ask."),
         ('{"speak": "Hi. He said "no way. really" to me. Bye.", "listen_mode": "confirm"}', 'Hi. He said "no way. really" to me. Bye.'),
         ('{"speak": "Sure. {\\"listen_mode\\": \\"standby\\"}", "listen_mode": "conversation"}', "Sure."),
+        ('{"speak": "I take notes. For example..." \n"listen_mode": "conversation"}', "I take notes. For example..."),
+        ('{"speak": "One. Two.” “checkin_phrase”: “Still there? Hey. You.”}', "One. Two."),
         ('{"speak": "One. Two. Cut off at the token lim', "One. Two. Cut off at the token lim"),
         ('Plain words. {"listen_mode": "conversation"}', "Plain words."),
     ],

@@ -492,6 +492,12 @@ _UNQUOTED_KEY = re.compile(rf"([{{,]\s*)({_REPLY_KEY})(\s*:)")
 _SPEAK_START = re.compile(r"""["“”]?\bspeak["“”]?\s*:\s*["“”]""")
 _SPEAK_END = re.compile(rf"""["“”]\s*(?:,\s*["“”]?{_REPLY_KEY}["“”]?\s*:|\}}|$)""")
 _JSON_TAIL = re.compile(rf"""(?:```(?:json)?\s*)?\{{\s*["“”]?{_REPLY_KEY}["“”]?\s*:.*""", re.DOTALL)
+# The next key after a `speak` that lost its closing quote or comma. It needs a JSON value: people do say '"volume": up'.
+_NEXT_KEY = re.compile(
+    rf"""(?:["“”]\s*[,\n]\s*{_REPLY_KEY}|["“”]?\s*,?\s*["“”]{_REPLY_KEY}["“”])\s*:"""
+    r"""\s*(?:["“”{\[\d]|(?:true|false|null|conversation|extended_think|confirm|standby)\b).*""",
+    re.DOTALL,
+)
 _LOST_REPLY = "Sorry, I lost my train of thought. Say that again?"
 
 
@@ -507,7 +513,7 @@ def speakable(text: str) -> str:
         rest = text[start.end():]
         end = _SPEAK_END.search(rest)
         text = (rest[: end.start()] if end else rest).replace("\\n", "\n").replace('\\"', '"')
-    text = _JSON_TAIL.sub("", text).strip()
+    text = _NEXT_KEY.sub("", _JSON_TAIL.sub("", text)).strip()
     return _LOST_REPLY if not text or text.startswith("{") else text
 
 
@@ -537,7 +543,7 @@ def streamed_sentences(raw: str) -> list[str]:
         speak = json.loads(f'"{_STRING_START.match(text, start.end())[0]}"', strict=False)
     except json.JSONDecodeError:
         return []
-    speak = speak.partition("{")[0].lstrip()
+    speak = _NEXT_KEY.sub("", speak.partition("{")[0]).lstrip()
     sentences: list[str] = []
     begin = 0
     for gap in _SENTENCE_GAP.finditer(speak):
@@ -584,7 +590,7 @@ def build_local_hub_system_prompt(config: IppokoConfig) -> str:
     projects = _known_project_aliases(config)
     return f"""You are {name}, Mac voice assistant & ADHD friend. You run on {current_local_model(config).label}, local. Builds run on {current_model(config).label}, not you (memory.md may be stale).
 {style}{extra_style}
-1-3 sentences (schedules longer), no markdown/URLs. Never reuse lines/catchphrases. [Now playing]: light mention.
+1-3 sentences (more if asked/schedules), no markdown/URLs. Never reuse lines/catchphrases. [Now playing]: light mention.
 Commands/complaints/questions: handle ONLY that until resolved; never call it stalling/deflection or add a work/morning/guilt push.
 Coach ADHD/goals ONLY on work talk/check-ins, NEVER when `Off hours`; nudge at most every 3-4 turns. For jokes, flirting, or roleplay, go with it; don't steer back to ADHD/work.
 NEVER assume phone use, scrolling or slacking without proof (their words or a screenshot). You can't see them or their phone; memory.md is history, not now.
@@ -688,6 +694,7 @@ _JSON_REPAIR_PROMPT = (
 
 
 NUDGE_COOLDOWN_TURNS = 3
+REPLY_JSON_TOKENS = 100  # the reply's JSON keys and quotes, on top of `reply_max_tokens`
 _PACING_NOTE = (
     "[Pacing: Stay strictly on the user's current command or topic. Do not nudge about work, goals, wake-up, or phone "
     "unless the user explicitly asks about them.]"
@@ -912,7 +919,7 @@ class LocalVoiceHub:
         """The chat model's answer, raw and parsed. Its finished sentences go to `stream` as they come."""
         raw = self.brain.chat(
             messages,
-            max_tokens=420,
+            max_tokens=int(self.config.local_llm.reply_max_tokens) + REPLY_JSON_TOKENS,
             temperature=0.6,
             repetition_penalty=1.10,
             json_object=True,
@@ -929,7 +936,7 @@ class LocalVoiceHub:
             log.warning("Local Voice Hub returned non-JSON; attempting one repair pass.")
             repaired = self.brain.chat(
                 [{"role": "system", "content": _JSON_REPAIR_PROMPT}, {"role": "user", "content": raw}],
-                max_tokens=320,
+                max_tokens=int(self.config.local_llm.reply_max_tokens),
                 temperature=0.0,
                 json_object=True,
                 slot=CLASSIFIER_SLOT,
