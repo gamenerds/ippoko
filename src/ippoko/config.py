@@ -46,7 +46,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
     )),
     "local_llm": ("LocalLlmConfig", dict(
         enabled=True, model="mlx-community/Qwen3-VL-4B-Instruct-4bit", model_choices=[], use_for_routing_fallback=True,
-        llama_server_path="", llama_port=8431, llama_ctx_size=12288, reply_max_tokens=690,
+        llama_server_path="", llama_port=8431, llama_ctx_size=12288, reply_max_tokens=1024,
     )),
     "music": ("MusicConfig", dict(
         enabled=True, ignore_lyrics=True, occasional_comments=True, comment_cooldown_minutes=5, comment_chance=0.40,
@@ -96,10 +96,10 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
 }
 
 _DATA_FILES = {
-    "goals_path": "goals.md", "schedule_path": "schedule.json", "memory_path": "memory.md",
+    "goals_path": "goals.md", "goals_done_path": "goals_done.md", "schedule_path": "schedule.json", "memory_path": "memory.md",
     "context_path": "context.md", "pronunciations_path": "pronunciations.json",
     "memory_review_path": "memory_review.md", "memory_backups_dir": "memory_backups",
-    "state_path": "state.json", "screens_dir": "screens", "threads_path": "threads.json",
+    "state_path": "state.json", "hub_session_path": "hub_session.json", "screens_dir": "screens", "threads_path": "threads.json",
     "usage_path": "usage.json", "reply_schema_path": "reply_schema.json", "logs_dir": "logs", "activity_dir": "activity",
 }
 

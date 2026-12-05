@@ -94,6 +94,46 @@ def unchecked_priorities(goals_md: str, limit: int = 3) -> list[str]:
     return _bullet_items(pool)[: max(0, limit)]
 
 
+_DATED = re.compile(r"\((\d{4}-\d{2}-\d{2})\)\s*$")
+
+
+def _section_items(goals_md: str, word: str) -> list[tuple[str, str]]:
+    """(item, date it was added or "") for each open bullet in the first section whose heading has `word`."""
+    for heading, lines in _goal_sections(goals_md):
+        if word in heading.lower():
+            dates = [m.group(1) if (m := _DATED.search(ln.strip())) else "" for ln in lines
+                     if ln.strip().startswith("-") and not re.match(r"^-\s*\[[xX]\]", ln.strip())]
+            return list(zip(_bullet_items(lines), dates))  # both skip the same checked bullets; placeholders have no date
+    return []
+
+
+def goals_review_note(goals_md: str, now: datetime) -> str:
+    """Once a day: what to ask about the goal list, or "" when it's in order."""
+    today = now.date().isoformat()
+    monday = (now.date() - timedelta(days=now.weekday())).isoformat()
+    priorities = _section_items(goals_md, "priorit")
+    stale = [f"{item} ({added[5:]})" for item, added in priorities if added and added < today]
+    asks = []
+    if stale:
+        asks.append(
+            f"Left on their list from earlier days: {'; '.join(stale)}. Ask which still matter today, merge duplicates, "
+            "and offer to drop the rest."
+        )
+    if not [item for item, added in priorities if not added or added >= today]:
+        asks.append("Nothing is set for today: ask for their top 1 to 3 priorities.")
+    week = _section_items(goals_md, "week")
+    if not week or all(added and added < monday for _, added in week):
+        asks.append("This Week is empty or from last week: ask what matters most this week.")
+    if not _section_items(goals_md, "why"):
+        asks.append("Why It Matters is empty: ask once what their long-term goals are really for, and save it in their words.")
+    if not asks:
+        return ""
+    return (
+        "[Goals check, once today. After answering what they said, bring these up one at a time, never in the middle of "
+        "roleplay, venting or a focused task:\n" + "\n".join(f"- {a}" for a in asks) + "]"
+    )
+
+
 def today_blocks(schedule: dict[str, Any], now: datetime, statuses: tuple[str, ...] = PENDING_STATUSES) -> list[dict]:
     d = str(schedule.get("date") or "").strip()
     if d and d != now.date().isoformat():

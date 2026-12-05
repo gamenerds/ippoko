@@ -15,7 +15,7 @@ from ippoko.config import IppokoConfig
 from ippoko.llama_server import LlamaServerBackend, is_llama_model_cached
 from ippoko.models import UTILITY_MODEL, LocalModelChoice, current_local_model, is_complete_mlx_snapshot
 from ippoko.music import NowPlaying, looks_like_music_noise
-from ippoko.screens import SCREEN_READ_PROMPT, parse_screen_reading
+from ippoko.screens import SCREEN_DESCRIBE_PROMPT, SCREEN_READ_PROMPT, parse_screen_reading
 from ippoko.stt import has_resume_listening_evidence
 
 log = logging.getLogger("ippoko.local_llm")
@@ -582,25 +582,32 @@ class LocalBrain:
         return True if token.startswith(yes) else False if token.startswith(no) else None
 
     def read_screen(self, image_path: Path) -> tuple[str, str]:
+        out = self._look(image_path, SCREEN_READ_PROMPT, max_tokens=70)
+        return parse_screen_reading(out) if out else ("", "")
+
+    def describe_screen(self, image_path: Path) -> str:
+        """What's on that screenshot in some detail, for when the user asks for an opinion on it."""
+        return " ".join(self._look(image_path, SCREEN_DESCRIBE_PROMPT, max_tokens=200).split())
+
+    def _look(self, image_path: Path, prompt: str, *, max_tokens: int) -> str:
         if not self.warmup():
-            return "", ""
+            return ""
         try:
             with self._in_use() as ready:
-                out = self._read_screen_unlocked(str(image_path)) if ready else ""
+                return self._read_screen_unlocked(str(image_path), prompt, max_tokens) if ready else ""
         except Exception as exc:
             log.warning("Local model couldn't read %s: %s", image_path.name, exc)
-            return "", ""
-        return parse_screen_reading(out)
+            return ""
 
-    def _read_screen_unlocked(self, image: str) -> str:
-        content: Any = SCREEN_READ_PROMPT  # llama-server takes the image separately
+    def _read_screen_unlocked(self, image: str, prompt: str, max_tokens: int) -> str:
+        content: Any = prompt  # llama-server takes the image separately
         if not self._on_llama(CLASSIFIER_SLOT):
             if self._util_model is None and not current_local_model(self.config).vision:
                 return ""
-            content = [{"type": "image"}, {"type": "text", "text": SCREEN_READ_PROMPT}]
+            content = [{"type": "image"}, {"type": "text", "text": prompt}]
         return self._chat_unlocked(
-            [{"role": "user", "content": content}], max_tokens=70, temperature=0.0, images=[image], slot=CLASSIFIER_SLOT
-        )
+            [{"role": "user", "content": content}], max_tokens=max_tokens, temperature=0.0, images=[image], slot=CLASSIFIER_SLOT
+        ) or ""
 
     def evaluate_turn(
         self,

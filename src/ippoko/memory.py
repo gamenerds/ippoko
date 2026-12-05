@@ -38,6 +38,8 @@ class IppokoState:
     last_nudge_at: str | None = None
     last_nudge_text: str = ""
     nudge_awaiting_reply: bool = False
+    goals_archived_date: str | None = None
+    goals_review_date: str | None = None
     nudge_unanswered_streak: int = 0
     nudge_no_progress_streak: int = 0
     nudge_snoozed_until: str | None = None

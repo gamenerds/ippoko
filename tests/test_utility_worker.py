@@ -15,7 +15,7 @@ import ippoko.daemon as daemon_mod
 import ippoko.local_hub as hub_mod
 from helpers import make_host, say_turn, wait_for
 from ippoko.config import IppokoConfig, load_config
-from ippoko.local_hub import SAVE_JUDGE_PROMPT, LocalVoiceHub
+from ippoko.local_hub import GOAL_ADD_JUDGE_PROMPT, SAVE_JUDGE_PROMPT, LocalVoiceHub
 from ippoko.local_llm import CLASSIFIER_SLOT, HUB_SLOT, LocalBrain
 from ippoko.memory import MemoryStore
 from ippoko.models import UTILITY_MODEL, find_local_model
@@ -108,17 +108,21 @@ def test_utility_model_talks_when_the_chosen_model_cannot_load(brains) -> None:
 class PlanningBrain:
     """Scripted plans, judges that agree unless told otherwise, and a chat model that records what it was told."""
 
-    def __init__(self, *plans: dict | str, reply: dict | None = None, agree: bool = True) -> None:
-        self.plans, self.agree = list(plans), agree
+    def __init__(self, *plans: dict | str, reply: dict | None = None, agree: bool = True, asked_for_goal: bool = True) -> None:
+        self.plans, self.agree, self.asked_for_goal = list(plans), agree, asked_for_goal
+        self.planned_for: list[str] = []
         self.reply = {"speak": "There you go.", "listen_mode": "conversation", **(reply or {})}
         self.events: list[str] = []
         self.told: list[str] = []
 
-    def plan_actions(self, _system: str, _user: str) -> str:
+    def plan_actions(self, _system: str, user: str) -> str:
+        self.planned_for.append(user)
         plan = self.plans.pop(0)
         return plan if isinstance(plan, str) else json.dumps(plan)
 
     def classify_setting(self, system: str, _text: str, **_kw: object) -> str:
+        if system == GOAL_ADD_JUDGE_PROMPT:
+            return "goal" if self.asked_for_goal else "news"
         return "save" if system == SAVE_JUDGE_PROMPT and self.agree else "none"
 
     def classify_route(self, *_a: object, **_kw: object) -> tuple[str, str]:
@@ -247,3 +251,73 @@ def test_the_utility_model_is_marked_and_cannot_be_deleted(tmp_path: Path, monke
     host._on_message({"type": "delete_local_model", "id": UTILITY_MODEL})
     assert wait_for(lambda: host.bridge.send.called) and weights.exists()
     assert [m["id"] for m in host.bridge.send.call_args[0][0]["local_models"] if m["is_utility"]] == [UTILITY_MODEL]
+
+
+# --- Goals ----------------------------------------------------------------------------------------
+
+
+def _goals(tmp_path: Path, today: str, week: str = "- Ship the updater (2026-11-30)", why: str = "- Freedom") -> IppokoConfig:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    cfg.goals_path.write_text(
+        f"# My Goals\n\n## Long-Term / North Star\n- Great job in SF\n\n## Why It Matters\n{why}\n\n"
+        f"## This Week\n{week}\n\n## Today's Top Priorities\n{today}\n",
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def test_news_about_what_they_did_never_becomes_a_new_goal(tmp_path: Path) -> None:
+    cfg = _goals(tmp_path, "- [ ] Keep improving Ippoko (2026-12-01)")
+    brain = PlanningBrain(
+        {"file_updates": [{"file": "goals", "action": "add", "text": "Grab coffee"}]}, asked_for_goal=False
+    )
+    LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain).send("I'm gonna grab some coffee", now=NOW)
+    assert "Grab coffee" not in cfg.goals_path.read_text(encoding="utf-8")
+
+
+def test_saying_they_did_a_goal_checks_it_off_because_the_planner_sees_the_open_goals(tmp_path: Path) -> None:
+    cfg = _goals(tmp_path, "- [ ] Apply to Sony (2026-12-01)")
+    brain = PlanningBrain({"file_updates": [{"file": "goals", "action": "complete", "match": "Apply to Sony"}]})
+    LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain).send("I already applied to Sony", now=NOW)
+    assert "[Open goals: Apply to Sony]" in brain.planned_for[0]
+    assert "- [x] Apply to Sony" in cfg.goals_path.read_text(encoding="utf-8")
+
+
+def test_a_new_day_archives_goals_checked_off_earlier(tmp_path: Path) -> None:
+    cfg = _goals(tmp_path, "- [x] Apply to Sony (2026-11-30)\n- [ ] Keep improving Ippoko (2026-11-30)")
+    LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), PlanningBrain({})).send("hey", now=NOW)
+    goals = cfg.goals_path.read_text(encoding="utf-8")
+    assert "Apply to Sony" not in goals and "Keep improving Ippoko" in goals
+    assert "- [x] Apply to Sony (2026-11-30)" in cfg.goals_done_path.read_text(encoding="utf-8")
+
+
+def test_the_first_work_hours_turn_asks_about_leftover_goals_and_only_once_a_day(tmp_path: Path) -> None:
+    cfg = _goals(tmp_path, "- [ ] Job apps (2026-11-30)\n- [ ] Fix the orb (2026-11-30)")
+    brain = PlanningBrain(*[{}] * 8)
+    hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
+    for said in ("morning", "coffee first", "ok", "what's up", "cool", "thanks", "ok", "and now?"):
+        hub.send(said, now=NOW)
+    asked = [i for i, told in enumerate(brain.told) if "Goals check" in told]
+    assert asked == [3], "after the new conversation's cooldown, and once a day"
+    assert "Left on their list from earlier days: Job apps (11-30); Fix the orb (11-30)" in brain.told[3]
+    assert "Nothing is set for today" in brain.told[3]
+    assert "Pacing" in brain.told[4], "the goals check is a nudge, so the cooldown starts again"
+
+
+def test_the_goals_check_asks_for_this_week_and_why_until_they_are_filled(tmp_path: Path) -> None:
+    from ippoko.nudges import goals_review_note
+
+    today = NOW.date().isoformat()
+    note = goals_review_note(_goals(tmp_path, f"- [ ] Fix the orb ({today})", week="-", why="-").goals_path.read_text(), NOW)
+    assert "This Week is empty or from last week" in note and "Why It Matters is empty" in note
+    assert "Left on their list" not in note and "Nothing is set for today" not in note
+    filled = _goals(tmp_path, f"- [ ] Fix the orb ({today})", week=f"- Ship the updater ({today})").goals_path.read_text()
+    assert goals_review_note(filled, NOW) == ""
+
+
+def test_no_goals_check_after_work_hours(tmp_path: Path) -> None:
+    cfg = _goals(tmp_path, "- [ ] Job apps (2026-11-30)")
+    brain = PlanningBrain({})
+    LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain).send("hey", now=NOW.replace(hour=23))
+    assert "Goals check" not in brain.told[0]

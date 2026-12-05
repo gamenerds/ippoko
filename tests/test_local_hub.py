@@ -111,7 +111,7 @@ def test_apply_file_updates_covers_all_personal_data_files(tmp_path: Path) -> No
 
 def test_reply_max_tokens_caps_the_repair_pass_and_gives_the_reply_100_more_for_its_json(tmp_path: Path) -> None:
     hub, brain = _hub(tmp_path, ["not json at all", '{"speak":"Okay.","listen_mode":"conversation"}'])
-    assert hub.config.local_llm.reply_max_tokens == 690
+    assert hub.config.local_llm.reply_max_tokens == 1024
     hub.config.local_llm.reply_max_tokens = 1000
     hub.send("tell me a long story", now=NOW)
     assert [c["max_tokens"] for c in brain.calls] == [1100, 1000]
@@ -567,3 +567,103 @@ def test_broken_json_is_never_spoken(tmp_path: Path, raw: str, said: str) -> Non
 def test_speakable_keeps_ordinary_text() -> None:
     for text in ("Volume: up a bit!", 'She said "speak up", so I did.', 'Set "volume": up. Done.', "Use {braces} freely."):
         assert speakable(text) == text
+
+
+ASKS_ABOUT_SCREEN = [
+    "Check my screen and tell me what you think about it.",
+    "Can you look at my screen?",
+    "take a look at my main monitor",
+    "What's on my screen right now?",
+    "Can you see my screen?",
+    "have a quick look at the display",
+]
+NOT_ABOUT_SCREEN = [
+    "I need a new monitor stand",
+    "my screen time is way too high",
+    "check my calendar",
+    "what do you think about pizza tonight?",
+]
+
+
+def test_asks_about_screen_matches_requests_to_look_and_nothing_else() -> None:
+    from ippoko.screens import asks_about_screen
+
+    assert [t for t in ASKS_ABOUT_SCREEN if not asks_about_screen(t)] == []
+    assert [t for t in NOT_ABOUT_SCREEN if asks_about_screen(t)] == []
+
+
+def _last_prompt(brain: FakeChatBrain) -> str:
+    return brain.calls[-1]["messages"][-1]["content"]
+
+
+def test_asking_to_check_the_screen_takes_screenshots_and_gives_the_reply_what_they_show(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ippoko import local_hub
+    from ippoko.screens import Screenshot
+
+    hub, brain = _hub(tmp_path)
+    brain.describe_screen = lambda path: {"1.jpg": "A Figma mockup of a pricing page titled 'Go Pro'"}.get(path.name, "")
+    monkeypatch.setattr(
+        local_hub, "capture_screens",
+        lambda out_dir, now, **_: [Screenshot(out_dir / "1.jpg", "external monitor, their main work screen")],
+    )
+    hub.send("Check my screen and tell me what you think about it.", now=NOW)
+    assert "external monitor, their main work screen: A Figma mockup of a pricing page titled 'Go Pro'" in _last_prompt(brain)
+
+
+def test_asking_to_check_the_screen_without_a_screenshot_says_it_cannot_see(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ippoko import local_hub
+
+    hub, brain = _hub(tmp_path)
+    brain.describe_screen = lambda path: "anything"
+    monkeypatch.setattr(local_hub, "capture_screens", lambda out_dir, now, **_: [])
+    hub.send("look at my screen", now=NOW)
+    assert "no screenshot could be read" in _last_prompt(brain)
+
+
+def test_ordinary_turns_take_no_screenshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ippoko import local_hub
+
+    hub, _ = _hub(tmp_path)
+    monkeypatch.setattr(local_hub, "capture_screens", lambda *a, **k: pytest.fail("took a screenshot"))
+    hub.send("what should I cook tonight?", now=NOW)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"speak":"Since you insist...","listen_mode":"conversation"}\nThe two of us step out of the shadows and take your hands.',
+        '{"speak":"Since you insist...","listen_mode":"conversation","scenario":"The two of us step out of the shadows and take your hands."}',
+    ],
+)
+def test_a_story_written_outside_speak_is_still_spoken(tmp_path: Path, raw: str) -> None:
+    hub, _ = _hub(tmp_path, [raw])
+    reply = hub.send("tell me a long story", now=NOW).reply
+    assert reply.startswith("Since you insist...") and "take your hands." in reply
+
+
+def test_a_restart_keeps_the_conversation_and_its_rules(tmp_path: Path) -> None:
+    hub, _ = _hub(tmp_path, ['{"speak":"Two of me, coming right up.","listen_mode":"conversation"}'])
+    hub.send("tell me the scenario with two of you", now=NOW)
+
+    restarted = LocalVoiceHub(hub.config, MemoryStore(hub.config), ThreadRegistry(hub.config), brain := FakeChatBrain([]))
+    restarted.send("give me that scenario again", now=NOW)
+    told = json.dumps(brain.calls[-1]["messages"])
+    assert "tell me the scenario with two of you" in told and "Two of me, coming right up." in told
+    assert restarted._turn_count == 2
+
+    next_day = LocalVoiceHub(hub.config, MemoryStore(hub.config), ThreadRegistry(hub.config), brain := FakeChatBrain([]))
+    next_day.send("morning", now=NOW.replace(day=2))
+    assert "two of you" not in json.dumps(brain.calls[-1]["messages"]), "a new day still starts a new conversation"
+
+
+def test_starting_a_new_conversation_is_remembered_across_a_restart(tmp_path: Path) -> None:
+    hub, _ = _hub(tmp_path)
+    hub.send("remember the lizard", now=NOW)
+    hub.reset()
+    restarted = LocalVoiceHub(hub.config, MemoryStore(hub.config), ThreadRegistry(hub.config), brain := FakeChatBrain([]))
+    restarted.send("hi", now=NOW)
+    assert "lizard" not in json.dumps(brain.calls[-1]["messages"])

@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -12,15 +13,17 @@ from typing import TYPE_CHECKING, Any
 from ippoko.activity import asks_about_day, timeline_for_local_hub
 from ippoko.audio import adjust_macos_volume
 from ippoko.cancel import TurnCancelled, check_cancelled
-from ippoko.config import IppokoConfig, parse_hhmm, read_memory, write_atomic, write_json_atomic, write_memory
+from ippoko.config import IppokoConfig, parse_hhmm, read_json, read_memory, write_atomic, write_json_atomic, write_memory
 from ippoko.local_llm import CLASSIFIER_SLOT, HUB_SLOT
 from ippoko.memory import MemoryStore
 from ippoko.models import current as current_model
 from ippoko.models import current_local_model
+from ippoko.nudges import goals_review_note, is_work_time, unchecked_priorities
 from ippoko.pronounce import Pronouncer
 from ippoko.registry import ThreadRegistry
 from ippoko.reply_stream import ReplyStream
 from ippoko.router import discover_projects
+from ippoko.screens import asks_about_screen, capture_screens
 from ippoko.t3_client import (
     PERSONALITY_PROMPTS,
     T3Reply,
@@ -188,7 +191,7 @@ def _update_goals(config: IppokoConfig, action: str, item: dict[str, Any], today
         sec_key = str(item.get("section") or "today").strip().lower()
         heading = _GOAL_SECTIONS.get(sec_key, "Today's Top Priorities")
         dated = body if _DATE_RE.search(body) else f"{body} ({today})"
-        bullet = f"- [ ] {dated}" if heading == "Today's Top Priorities" else f"- {body}"
+        bullet = f"- [ ] {dated}" if heading == "Today's Top Priorities" else f"- {dated}" if heading == "This Week" else f"- {body}"
         updated, changed = _insert_bullet_in_section(lines, heading, bullet, dedupe_text=body)
         if not changed:
             return None
@@ -215,6 +218,22 @@ def _update_goals(config: IppokoConfig, action: str, item: dict[str, Any], today
         write_atomic(path, "\n".join(lines).rstrip() + "\n")
         return f"goals.md: removed '{removed[:60]}'"
     return None
+
+
+def archive_done_goals(config: IppokoConfig, today: str) -> int:
+    """Move checked-off goals to goals_done.md. Run at the start of a day, so they were all done on an earlier one."""
+    path = config.goals_path
+    if not path.exists():
+        return 0
+    lines = path.read_text(encoding="utf-8").splitlines()
+    done = [ln.strip() for ln in lines if re.match(r"^\s*-\s*\[[xX]\]", ln)]
+    if not done:
+        return 0
+    archive = config.goals_done_path
+    old = archive.read_text(encoding="utf-8").rstrip() + "\n" if archive.exists() else "# Done Goals\n"
+    write_atomic(archive, old + f"\n## Archived {today}\n" + "\n".join(done) + "\n")
+    write_atomic(path, "\n".join(ln for ln in lines if ln.strip() not in done).rstrip() + "\n")
+    return len(done)
 
 
 def _update_memory(config: IppokoConfig, action: str, item: dict[str, Any], today: str) -> str | None:
@@ -483,10 +502,11 @@ def _extract_balanced_object(text: str) -> str | None:
     return None
 
 
-_REPLY_KEY = (
-    r"(?:speak|listen_mode|session_timeout_sec|pause_tolerance_sec|checkin_phrase|volume|awake_confirmed|quiet_until"
-    r"|screen_activity|escalate_build|file_updates)"
+_REPLY_KEYS = (
+    "speak", "listen_mode", "session_timeout_sec", "pause_tolerance_sec", "checkin_phrase", "volume", "awake_confirmed",
+    "quiet_until", "screen_activity", "escalate_build", "file_updates",
 )
+_REPLY_KEY = f"(?:{'|'.join(_REPLY_KEYS)})"
 _CONTROL_TOKEN = re.compile(r"</?s>|\[/?(?:INST|TOOL_CALLS|AVAILABLE_TOOLS|SYSTEM_PROMPT)\]|<\|[a-z_]+\|>")
 _UNQUOTED_KEY = re.compile(rf"([{{,]\s*)({_REPLY_KEY})(\s*:)")
 _SPEAK_START = re.compile(r"""["“”]?\bspeak["“”]?\s*:\s*["“”]""")
@@ -515,6 +535,20 @@ def speakable(text: str) -> str:
         text = (rest[: end.start()] if end else rest).replace("\\n", "\n").replace('\\"', '"')
     text = _NEXT_KEY.sub("", _JSON_TAIL.sub("", text)).strip()
     return _LOST_REPLY if not text or text.startswith("{") else text
+
+
+def dropped_prose(raw: str, out: dict[str, Any]) -> str:
+    """
+    Words a model wrote outside `speak`: under a key it made up ("scenario", "story"), or after the JSON closed. Roleplay
+    models do both: a one-line teaser in `speak`, then the story where nobody reads it aloud.
+    """
+    extra = [v.strip() for k, v in out.items() if k not in _REPLY_KEYS and isinstance(v, str) and len(v.split()) > 5]
+    text = _before_control_tokens(raw)
+    if (obj := _extract_balanced_object(text)) is not None:
+        tail = re.sub(r"^```\s*|\s*```$", "", text[text.find(obj) + len(obj) :].strip()).strip()
+        if len(tail.split()) > 5 and not tail.startswith("{"):
+            extra.append(tail)
+    return "\n\n".join(extra)
 
 
 _OBJECT_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*\\?(?:"|$)|[{}\[\]]|\bspeak\b', re.DOTALL)
@@ -590,7 +624,7 @@ def build_local_hub_system_prompt(config: IppokoConfig) -> str:
     projects = _known_project_aliases(config)
     return f"""You are {name}, Mac voice assistant & ADHD friend. You run on {current_local_model(config).label}, local. Builds run on {current_model(config).label}, not you (memory.md may be stale).
 {style}{extra_style}
-1-3 sentences (more if asked/schedules), no markdown/URLs. Never reuse lines/catchphrases. [Now playing]: light mention.
+No markdown/URLs. Stories: write ALL of it now, no teasers. Never reuse lines/catchphrases. [Now playing]: light mention.
 Commands/complaints/questions: handle ONLY that until resolved; never call it stalling/deflection or add a work/morning/guilt push.
 Coach ADHD/goals ONLY on work talk/check-ins, NEVER when `Off hours`; nudge at most every 3-4 turns. For jokes, flirting, or roleplay, go with it; don't steer back to ADHD/work.
 NEVER assume phone use, scrolling or slacking without proof (their words or a screenshot). You can't see them or their phone; memory.md is history, not now.
@@ -625,7 +659,7 @@ volume: ONLY when told to change loudness: "up" (a bit louder)|"down" (a bit qui
 escalate_build: {{"task","project"}} ONLY when told to write, fix or build code, or when they accept the assistant's offer to. "I'm coding" or "I'm building X" is their own work: {{}}. Projects: {_known_project_aliases(config)}
 awake_confirmed: true ONLY for "I'm up", "out of bed" or "at my desk"; false for "still in bed" or "not up". "good morning" is neither: {{}}
 file_updates: list, ONLY when told to add, save, change, complete or remember something, never to log a chat, request or mood:
-"file":"goals" add(section today|week|north_star|why, text), complete(match)
+"file":"goals" add(section today|week|north_star|why, text) ONLY when told to add a goal or answering the assistant's question about goals; a goal is a task still to do ("Apply to Sony"), never a past or passing action. complete(match) when they say they did one of the [Open goals]. Their news ("I applied to 3 jobs", "grabbing coffee") is no goal: {{}}
 "file":"memory" add(text), replace(match, text)
 "file":"schedule" add(time "HH:MM", title, duration_min), update(match, time, status done|active|skipped)
 "file":"context" add(text)
@@ -640,6 +674,17 @@ User: Good morning!
 {{}}
 User: I called Ana, mark it done.
 {{"file_updates":[{{"file":"goals","action":"complete","match":"Call Ana"}}]}}
+[Open goals: Apply to Sony; Keep improving Ippoko]
+User: I already applied to Sony.
+{{"file_updates":[{{"file":"goals","action":"complete","match":"Apply to Sony"}}]}}
+[Open goals: Keep improving Ippoko]
+User: I applied to multiple jobs and finished the project.
+{{}}
+User: I'm gonna go grab some coffee.
+{{}}
+[Previous turn, already handled | User: good morning | Assistant: Want to keep "Job apps" for today, or drop it?]
+User: drop it
+{{"file_updates":[{{"file":"goals","action":"remove","match":"Job apps"}}]}}
 User: Make the system volume 2x louder.
 {{"volume":"*2"}}
 User: I'm building my site, stop nagging me.
@@ -656,6 +701,30 @@ User: I'm out of bed.
 {{"awake_confirmed":true}}
 User: What's next today?
 {{}}"""
+
+
+GOAL_ADD_JUDGE_PROMPT = """A voice assistant keeps the user's goal list. Read the assistant's previous line and what the user just said (speech recognition, may be garbled). Did the user ask for a NEW goal on the list?
+
+Reply with exactly one word:
+goal   they tell it to add or set a goal, priority or task for today, this week or long term, or name their goals when the assistant asked for them
+news   anything else: what they did, are doing or are about to do ("I applied to Sony", "grabbing coffee", "closing Facebook"), checking a goal off, chat
+
+Examples:
+User: add a goal to call Ana -> goal
+Assistant: What are your top priorities today? / User: apply to two jobs and fix the orb -> goal
+User: this week I want to ship the updater -> goal
+User: I already applied to Sony -> news
+User: I'm gonna grab some coffee -> news
+User: I finished the project and made a summary of my month -> news
+User: I'm closing Facebook, okay? -> news"""
+
+
+def _is_goal_add(update: Any) -> bool:
+    return (
+        isinstance(update, dict)
+        and _FILE_ALIASES.get(str(update.get("file") or "").strip().lower()) == "goals"
+        and str(update.get("action") or "").strip().lower() in ("add", "append")
+    )
 
 
 SAVE_JUDGE_PROMPT = """A voice assistant keeps the user's goals, schedule, memory notes and word pronunciations. Read the assistant's previous line and what the user just said (speech recognition, may be garbled). Did the user order a change to them?
@@ -710,6 +779,15 @@ _BUILD_STARTED_NOTE = (
 )
 
 
+_SCREEN_NOTE = (
+    "[They asked you to look at their screen. Screenshots of every display were taken just now and an on-device "
+    "model described them (you don't get the images). Answer from this, and give your honest opinion:\n{notes}]"
+)
+_NO_SCREEN_NOTE = (
+    "[They asked you to look at their screen, but no screenshot could be read just now (no Screen Recording "
+    "permission, or the vision model is off). Say so plainly; never pretend you can see it or say you're looking.]"
+)
+
 _DAY_NOTE = (
     "[Their day so far, recorded on this Mac. It shows where they were, not what they got done, and may have gaps. "
     "Answer their question from it, with no judging or pushing:\n{timeline}]"
@@ -733,6 +811,7 @@ class LocalVoiceHub:
         self._turn_count = 0
         self._turns_since_nudge = 0
         self._date = ""
+        self._load_session()
         self._warm_hash = ""
         self._prewarm_inflight = threading.Event()
 
@@ -742,6 +821,31 @@ class LocalVoiceHub:
             self._turn_count = 0
             self._turns_since_nudge = 0
             self._date = ""
+            self._save_session()
+
+    def _load_session(self) -> None:
+        """Pick the conversation up where it was: a restart doesn't undo what was said, and the usual rules still apply."""
+        saved = read_json(self.config.hub_session_path, {})
+        history = saved.get("history") if isinstance(saved, dict) else None
+        if not isinstance(history, list) or not all(
+            isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str) for m in history
+        ):
+            return
+        self._history = history[-_MAX_HISTORY_MESSAGES:]
+        self._turn_count = int(saved.get("turn_count") or 0)
+        self._turns_since_nudge = int(saved.get("turns_since_nudge") or 0)
+        self._date = str(saved.get("date") or "")
+        if self._history:
+            log.info("Resumed the conversation from %s (%d turns)", self._date, self._turn_count)
+
+    def _save_session(self) -> None:
+        try:
+            write_json_atomic(self.config.hub_session_path, {
+                "date": self._date, "turn_count": self._turn_count, "turns_since_nudge": self._turns_since_nudge,
+                "history": self._history,
+            })
+        except OSError as exc:
+            log.warning("Couldn't save the conversation (%s); a restart will forget it.", exc)
 
     def _needs_rollover(self, now: datetime) -> bool:
         today = now.date().isoformat()
@@ -852,6 +956,40 @@ class LocalVoiceHub:
             return ""
         return "On-device vision reading of those screenshots:\n" + "\n".join(notes)
 
+    def _look_at_screens(self, now: datetime) -> str:
+        """Screenshot every display and describe each one, for a user who asked what we think of their screen."""
+        describe = getattr(self.brain, "describe_screen", None)
+        notes: list[str] = []
+        if describe is not None:
+            with tempfile.TemporaryDirectory(prefix="ippoko-screen-") as tmp:
+                for shot in capture_screens(Path(tmp), now, max_px=self.config.nudges.screenshot_max_px):
+                    if seen := describe(shot.path):
+                        notes.append(f"- {shot.label}: {seen}")
+        log.info("Looked at the screen on request: %d display(s) described", len(notes))
+        return _SCREEN_NOTE.format(notes="\n".join(notes)) if notes else _NO_SCREEN_NOTE
+
+    def _archive_done_goals_once_a_day(self, today: str) -> None:
+        with self.memory.edit_state() as state:
+            if state.goals_archived_date == today:
+                return
+            state.goals_archived_date = today
+        if moved := archive_done_goals(self.config, today):
+            log.info("Archived %d finished goal(s) to %s", moved, self.config.goals_done_path.name)
+
+    def _goals_check_once_a_day(self, now: datetime) -> str:
+        """The note asking about leftover or missing goals, on the first work-hours turn of the day."""
+        today = now.date().isoformat()
+        if not is_work_time(self.config, now):
+            return ""
+        with self.memory.edit_state() as state:
+            if state.goals_review_date == today:
+                return ""
+            state.goals_review_date = today
+        note = goals_review_note(self.memory.read_goals(), now)
+        if note:
+            log.info("Goals check for today: %s", note.splitlines()[1:])
+        return note
+
     def _last_reply(self) -> str:
         return json.loads(self._history[-1]["content"])["speak"] if self._history else ""
 
@@ -862,7 +1000,8 @@ class LocalVoiceHub:
         last_turn = ""
         if self._history:
             last_turn = f"[Previous turn, already handled | {self._history[-2]['content'][:200]} | Assistant: {self._last_reply()[:300]}]"
-        user_prompt = "\n".join(b for b in (time_header, last_turn, f"User: {spoken_text}") if b)
+        open_goals = f"[Open goals: {'; '.join(unchecked_priorities(self.memory.read_goals(), limit=20)) or 'none'}]"
+        user_prompt = "\n".join(b for b in (time_header, open_goals, last_turn, f"User: {spoken_text}") if b)
         try:
             raw = self.brain.plan_actions(build_tool_planner_prompt(self.config), user_prompt)
             plan = parse_hub_json(raw or "")
@@ -881,6 +1020,11 @@ class LocalVoiceHub:
             heard = f"Assistant: {last_line[-240:]} / User: {spoken_text}" if last_line else f"User: {spoken_text}"
             if not self.brain.classify_setting(SAVE_JUDGE_PROMPT, heard, max_tokens=3).lower().startswith("save"):
                 del plan["file_updates"]
+            elif any(_is_goal_add(u) for u in plan["file_updates"]) and not self.brain.classify_setting(
+                GOAL_ADD_JUDGE_PROMPT, heard, max_tokens=3
+            ).lower().startswith("goal"):
+                log.info("Dropped a planned new goal: they didn't ask for one")
+                plan["file_updates"] = [u for u in plan["file_updates"] if not _is_goal_add(u)]
         if build := _escalate_build_from_output(plan):
             projects = [pm.name for pm in discover_projects(self.config).values() if not pm.is_scratch]
             verdict, project = self.brain.classify_route(spoken_text, projects, last_assistant_line=last_line)
@@ -970,13 +1114,17 @@ class LocalVoiceHub:
             elif not self._date:
                 self._date = today
 
-            system_prompt, system_content, time_header = self._build_system_content(now)
             proactive = spoken_text.startswith("[PROACTIVE EVENT")
+            self._archive_done_goals_once_a_day(today)
+            system_prompt, system_content, time_header = self._build_system_content(now)
             said = spoken_text if proactive else f"User (spoken): {spoken_text}"
             vision_note = self._read_unparsed_screenshots(spoken_text) if proactive else ""
             nudging = proactive or "accountability check-in" in extra_context.lower()
             turns_since_nudge = 0 if nudging else self._turns_since_nudge + 1
             pacing_note = _PACING_NOTE if 0 < turns_since_nudge <= NUDGE_COOLDOWN_TURNS else ""
+            goals_note = "" if proactive or nudging or pacing_note else self._goals_check_once_a_day(now)
+            if goals_note:
+                turns_since_nudge = 0  # asking about goals is a nudge: the next few turns stay clear of it
             plan = None if proactive else self._plan_actions(spoken_text, time_header)
             if not proactive:
                 chosen = [k for k, v in (plan or {}).items() if v or v is False]
@@ -987,9 +1135,10 @@ class LocalVoiceHub:
             done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
             timeline = timeline_for_local_hub(self.config, now) if not proactive and asks_about_day(spoken_text) else ""
             day_note = _DAY_NOTE.format(timeline=timeline) if timeline else ""
+            screen_note = self._look_at_screens(now) if not proactive and asks_about_screen(spoken_text) else ""
             build_note = _BUILD_STARTED_NOTE if _escalate_build_from_output(plan) else ""
             # `system_content` stays as it was before any file update, so its KV cache is reused; `done_note` has the news.
-            user_blocks = [b for b in (time_header, extra_context, vision_note, day_note, pacing_note, done_note, build_note, said) if b]
+            user_blocks = [b for b in (time_header, extra_context, vision_note, screen_note, day_note, goals_note, pacing_note, done_note, build_note, said) if b]
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_content},
                 *self._history[-_MAX_HISTORY_MESSAGES:],
@@ -1020,6 +1169,11 @@ class LocalVoiceHub:
             escalate = None if plan is None and (proactive or timeline) else _escalate_build_from_output(actions)
 
             speak, listen = _listen_control_from_output(out, self.config)
+            if speak and out is not None and (extra := dropped_prose(raw, out)):
+                log.info("Speaking %d chars the model wrote outside `speak`", len(extra))
+                speak = f"{speak}\n\n{extra}"
+            if len(raw) > 2 * len(speak or "") + 200:
+                log.info("Raw reply much longer than what's said (%d chars): %r", len(raw), raw[:3000])
             reply_text = speakable(raw if speak is None else speak) if speak != "" else ""
             if stream is not None:
                 reply_text = stream.finish(reply_text)
@@ -1036,6 +1190,7 @@ class LocalVoiceHub:
                 self._history = self._history[-_MAX_HISTORY_MESSAGES:]
             self._turn_count += 1
             self._turns_since_nudge = turns_since_nudge if turns_since_nudge <= NUDGE_COOLDOWN_TURNS else 0
+            self._save_session()
 
             return T3Reply(
                 thread_id="",

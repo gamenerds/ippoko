@@ -183,7 +183,7 @@ def restore_wake_volume(memory: MemoryStore) -> bool:
 STANDBY_MODE_NOTE = (
     "[The mic is in standby (wake-word mode): right after you speak, the user can reply briefly without saying "
     "the assistant's name; after that short window it only hears them when they say the name. The mode only "
-    "changes when the user asks, so don't promise to keep listening. Keep it short. Use listen_mode conversation; "
+    "changes when the user asks, so don't promise to keep listening. Use listen_mode conversation; "
     "use standby if they ask you to go quiet, are talking to someone else, or if the transcript looks like ambient "
     "noise / gibberish so the mic closes immediately.]"
 )
