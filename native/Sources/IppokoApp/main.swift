@@ -337,7 +337,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         button.image = NSImage(systemSymbolName: s.stateSymbol, accessibilityDescription: "\(s.assistantName): \(s.liveModeLabel)")
         button.image?.isTemplate = true
         button.imagePosition = .imageLeading
-        button.toolTip = "\(s.assistantName): \(s.daemonState == "listening" ? s.liveModeLabel : s.shownDetail)"
+        button.toolTip = "\(s.assistantName): \(s.micDenied ? s.shownDetail : (s.daemonState == "listening" ? s.liveModeLabel : s.stateDetail))"
         button.title = " " + (s.toast.isEmpty ? name : s.toast)
     }
 

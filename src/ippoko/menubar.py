@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import subprocess
 import threading
+from datetime import time
 
 import rumps
 
 from ippoko.cli import STATE_ICONS
-from ippoko.config import IppokoConfig, ensure_macos
+from ippoko.config import IppokoConfig, ensure_macos, fmt_clock
 from ippoko.daemon import DaemonState, IppokoDaemon
 from ippoko.tts import VOICE_PRESETS
 from ippoko.voice_settings import MODES, focus_label, next_in, set_voice_preset
@@ -104,8 +105,10 @@ class IppokoMenuBarApp(rumps.App):
         sender.title = "Unmute Microphone" if self._muted else "Mute Microphone"
 
     def _confirm_awake(self, _sender: object) -> None:
-        self.daemon.memory.confirm_awake()
-        self._notify("Awake Confirmed", "Morning wake-up pestering paused until tomorrow 7:00 AM.")
+        self.daemon.confirm_awake()
+        pester = self.config.morning_pester
+        start = fmt_clock(time(pester.start_hour, pester.start_minute))
+        self._notify("Awake Confirmed", f"Morning wake-up pestering paused until tomorrow {start}.")
 
     def _open(self, path: object) -> None:
         subprocess.Popen(["open", str(path)])
