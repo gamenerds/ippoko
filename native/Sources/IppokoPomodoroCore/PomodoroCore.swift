@@ -101,8 +101,8 @@ public struct PomodoroSnapshot: Equatable, Decodable, Sendable {
             }
         case let .setRemaining(minutes):
             guard isActive else { return self }
-            let sec = Self.clamp(minutes) * 60, elapsed = max(0, totalSec - remainingSeconds(at: now))
-            (next.totalSec, next.remainingSec) = (elapsed + sec, sec)
+            let sec = Self.clamp(minutes) * 60
+            (next.totalSec, next.remainingSec) = (sec, sec)
             next.endsAt = status == .running ? now + Double(sec) : nil
         case let .setDefault(phase, minutes):
             if phase == .work { next.workMinutes = Self.clamp(minutes) }

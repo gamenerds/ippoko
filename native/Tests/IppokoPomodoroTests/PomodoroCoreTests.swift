@@ -150,7 +150,8 @@ final class PomodoroCommandTests: XCTestCase {
         let s = running.applying(.setRemaining(minutes: 20), now: now + 300)
         XCTAssertEqual(s.remainingSeconds(at: now + 300), 1200)
         XCTAssertEqual(s.status, .running)
-        XCTAssertEqual(s.progress(at: now + 300), 1200.0 / 1500.0, accuracy: 1e-9, "the 5 minutes already spent still count")
+        XCTAssertEqual(s.totalSec, 1200, "matches the backend's adjust(), which resets the phase length to the new minutes")
+        XCTAssertEqual(s.progress(at: now + 300), 1, accuracy: 1e-9)
 
         let paused = running.applying(.pause, now: now).applying(.setRemaining(minutes: 3), now: now + 50)
         XCTAssertEqual(paused.status, .paused)

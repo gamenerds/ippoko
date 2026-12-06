@@ -41,7 +41,7 @@ struct PomodoroCard: View {
         VStack(spacing: 0) {
             PomodoroClock(snapshot: state.pomodoro) { header(now: $0) }
             if state.pomodoroExpanded {
-                PomodoroDialView(state: state, app: app)
+                PomodoroDialView(state: state, app: app, showPhaseBadge: false)
                     .padding(.top, 12).padding(.bottom, 2)
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
             }
@@ -101,6 +101,7 @@ struct PomodoroCard: View {
 struct PomodoroDialView: View {
     @ObservedObject var state: AppState
     let app: IppokoAppDelegate
+    var showPhaseBadge = true
     /// The phase the dial sets while idle.
     @State private var idlePhase = PomodoroPhase.work
     /// The minute under the pointer while the knob is held.
@@ -117,7 +118,7 @@ struct PomodoroDialView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            topBar
+            if !p.isActive || showPhaseBadge || p.completed > 0 { topBar }
             PomodoroClock(snapshot: p) { dial(seconds: seconds(at: $0)) }
             actions
         }
@@ -133,7 +134,11 @@ struct PomodoroDialView: View {
 
     private var topBar: some View {
         HStack(spacing: 8) {
-            if p.isActive { phaseBadge } else { phasePicker }
+            if p.isActive {
+                if showPhaseBadge { phaseBadge }
+            } else {
+                phasePicker
+            }
             Spacer(minLength: 0)
             if p.completed > 0 { completedBadge }
         }
@@ -272,7 +277,7 @@ struct PomodoroDialView: View {
                     .overlay(Circle().strokeBorder(LinearGradient(colors: [.white.opacity(0.5), .clear], startPoint: .top, endPoint: .bottom), lineWidth: 1))
                 VStack(spacing: 1) {
                     Text(PomodoroSnapshot.formatCountdown(seconds))
-                        .font(.system(size: 30, weight: .bold, design: .rounded)).monospacedDigit()
+                        .font(.system(size: 26, weight: .bold, design: .rounded)).monospacedDigit()
                         .contentTransition(.numericText(countsDown: true))
                     hubCaption
                 }
