@@ -125,7 +125,20 @@ def _checkins_off_note(config: IppokoConfig, state: IppokoState, now: datetime) 
     return f"{note}; they resume {day} at {fmt_clock(resume)}"
 
 
-def describe_proactive_schedule(config: IppokoConfig, state: IppokoState, now: datetime) -> str:
+_ASKS_ABOUT_SCHEDULE_RE = re.compile(
+    r"\b(?:check(?:ed|ing)?[- ]?ins?|nudge[sd]?|nag(?:ging)?|pester(?:ing)?|alarm|wake(?:\s+me)?\s+up|remind(?:er)?s?|"
+    r"quiet\s+hours?|work\s+hours?|schedule)\b",
+    re.IGNORECASE,
+)
+
+
+def asks_about_schedule(text: str) -> bool:
+    return _ASKS_ABOUT_SCHEDULE_RE.search(text) is not None
+
+
+def describe_proactive_schedule(
+    config: IppokoConfig, state: IppokoState, now: datetime, *, include_off_hours: bool = True
+) -> str:
     part = ""
     today = now.date()
     if wake_pending(config, state, now):
@@ -148,7 +161,8 @@ def describe_proactive_schedule(config: IppokoConfig, state: IppokoState, now: d
         due = should_nudge(config, state, now).due_at
         if due is not None and now < due <= now + timedelta(hours=3):
             part = f"next automatic check-in around {fmt_clock(due)}"
-    part = "; ".join(p for p in (part, _checkins_off_note(config, state, now)) if p)
+    off_note = _checkins_off_note(config, state, now) if include_off_hours else ""
+    part = "; ".join(p for p in (part, off_note) if p)
     if not part:
         return ""
     return f"[Daemon schedule (runs on its own): {part}. If you promise a break or a time, set `quiet_until` so it holds until then.]"

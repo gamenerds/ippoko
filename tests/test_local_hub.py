@@ -111,7 +111,7 @@ def test_apply_file_updates_covers_all_personal_data_files(tmp_path: Path) -> No
 
 def test_reply_max_tokens_caps_the_repair_pass_and_gives_the_reply_100_more_for_its_json(tmp_path: Path) -> None:
     hub, brain = _hub(tmp_path, ["not json at all", '{"speak":"Okay.","listen_mode":"conversation"}'])
-    assert hub.config.local_llm.reply_max_tokens == 1024
+    assert hub.config.local_llm.reply_max_tokens == 2048
     hub.config.local_llm.reply_max_tokens = 1000
     hub.send("tell me a long story", now=NOW)
     assert [c["max_tokens"] for c in brain.calls] == [1100, 1000]
@@ -453,21 +453,26 @@ def test_live_context_drops_templates_and_old_noise_without_touching_the_files(t
     assert cfg.goals_path.read_text(encoding="utf-8") == goals
 
 
-def test_after_work_hours_every_hub_turn_says_the_workday_is_over(tmp_path: Path) -> None:
+def test_after_work_hours_every_hub_turn_marks_off_hours_without_work_priming(tmp_path: Path) -> None:
     hub, brain = _hub(tmp_path)
     hub.config.nudges.work_start, hub.config.nudges.work_end = "09:00", "20:00"
     hub.config.goals_path.write_text("# Today's Top Priorities\n- Apply to 10 jobs\n", encoding="utf-8")
 
     def turn_sent(now: datetime) -> str:
-        hub.send("I'm playing a game now, I'm done with work for today", now=now)
+        hub.send("Continue the scenario.", now=now)
         return brain.calls[-1]["messages"][-1]["content"]
 
     assert "Off hours" not in turn_sent(datetime(2026, 12, 3, 14, 0))
     for evening in (datetime(2026, 12, 3, 20, 0), datetime(2026, 12, 3, 22, 30), datetime(2026, 12, 4, 1, 0)):
         sent = turn_sent(evening)
-        assert "Off hours: their workday is over" in sent and "Open tabs" in sent
+        assert "Off hours" in sent
+        assert "ADHD accountability buddy" not in sent and "[Pacing:" not in sent
 
-    assert "NEVER when `Off hours`" in build_local_hub_system_prompt(hub.config)
+    from ippoko.t3_client import build_hub_persona
+
+    local_rules = build_local_hub_system_prompt(hub.config).splitlines()[1:6]
+    cloud_rules = build_hub_persona(hub.config).splitlines()[1:6]
+    assert local_rules == cloud_rules, "local and cloud hubs share the same core behavior rules"
 
 
 def test_the_hub_sees_its_own_volume_actions_in_the_history(tmp_path: Path) -> None:
@@ -667,3 +672,132 @@ def test_starting_a_new_conversation_is_remembered_across_a_restart(tmp_path: Pa
     restarted = LocalVoiceHub(hub.config, MemoryStore(hub.config), ThreadRegistry(hub.config), brain := FakeChatBrain([]))
     restarted.send("hi", now=NOW)
     assert "lizard" not in json.dumps(brain.calls[-1]["messages"])
+
+
+def test_long_turns_stay_verbatim_next_turn_and_compact_once_older(tmp_path: Path) -> None:
+    long_user = "Here is all the background for my story request. " * 20
+    long_story = "A long sentence about the sea and the lighthouse at the end. " * 25
+    compacted_calls: list[tuple[str, str]] = []
+
+    class CompactingBrain(FakeChatBrain):
+        def compact_turn(self, role: str, text: str) -> str:
+            compacted_calls.append((role, text))
+            return f"compact-{role}: kept all points"
+
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    brain = CompactingBrain([json.dumps({"speak": long_story, "listen_mode": "conversation"})])
+    hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
+
+    reply = hub.send(long_user, now=NOW).reply
+    assert reply == long_story.strip()
+
+    # Turn 2: immediate follow-up sees the full prior user prompt and full story verbatim (no 400/600 char truncation)
+    hub.send("what happened at the lighthouse?", now=NOW)
+    turn2_msgs = brain.calls[-1]["messages"]
+    assert long_user.strip() in turn2_msgs[-3]["content"]
+    assert json.loads(turn2_msgs[-2]["content"])["speak"] == long_story.strip()
+
+    # Once Turn 1 ages past the latest pair, background compaction summarizes the longest entry first (at most one per turn)
+    assert wait_for(lambda: len(compacted_calls) == 1)
+    assert wait_for(lambda: "compact-assistant: kept all points" in hub.config.hub_session_path.read_text(encoding="utf-8"))
+
+    hub.send("and after that?", now=NOW)
+    turn3_msgs = brain.calls[-1]["messages"]
+    assert json.loads(turn3_msgs[2]["content"])["speak"] == "compact-assistant: kept all points"
+
+    # Next turn compacts the remaining long user message from Turn 1
+    assert wait_for(lambda: len(compacted_calls) == 2)
+    assert wait_for(lambda: "compact-user: kept all points" in hub.config.hub_session_path.read_text(encoding="utf-8"))
+    hub.send("one more thing", now=NOW)
+    turn4_msgs = brain.calls[-1]["messages"]
+    assert "compact-user: kept all points" in turn4_msgs[1]["content"]
+
+
+def test_history_drops_oldest_pairs_to_stay_within_context_budget(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    cfg.local_llm.llama_ctx_size = 8192
+    cfg.local_llm.reply_max_tokens = 1024
+    # No compact_turn on FakeChatBrain -> full long replies stay in history until budget drops oldest pairs
+    replies = [json.dumps({"speak": f"Story {i} " + ("word " * 700), "listen_mode": "conversation"}) for i in range(4)]
+    brain = FakeChatBrain(replies)
+    hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
+
+    for i in range(4):
+        hub.send(f"Tell me story {i}", now=NOW)
+    hub.send("final question", now=NOW)
+    sent_history = brain.calls[-1]["messages"][1:-1]
+    assert len(sent_history) % 2 == 0 and len(sent_history) < 8, "oldest pairs were dropped to fit the context budget"
+    assert "Story 3" in sent_history[-1]["content"], "most recent turn is kept"
+    assert all("Story 0" not in m["content"] for m in sent_history), "oldest turn was dropped first"
+
+
+def test_goals_check_runs_after_same_turn_goal_add_and_survives_failed_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ippoko import local_hub
+    from ippoko.cancel import TurnCancelled
+    from ippoko.local_hub import GOAL_ADD_JUDGE_PROMPT
+
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    empty_today = "# My Goals\n\n## Today's Top Priorities\n-\n\n## This Week\n- Ship it (2026-12-01)\n\n## Why It Matters\n- Freedom\n"
+    cfg.goals_path.write_text(empty_today, encoding="utf-8")
+    mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
+    reviewed_goals: list[str] = []
+    real_review = local_hub.goals_review_note
+    monkeypatch.setattr(local_hub, "goals_review_note", lambda md, now: reviewed_goals.append(md) or real_review(md, now))
+
+    class ScriptedBrain(FakeChatBrain):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.fail_next = False
+            self.plan_json = "{}"
+
+        def chat(self, messages, **kw):  # type: ignore[override]
+            if self.fail_next:
+                self.fail_next = False
+                raise TurnCancelled()
+            return super().chat(messages, **kw)
+
+        def plan_actions(self, _system: str, _user: str) -> str:
+            return self.plan_json
+
+        def classify_setting(self, system: str, _text: str, **_kw: object) -> str:
+            return "goal" if system is GOAL_ADD_JUDGE_PROMPT else "save"
+
+    brain = ScriptedBrain()
+    hub = LocalVoiceHub(cfg, mem, reg, brain)
+    work_now = datetime(2026, 12, 1, 10, 0)  # Tuesday during work hours
+    for _ in range(3):
+        hub.send("hi", now=work_now)  # pass the initial 3-turn pacing cooldown
+
+    brain.fail_next = True
+    with pytest.raises(TurnCancelled):
+        hub.send("what next?", now=work_now)
+    assert mem.load_state().goals_review_date != work_now.date().isoformat(), "cancelled turn must not use up today's check"
+
+    brain.plan_json = '{"file_updates":[{"file":"goals","action":"add","section":"today","text":"Apply to Sony"}]}'
+    hub.send("add a goal to apply to Sony", now=work_now)
+    assert mem.load_state().goals_review_date == work_now.date().isoformat()
+    assert "Apply to Sony" in reviewed_goals[-1], "today's goal added on this turn is already in goals.md when reviewed"
+
+
+@pytest.mark.parametrize(
+    "bad_session",
+    [
+        {"date": "2026-12-01", "turn_count": 1, "history": [{"role": "user", "content": "only one"}]},
+        {"date": "2026-12-01", "turn_count": 1, "history": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "not json"}]},
+        {"date": "2026-12-01", "turn_count": "oops", "history": []},
+    ],
+)
+def test_malformed_hub_session_is_ignored_cleanly(tmp_path: Path, bad_session: dict) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    cfg.hub_session_path.write_text(json.dumps(bad_session), encoding="utf-8")
+    brain = FakeChatBrain([])
+    brain.plan_actions = lambda _s, _u: "{}"  # type: ignore[attr-defined]
+    hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
+    assert hub.send("hello", now=NOW).reply == "Okay."
+    assert len(brain.calls[-1]["messages"]) == 2, "corrupt prior history was discarded"

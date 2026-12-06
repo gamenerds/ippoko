@@ -25,7 +25,6 @@ from ippoko.reply_stream import ReplyStream
 from ippoko.router import discover_projects
 from ippoko.screens import asks_about_screen, capture_screens
 from ippoko.t3_client import (
-    PERSONALITY_PROMPTS,
     T3Reply,
     _awake_from_output,
     _escalate_build_from_output,
@@ -33,6 +32,7 @@ from ippoko.t3_client import (
     _listen_control_from_output,
     _screen_activity_from_output,
     _volume_from_output,
+    build_hub_core_prompt,
 )
 
 if TYPE_CHECKING:
@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("ippoko.local_hub")
 
 _MAX_HISTORY_MESSAGES = 12
+_COMPACT_TURN_THRESHOLD = 600
+_CHARS_PER_TOKEN = 3
 _ROLLING_CONTEXT_LINES = 6
 _VALID_SCHEDULE_STATUSES = ("pending", "active", "done", "skipped")
 _DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
@@ -617,25 +619,20 @@ def _known_project_aliases(config: IppokoConfig) -> str:
 
 
 def build_local_hub_system_prompt(config: IppokoConfig) -> str:
-    name = config.assistant.name.strip() or "Dopa"
-    style = PERSONALITY_PROMPTS.get(config.assistant.personality, PERSONALITY_PROMPTS["blunt_friend"])
-    custom = config.assistant.custom_persona.strip()
-    extra_style = f"\nExtra personality notes: {custom}" if custom else ""
+    core = build_hub_core_prompt(
+        config,
+        runtime_note=f"You run on {current_local_model(config).label}, local. Builds run on {current_model(config).label}, not you (memory.md may be stale).",
+    )
     projects = _known_project_aliases(config)
-    return f"""You are {name}, Mac voice assistant & ADHD friend. You run on {current_local_model(config).label}, local. Builds run on {current_model(config).label}, not you (memory.md may be stale).
-{style}{extra_style}
-No markdown/URLs. Stories: write ALL of it now, no teasers. Never reuse lines/catchphrases. [Now playing]: light mention.
-Commands/complaints/questions: handle ONLY that until resolved; never call it stalling/deflection or add a work/morning/guilt push.
-Coach ADHD/goals ONLY on work talk/check-ins, NEVER when `Off hours`; nudge at most every 3-4 turns. For jokes, flirting, or roleplay, go with it; don't steer back to ADHD/work.
-NEVER assume phone use, scrolling or slacking without proof (their words or a screenshot). You can't see them or their phone; memory.md is history, not now.
+    return f"""{core}
 
 ONE JSON: speak, listen_mode, rest if needed.
 listen_mode: conversation|extended_think (plans)|confirm (yes/no)|standby (ONLY if told quiet/talking to others, NEVER check-ins/goodbyes)
 session_timeout_sec, pause_tolerance_sec, checkin_phrase: rarely
 volume: "up"|"down"|"max"|"*2" (double)|"*1.5" (+50%)|"*0.5" (half)|"+N"|"-N" (points)|"0"-"100" sets Mac volume; never claim it without this or say you can't
 awake_confirmed: true = out of bed, false = in bed; "good morning" is neither
-quiet_until: "HH:MM" (24h) if you promise a break
-escalate_build: REQUIRED at once, no confirming, to write/fix/build code. Projects: {projects}
+quiet_until: "HH:MM" (24h) for promised breaks
+escalate_build: REQUIRED now, no confirming, to write/fix/build code. Projects: {projects}
 file_updates: list, ONLY when user asks to save/change/remember (never log arguments/assumptions):
 "file":"goals" add(section today|week|north_star|why, text), complete(match)
 "file":"memory" add(text), replace(match, text)
@@ -643,7 +640,7 @@ file_updates: list, ONLY when user asks to save/change/remember (never log argum
 "file":"context" add(text)
 "file":"pronunciations" set(word, said), remove(word)
 all, memory_review: remove(match)
-CHECK-INS: screen_activity work|non_work|unclear; judge screens, not checkboxes. Editors, terminals, T3 Code, résumé = work; music is OK; if working, cheer and never say no progress.
+CHECK-INS: screen_activity work|non_work|unclear; judge screens, not checkboxes. Editors/terminals/T3/résumé = work; music OK; if working, cheer, never say no progress.
 
 User: Add a goal to call Ana, say Nguyen as Win.
 {{"speak":"Added.","listen_mode":"conversation","file_updates":[{{"file":"goals","action":"add","text":"Call Ana"}},{{"file":"pronunciations","action":"set","word":"Nguyen","said":"Win"}}]}}
@@ -811,6 +808,7 @@ class LocalVoiceHub:
         self._turn_count = 0
         self._turns_since_nudge = 0
         self._date = ""
+        self._compacting: set[tuple[str, str]] = set()
         self._load_session()
         self._warm_hash = ""
         self._prewarm_inflight = threading.Event()
@@ -818,6 +816,7 @@ class LocalVoiceHub:
     def reset(self) -> None:
         with self._lock:
             self._history.clear()
+            self._compacting.clear()
             self._turn_count = 0
             self._turns_since_nudge = 0
             self._date = ""
@@ -827,13 +826,29 @@ class LocalVoiceHub:
         """Pick the conversation up where it was: a restart doesn't undo what was said, and the usual rules still apply."""
         saved = read_json(self.config.hub_session_path, {})
         history = saved.get("history") if isinstance(saved, dict) else None
-        if not isinstance(history, list) or not all(
-            isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str) for m in history
-        ):
+        if not isinstance(history, list) or len(history) % 2 != 0:
             return
-        self._history = history[-_MAX_HISTORY_MESSAGES:]
-        self._turn_count = int(saved.get("turn_count") or 0)
-        self._turns_since_nudge = int(saved.get("turns_since_nudge") or 0)
+        trimmed = history[-_MAX_HISTORY_MESSAGES:]
+        for i in range(0, len(trimmed), 2):
+            u, a = trimmed[i], trimmed[i + 1]
+            if not (isinstance(u, dict) and u.get("role") == "user" and isinstance(u.get("content"), str)):
+                return
+            if not (isinstance(a, dict) and a.get("role") == "assistant" and isinstance(a.get("content"), str)):
+                return
+            try:
+                parsed = json.loads(a["content"])
+            except json.JSONDecodeError:
+                return
+            if not (isinstance(parsed, dict) and isinstance(parsed.get("speak"), str)):
+                return
+        try:
+            turn_count = max(0, int(saved.get("turn_count") or 0))
+            turns_since_nudge = max(0, int(saved.get("turns_since_nudge") or 0))
+        except (TypeError, ValueError):
+            return
+        self._history = trimmed
+        self._turn_count = turn_count
+        self._turns_since_nudge = turns_since_nudge
         self._date = str(saved.get("date") or "")
         if self._history:
             log.info("Resumed the conversation from %s (%d turns)", self._date, self._turn_count)
@@ -976,19 +991,15 @@ class LocalVoiceHub:
         if moved := archive_done_goals(self.config, today):
             log.info("Archived %d finished goal(s) to %s", moved, self.config.goals_done_path.name)
 
-    def _goals_check_once_a_day(self, now: datetime) -> str:
-        """The note asking about leftover or missing goals, on the first work-hours turn of the day."""
+    def _pending_goals_check(self, now: datetime) -> tuple[bool, str]:
+        """(should_mark_reviewed, note) on the first work-hours turn of the day. Does not stamp state until the reply completes."""
         today = now.date().isoformat()
-        if not is_work_time(self.config, now):
-            return ""
-        with self.memory.edit_state() as state:
-            if state.goals_review_date == today:
-                return ""
-            state.goals_review_date = today
+        if not is_work_time(self.config, now) or self.memory.load_state().goals_review_date == today:
+            return False, ""
         note = goals_review_note(self.memory.read_goals(), now)
         if note:
             log.info("Goals check for today: %s", note.splitlines()[1:])
-        return note
+        return True, note
 
     def _last_reply(self) -> str:
         return json.loads(self._history[-1]["content"])["speak"] if self._history else ""
@@ -1092,6 +1103,75 @@ class LocalVoiceHub:
         check_cancelled()
         return raw, out
 
+    def _history_within_budget(self, system_content: str, user_content: str) -> list[dict[str, str]]:
+        """Recent (user, assistant) pairs that fit in the context slot, dropping oldest pairs first when long."""
+        recent = self._history[-_MAX_HISTORY_MESSAGES:]
+        if not recent:
+            return []
+        slot_tokens = max(4096, int(self.config.local_llm.llama_ctx_size) // 2)
+        out_tokens = int(self.config.local_llm.reply_max_tokens) + REPLY_JSON_TOKENS
+        input_tokens = max(2048, slot_tokens - out_tokens - 512)
+        budget = max(0, input_tokens * _CHARS_PER_TOKEN - len(system_content) - len(user_content))
+        kept: list[dict[str, str]] = []
+        used = 0
+        for i in range(len(recent) - 2, -1, -2):
+            u, a = recent[i], recent[i + 1]
+            cost = len(u["content"]) + len(a["content"])
+            if kept and used + cost > budget:
+                break
+            kept[0:0] = [u, a]
+            used += cost
+        return kept
+
+    @staticmethod
+    def _turn_text(entry: dict[str, str]) -> str:
+        if entry["role"] == "assistant":
+            return str(json.loads(entry["content"])["speak"])
+        content = entry["content"]
+        return content.removeprefix("User (spoken): ")
+
+    @staticmethod
+    def _with_turn_text(entry: dict[str, str], compacted: str) -> str:
+        if entry["role"] == "assistant":
+            data = json.loads(entry["content"])
+            data["speak"] = compacted
+            return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        prefix = "User (spoken): " if entry["content"].startswith("User (spoken): ") else ""
+        return f"{prefix}{compacted}"
+
+    def _schedule_turn_compaction(self) -> None:
+        """Compact at most one long older turn per turn in the background, keeping the latest turn verbatim."""
+        if not hasattr(self.brain, "compact_turn") or len(self._history) < 4:
+            return
+        date = self._date
+        candidates: list[tuple[int, str, str, str]] = []
+        for entry in self._history[:-2]:
+            raw_text = self._turn_text(entry)
+            key = (date, entry["content"])
+            if len(raw_text) > _COMPACT_TURN_THRESHOLD and key not in self._compacting:
+                candidates.append((len(raw_text), entry["role"], entry["content"], raw_text))
+        if not candidates:
+            return
+        _, role, original, raw_text = max(candidates, key=lambda c: c[0])
+        self._compacting.add((date, original))
+
+        def run() -> None:
+            compacted: str | None = None
+            try:
+                compacted = self.brain.compact_turn(role, raw_text)
+            except Exception as exc:
+                log.debug("Background turn compaction skipped (%s)", exc)
+            with self._lock:
+                if not compacted or len(compacted) >= len(raw_text) or self._date != date:
+                    return
+                for idx in range(len(self._history) - 2):
+                    if self._history[idx]["role"] == role and self._history[idx]["content"] == original:
+                        self._history[idx] = {"role": role, "content": self._with_turn_text(self._history[idx], compacted)}
+                        self._save_session()
+                        break
+
+        threading.Thread(target=run, name="hub-compact-turn", daemon=True).start()
+
     def send(
         self,
         spoken_text: str,
@@ -1108,6 +1188,7 @@ class LocalVoiceHub:
                 if not force_new_thread:
                     self._compact_history(now)
                 self._history.clear()
+                self._compacting.clear()
                 self._turn_count = 0
                 self._turns_since_nudge = 0
                 self._date = today
@@ -1121,10 +1202,7 @@ class LocalVoiceHub:
             vision_note = self._read_unparsed_screenshots(spoken_text) if proactive else ""
             nudging = proactive or "accountability check-in" in extra_context.lower()
             turns_since_nudge = 0 if nudging else self._turns_since_nudge + 1
-            pacing_note = _PACING_NOTE if 0 < turns_since_nudge <= NUDGE_COOLDOWN_TURNS else ""
-            goals_note = "" if proactive or nudging or pacing_note else self._goals_check_once_a_day(now)
-            if goals_note:
-                turns_since_nudge = 0  # asking about goals is a nudge: the next few turns stay clear of it
+            pacing_note = _PACING_NOTE if is_work_time(self.config, now) and 0 < turns_since_nudge <= NUDGE_COOLDOWN_TURNS else ""
             plan = None if proactive else self._plan_actions(spoken_text, time_header)
             if not proactive:
                 chosen = [k for k, v in (plan or {}).items() if v or v is False]
@@ -1132,6 +1210,9 @@ class LocalVoiceHub:
                          f"chose {', '.join(chosen)}" if chosen else "no actions")
             check_cancelled()
             results = self._execute_plan(plan, now) if plan else []
+            mark_goals_reviewed, goals_note = (False, "") if proactive or nudging or pacing_note else self._pending_goals_check(now)
+            if goals_note:
+                turns_since_nudge = 0  # asking about goals is a nudge: the next few turns stay clear of it
             done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
             timeline = timeline_for_local_hub(self.config, now) if not proactive and asks_about_day(spoken_text) else ""
             day_note = _DAY_NOTE.format(timeline=timeline) if timeline else ""
@@ -1139,10 +1220,11 @@ class LocalVoiceHub:
             build_note = _BUILD_STARTED_NOTE if _escalate_build_from_output(plan) else ""
             # `system_content` stays as it was before any file update, so its KV cache is reused; `done_note` has the news.
             user_blocks = [b for b in (time_header, extra_context, vision_note, screen_note, day_note, goals_note, pacing_note, done_note, build_note, said) if b]
+            user_content = "\n\n".join(user_blocks)
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_content},
-                *self._history[-_MAX_HISTORY_MESSAGES:],
-                {"role": "user", "content": "\n\n".join(user_blocks)},
+                *self._history_within_budget(system_content, user_content),
+                {"role": "user", "content": user_content},
             ]
 
             # Without a plan the reply may claim actions that have not run, and a build can still fail to launch: say those whole.
@@ -1184,13 +1266,17 @@ class LocalVoiceHub:
             remembered = {"speak": reply_text, "listen_mode": listen.listen_mode, **({"volume": volume} if volume else {})}
             compact_assistant = json.dumps(remembered, ensure_ascii=False, separators=(",", ":"))
             heard = "\n".join(said.splitlines()[:2]) if proactive else said  # later turns must not see a check-in's timeline
-            self._history.append({"role": "user", "content": heard[:400]})
+            self._history.append({"role": "user", "content": heard})
             self._history.append({"role": "assistant", "content": compact_assistant})
             if len(self._history) > _MAX_HISTORY_MESSAGES:
                 self._history = self._history[-_MAX_HISTORY_MESSAGES:]
             self._turn_count += 1
             self._turns_since_nudge = turns_since_nudge if turns_since_nudge <= NUDGE_COOLDOWN_TURNS else 0
+            if mark_goals_reviewed:
+                with self.memory.edit_state() as state:
+                    state.goals_review_date = today
             self._save_session()
+            self._schedule_turn_compaction()
 
             return T3Reply(
                 thread_id="",

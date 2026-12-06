@@ -321,3 +321,24 @@ def test_trigger_nudge_passes_goals_big_picture_to_the_hub(checkin_env) -> None:
     cfg.goals_path.write_text(GOALS_WITH_WHY, encoding="utf-8")
     sched.trigger_nudge(now=at(10))
     assert "So I stop feeling behind" in _last_prompt(t3) and "Ship an open-source ADHD assistant" in _last_prompt(t3)
+
+
+def test_goals_review_keeps_dates_aligned_past_placeholders() -> None:
+    from ippoko.nudges import _section_items, goals_review_note
+
+    goals = (
+        "# My Goals\n\n"
+        "## Why It Matters\n- Build a calm life (2026-11-20)\n\n"
+        "## This Week\n- Ship release (2026-11-30)\n\n"
+        "## Today's Top Priorities\n"
+        "-\n"
+        "- (Confirm your top 1-3 priorities)\n"
+        "- [ ] Apply to Sony (2026-11-28)\n"
+        "- [ ] Fix orb (2026-11-28)\n"
+    )
+    assert _section_items(goals, "priorit") == [("Apply to Sony", "2026-11-28"), ("Fix orb", "2026-11-28")]
+    note = goals_review_note(goals, at(10))
+    assert "Apply to Sony (11-28)" in note and "Fix orb (11-28)" in note
+
+    with_today = goals.replace("Apply to Sony (2026-11-28)\n- [ ] Fix orb (2026-11-28)", "Ship release (2026-11-30)")
+    assert goals_review_note(with_today, at(10)) == ""

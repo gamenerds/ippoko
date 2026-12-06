@@ -46,7 +46,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
     )),
     "local_llm": ("LocalLlmConfig", dict(
         enabled=True, model="mlx-community/Qwen3-VL-4B-Instruct-4bit", model_choices=[], use_for_routing_fallback=True,
-        llama_server_path="", llama_port=8431, llama_ctx_size=12288, reply_max_tokens=1024,
+        llama_server_path="", llama_port=8431, llama_ctx_size=24576, reply_max_tokens=2048,
     )),
     "music": ("MusicConfig", dict(
         enabled=True, ignore_lyrics=True, occasional_comments=True, comment_cooldown_minutes=5, comment_chance=0.40,

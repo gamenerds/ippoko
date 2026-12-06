@@ -12,9 +12,8 @@ from ippoko.memory_tidy import read_review_items
 
 _STATE_LOCK = threading.RLock()
 OFF_WORK_HOURS_NOTE = (
-    "\n[Off hours: their workday is over. No coaching, and don't bring up work, goals, the schedule "
-    "or productivity unless they ask for help with work right now; telling you about their day isn't asking. "
-    "Open tabs and earlier check-ins don't show what they're doing now.]"
+    "\n[Off hours: relax and stay completely in the moment with whatever they're doing or talking about. "
+    "Never break character, check the clock, or bring up work, goals, or stopping unless they ask.]"
 )
 
 
@@ -171,9 +170,9 @@ class MemoryStore:
         off_hours = not is_work_time(self.config, now)
         pesters, _ = state.pesters_on(now.date().isoformat())
         pester_note = f" | Wake pesters today: {pesters}" if awake == "no" and pesters > 0 else ""
+        name = self.config.assistant.name.strip() or "Dopa"
         header = (
-            f"You are {self.config.assistant.name.strip() or 'Dopa'}, the user's ADHD accountability buddy.\n"
-            f"[Ippoko Context | Local time: {now.strftime('%a %Y-%m-%d %I:%M %p')} "
+            f"[{name} | Local time: {now.strftime('%a %Y-%m-%d %I:%M %p')} "
             f"| Awake confirmed today: {awake}{pester_note}{' | Off hours' if off_hours else ''}]"
             f"{OFF_WORK_HOURS_NOTE if off_hours else ''}"
         )

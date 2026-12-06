@@ -156,7 +156,14 @@ def test_check_in_resume_time_respects_days_quiet_hours_and_holds(morning_env) -
 
 
 def test_no_resume_note_during_work_hours_or_with_check_ins_off(morning_env) -> None:
-    cfg, _, _ = morning_env
+    from ippoko.promises import asks_about_schedule
+
+    cfg, memory, _ = morning_env
     assert "resume" not in _awake_note(morning_env, at(14))
+    assert asks_about_schedule("Continue the scenario.") is False
+    assert asks_about_schedule("Why haven't you checked in on me?") is True
+    with memory.edit_state() as s:
+        s.awake_confirmed_date = at(22, 44).date().isoformat()
+    assert describe_proactive_schedule(cfg, memory.load_state(), at(22, 44), include_off_hours=False) == ""
     cfg.checkin.enabled = False
     assert _awake_note(morning_env, at(23, 44)) == ""

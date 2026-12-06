@@ -65,15 +65,24 @@ def _goal_sections(goals_md: str) -> list[tuple[str, list[str]]]:
     return sections
 
 
-def _bullet_items(lines: list[str]) -> list[str]:
-    out = []
+_DATED = re.compile(r"\((\d{4}-\d{2}-\d{2})\)\s*$")
+
+
+def _dated_bullets(lines: list[str]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
     for s in (raw.strip() for raw in lines):
         if not s.startswith("-") or re.match(r"^-\s*\[[xX]\]", s):
             continue
-        item = re.sub(r"\s*\(\d{4}-\d{2}-\d{2}\)\s*$", "", re.sub(r"^-\s*(?:\[\s*\]\s*)?", "", s).strip()).strip()
+        m = _DATED.search(s)
+        added = m.group(1) if m else ""
+        item = _DATED.sub("", re.sub(r"^-\s*(?:\[\s*\]\s*)?", "", s).strip()).strip()
         if item and not _PLACEHOLDER.search(item):
-            out.append(item)
+            out.append((item, added))
     return out
+
+
+def _bullet_items(lines: list[str]) -> list[str]:
+    return [item for item, _ in _dated_bullets(lines)]
 
 
 def big_picture(goals_md: str) -> tuple[str, str]:
@@ -94,16 +103,11 @@ def unchecked_priorities(goals_md: str, limit: int = 3) -> list[str]:
     return _bullet_items(pool)[: max(0, limit)]
 
 
-_DATED = re.compile(r"\((\d{4}-\d{2}-\d{2})\)\s*$")
-
-
 def _section_items(goals_md: str, word: str) -> list[tuple[str, str]]:
     """(item, date it was added or "") for each open bullet in the first section whose heading has `word`."""
     for heading, lines in _goal_sections(goals_md):
         if word in heading.lower():
-            dates = [m.group(1) if (m := _DATED.search(ln.strip())) else "" for ln in lines
-                     if ln.strip().startswith("-") and not re.match(r"^-\s*\[[xX]\]", ln.strip())]
-            return list(zip(_bullet_items(lines), dates))  # both skip the same checked bullets; placeholders have no date
+            return _dated_bullets(lines)
     return []
 
 

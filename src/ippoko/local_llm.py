@@ -205,6 +205,12 @@ _MUSIC_VIBES = {
     "blunt_friend": "sharp, warm, slightly cheeky best friend",
 }
 
+TURN_COMPACT_PROMPT = (
+    "Compact this past voice-conversation turn for memory so future replies stay fast and accurate. "
+    "Keep every concrete point, name, decision, request, plot detail, and ending in plain concise prose "
+    "(under 350 characters). Output ONLY the compacted text."
+)
+
 
 def build_intent_user_prompt(
     text: str, project_names: list[str], last_assistant_line: str = "", assistant_name: str = ""
@@ -575,6 +581,32 @@ class LocalBrain:
             cache_key=system_prompt,
             slot=CLASSIFIER_SLOT,
         )
+
+    def compact_turn(self, role: str, text: str) -> str | None:
+        """Condense one long past turn on the fast utility model so history stays brief without dropping points."""
+        label = "User" if role == "user" else "Assistant"
+        out = self._ask(TURN_COMPACT_PROMPT, f"{label}: {text}", max_tokens=160, cache_prefix=True)
+        return out.strip() if out and out.strip() else None
+
+    def download_model(self, choice: LocalModelChoice) -> None:
+        """Download weights for `choice` without unloading or switching the active model."""
+        if is_local_model_cached(choice):
+            return
+        self.downloading = choice.repo
+        try:
+            if choice.engine == "llama_cpp":
+                from ippoko.llama_server import resolve_weight
+
+                for filename in (choice.gguf_file, choice.mmproj_file, choice.draft_file):
+                    if filename:
+                        resolve_weight(choice.repo, filename)
+            else:
+                from mlx_vlm.utils import get_model_path
+
+                get_model_path(choice.repo)
+        finally:
+            if self.downloading == choice.repo:
+                self.downloading = ""
 
     def _judge(self, system_prompt: str, text: str, yes: str, no: str) -> bool | None:
         raw = self._ask(system_prompt, text.strip(), max_tokens=3) if text.strip() else None

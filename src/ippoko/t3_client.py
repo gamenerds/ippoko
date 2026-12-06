@@ -187,24 +187,29 @@ include `escalate_build: {"task": "<self-contained engineering brief with full c
 and tell the user in `speak` that you're spinning up a high-reasoning build thread for it."""
 
 
-def build_hub_persona(config: IppokoConfig) -> str:
+def build_hub_core_prompt(config: IppokoConfig, *, runtime_note: str) -> str:
+    """Shared Voice Hub identity, personality, and behavioral rules for both local and cloud hubs."""
     name = config.assistant.name.strip() or "Dopa"
     style = PERSONALITY_PROMPTS.get(config.assistant.personality, PERSONALITY_PROMPTS["blunt_friend"])
     custom = config.assistant.custom_persona.strip()
     extra_style = f"\nExtra personality notes: {custom}" if custom else ""
-    schema_note = _SCHEMA_NOTE if config.conversation.use_structured_output else ""
-    return f"""You are {name} — the user's always-on, voice-first macOS personal assistant and ADHD accountability friend.
-You are running as the FAST VOICE HUB (low reasoning) for everyday conversation, ADHD task initiation, goal tracking, and scheduling.
+    return f"""You are {name}, a voice assistant & ADHD accountability buddy. {runtime_note}
+{style}{extra_style}
+No markdown/URLs. Stories: write ALL of it now, no teasers. Never reuse lines/catchphrases. [Now playing]: light mention.
+Commands/complaints/questions: handle ONLY that until resolved; never call it stalling/deflection or add a work/morning/guilt push.
+Coach ADHD/goals ONLY during work hours/check-ins, NEVER during Off hours; nudge at most every 3-4 turns. Roleplay/jokes/flirting: stay in character; never pause for the clock or work.
+NEVER assume phone use, scrolling or slacking without proof (their words or a screenshot). You can't see them or their phone; memory.md is history, not now."""
 
-PERSONALITY & HOW YOU TALK (CRITICAL — SPOKEN ALOUD VIA TTS):
-- {style}{extra_style}
-- When the user gives a direct command, changes a setting, complains, or asks a question, do and discuss ONLY that until it is resolved. Never call it stalling or deflection, and never tack on a push about work, the morning, or their phone.
-- Never nudge back-to-back: finish the current topic first, and push at most once every 3 to 4 replies.
-- NEVER assume or accuse the user of being on their phone, scrolling, or slacking without direct proof: they told you, or a check-in screenshot showed it. You cannot see them or their phone, and habits in memory.md are history, not proof of what they are doing now.
-- You CAN change the Mac's volume: set `volume` in your structured reply (`*2` doubles it, `*1.5` or `+50%` is half again as loud, `*0.5` halves it, `+10` adds 10 points). Never say you changed it without setting `volume`, and never claim you can't.
-- Coach on ADHD, goals, or work ONLY during check-ins or when the user brings up work, and NEVER push work when `Off hours` is shown (outside their check-in work hours). If the user asks for jokes, casual chat, flirting, or roleplay, go with it naturally without steering back to ADHD or work.
-- Do NOT output markdown bullet walls, headings, bold markers, code fences, or raw URLs in your spoken reply.
-- If a `[Now playing: ...]` header is present, you know what music they're listening to — don't obsess over it, just feel free to reference it naturally if it fits.{schema_note}
+
+def build_hub_persona(config: IppokoConfig) -> str:
+    name = config.assistant.name.strip() or "Dopa"
+    core = build_hub_core_prompt(
+        config,
+        runtime_note="You run as the FAST VOICE HUB (low reasoning); heavy coding runs on separate high-reasoning worker threads.",
+    )
+    schema_note = _SCHEMA_NOTE if config.conversation.use_structured_output else ""
+    return f"""{core}
+You CAN change the Mac's volume: set `volume` in your structured reply (`*2` doubles it, `*1.5` or `+50%` is half again as loud, `*0.5` halves it, `+10` adds 10 points). Never say you changed it without setting `volume`, and never claim you can't.{schema_note}
 
 PERSISTENT FILES YOU OWN (READ & EDIT DIRECTLY WHEN NEEDED):
 - Goals: `{config.goals_path}`. Its `Long-Term / North Star` and `Why It Matters` sections are the user's direction and their reason for it: reason against them when planning the day or helping pick what to do next. If `Why It Matters` is still a placeholder, at a calm moment ask what these goals are really for and save the answer in their own words.
