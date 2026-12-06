@@ -46,6 +46,7 @@ struct MenuBarView: View, AppControls {
                 Button(action: app.openSettings) { Image(systemName: "gearshape.fill").frame(width: 22, height: 22) }
                     .buttonStyle(.bordered).help("Settings")
             }
+            PomodoroCard(state: state, app: app)
             switchRow("Listening" + shortcutSuffix(.toggleListening), holdKey.isEmpty ? "" : "Hold \(holdKey) to talk anytime", isOn: listening)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Listening Mode" + shortcutSuffix(.cycleMode)).font(.caption).foregroundStyle(.secondary)

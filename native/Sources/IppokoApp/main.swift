@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import IppokoAudioCore
 import IppokoAvatarCore
+import IppokoPomodoroCore
 import SwiftUI
 
 private struct BackendMessage: Decodable {
@@ -23,6 +24,7 @@ private struct BackendMessage: Decodable {
     var muted, listening, musicComments, speech, autoUpdate: Bool?
     var wake: Wake?
     var usage: UsageCounts?
+    var pomodoro: PomodoroSnapshot?
     var text, emoji: String?
     var event: TraceEvent?
     var events: [TraceEvent]?
@@ -62,6 +64,8 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     private var sigtermSource: DispatchSourceSignal?
     private var modeSeen = false
     private var speechTimeline = SpeechTimeline()
+    /// Ticks the status item's countdown while a Pomodoro runs, and only then.
+    private var pomodoroTicker: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard SingleInstance.claim() else {
@@ -110,6 +114,9 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                     self?.updateStatusBarButton()
                 }
             }
+            .store(in: &cancellables)
+        s.$pomodoro.changed
+            .sink { [weak self] in DispatchQueue.main.async { self?.pomodoroChanged() } }
             .store(in: &cancellables)
 
         audioEngine.onAudioFrame = { [weak self] frame in self?.bridge.sendAudioFrame(frame) }
@@ -282,19 +289,54 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: apply)
     }
 
+    /// A running or paused Pomodoro shows its countdown where the initial usually sits.
     private func updateStatusBarButton() {
         guard let button = statusItem?.button else { return }
-        let s = appState
+        let s = appState, name = s.pomodoro.menuBarLabel(at: Date().timeIntervalSince1970) ?? s.initial
         if !s.showFloatingOrb && !s.emoji.isEmpty && s.toast.isEmpty {
             button.image = nil
-            button.title = "\(s.emoji) \(s.initial)"
+            button.title = "\(s.emoji) \(name)"
             return
         }
         button.image = NSImage(systemSymbolName: s.stateSymbol, accessibilityDescription: "\(s.assistantName): \(s.liveModeLabel)")
         button.image?.isTemplate = true
         button.imagePosition = .imageLeading
         button.toolTip = "\(s.assistantName): \(s.daemonState == "listening" ? s.liveModeLabel : s.stateDetail)"
-        button.title = " " + (s.toast.isEmpty ? s.initial : s.toast)
+        button.title = " " + (s.toast.isEmpty ? name : s.toast)
+    }
+
+    /// Restarts the ticker on each change, lined up with the countdown's second boundaries.
+    private func pomodoroChanged() {
+        pomodoroTicker?.invalidate()
+        pomodoroTicker = nil
+        updateStatusBarButton()
+        let p = appState.pomodoro
+        guard p.status == .running, let endsAt = p.endsAt else { return }
+        let left = endsAt - Date().timeIntervalSince1970
+        guard left > 0 else { return }
+        let ticker = Timer(fire: Date().addingTimeInterval(left.truncatingRemainder(dividingBy: 1) + 0.02), interval: 1, repeats: true) { [weak self] _ in
+            self?.updateStatusBarButton()
+        }
+        ticker.tolerance = 0.05
+        RunLoop.main.add(ticker, forMode: .common)
+        pomodoroTicker = ticker
+    }
+
+    /// Sends `command` and shows its effect at once; the backend's next `state` replaces the guess.
+    private func runPomodoro(_ command: PomodoroCommand) {
+        send(command.wireType, command.wireFields.mapValues(\.base))
+        appState.pomodoro = appState.pomodoro.applying(command, now: Date().timeIntervalSince1970)
+    }
+
+    func startPomodoro(phase: PomodoroPhase, minutes: Int) { runPomodoro(.start(phase: phase, minutes: minutes)) }
+    func pausePomodoro() { runPomodoro(.pause) }
+    func resumePomodoro() { runPomodoro(.resume) }
+    func stopPomodoro() { runPomodoro(.stop) }
+    func skipPomodoro() { runPomodoro(.skip) }
+
+    /// `active` turns the running timer to `minutes` left; otherwise it sets the length `phase` starts with.
+    func setPomodoroMinutes(_ minutes: Int, phase: PomodoroPhase, active: Bool) {
+        runPomodoro(active ? .setRemaining(minutes: minutes) : .setDefault(phase: phase, minutes: minutes))
     }
 
     func send(_ type: String, _ fields: [String: Any] = [:]) { bridge?.sendControl(fields.merging(["type": type]) { $1 }) }
@@ -545,6 +587,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             assign([(msg.muted, \.muted), (msg.musicComments, \.musicComments), (msg.autoUpdate, \.autoUpdate), (w?.enabled, \.wakeEnabled),
                     (s.pttHeld ? nil : msg.listening, \.listeningEnabled)])
             if let usage = msg.usage { s.usage = usage }
+            if let pomodoro = msg.pomodoro { s.pomodoro = pomodoro }
             if let speechModels = msg.speechModels { s.speechModels = speechModels }
             if let downloading = msg.speechDownloading { s.speechDownloadingIds = Set(downloading) }
             if let update = msg.update { s.update = update }
@@ -869,6 +912,26 @@ func renderUISnapshots(to dir: String) {
     ].map { TraceEvent(ts: $0.0, kind: $0.1, level: $0.2, source: $0.3, text: $0.4) })
     render("activity", ActivityView(trace: trace, openLog: {}), size: NSSize(width: 720, height: 560))
     render("whats_new", WhatsNewView(state: updated).frame(width: 480))
+
+    let now = Date().timeIntervalSince1970
+    func pomodoro(_ phase: PomodoroPhase, _ status: PomodoroStatus, total: Int, left: Int, completed: Int) -> PomodoroSnapshot {
+        PomodoroSnapshot(phase: phase, status: status, totalSec: total, remainingSec: left,
+                         endsAt: status == .running ? now + Double(left) : nil, completed: completed)
+    }
+    func dial(_ name: String, _ snapshot: PomodoroSnapshot) {
+        let s = state(daemon: "listening") { $0.pomodoro = snapshot }
+        render(name, PomodoroDialView(state: s, app: app).padding(16).frame(width: 332))
+    }
+    dial("pomodoro_dial_idle", PomodoroSnapshot())
+    dial("pomodoro_dial_running", pomodoro(.work, .running, total: 900, left: 684, completed: 2))
+    dial("pomodoro_dial_break", pomodoro(.break, .running, total: 300, left: 225, completed: 1))
+    dial("pomodoro_dial_paused", pomodoro(.work, .paused, total: 900, left: 412, completed: 6))
+    render("menu_pomodoro", MenuBarView(state: state(daemon: "listening", live: "always_on") {
+        $0.stateDetail = "Listening — just talk"
+        $0.backendConnected = true
+        $0.pomodoro = pomodoro(.work, .running, total: 900, left: 684, completed: 2)
+        $0.pomodoroExpanded = true
+    }, hotkeys: hk, app: app))
 }
 
 if CommandLine.arguments.contains("--audio-worker") {

@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import IppokoAudioCore
 import IppokoAvatarCore
+import IppokoPomodoroCore
 import SwiftUI
 
 struct ModelOption: Identifiable, Equatable, Decodable {
@@ -87,6 +88,9 @@ final class AppState: ObservableObject {
     @Published var focusLabel = "Voice Hub (LOW)"
     @Published var nowPlaying = ""
     @Published var usage = UsageCounts()
+    @Published var pomodoro = PomodoroSnapshot()
+    /// Whether the menu's Pomodoro card shows its rotary dial.
+    @Published var pomodoroExpanded = false
     @Published var muted = false
     @Published var listeningEnabled = AppState.stored("listeningEnabled", true) { didSet { Self.persist(listeningEnabled, "listeningEnabled") } }
     @Published var pttHeld = false
