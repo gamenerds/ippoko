@@ -169,7 +169,7 @@ class HybridWakeDetector:
         plain = self.whisper.transcribe(audio)
         if not plain:
             if level >= 0.015:
-                log.info("Standby heard '' (rms=%.4f, %.2fs; no wake)", level, speech_sec)
+                log.debug("Standby heard '' (rms=%.4f, %.2fs; no wake)", level, speech_sec)
             return None
         prompted = ""
         match = judge_wake("", plain, name)

@@ -47,6 +47,10 @@ def kind_of(logger: str, text: str, assistant_name: str) -> str:
     return _LOGGER_KINDS.get(logger, "system")
 
 
+def _ignored(logger: str, text: str) -> bool:
+    return logger == "ippoko.wake" and text.startswith("Standby heard ''")
+
+
 def _level(levelno: int) -> str:
     return "error" if levelno >= logging.ERROR else "warning" if levelno >= logging.WARNING else "info"
 
@@ -82,8 +86,10 @@ class TraceLog(logging.Handler):
             return  # a log line written while passing an event on
         _local.busy = True
         try:
-            ev = self._event(datetime.fromtimestamp(record.created).strftime("%H:%M:%S"), record.levelno, record.name,
-                             record.getMessage())
+            text = record.getMessage()
+            if _ignored(record.name, text):
+                return
+            ev = self._event(datetime.fromtimestamp(record.created).strftime("%H:%M:%S"), record.levelno, record.name, text)
             with self._events_lock:
                 self.events.append(ev)
                 if self.on_event is not None:
@@ -106,7 +112,7 @@ class TraceLog(logging.Handler):
             line = line.replace("{assistant_name}", name)
             if m := _LINE.match(line):
                 ts, level, logger, text = m.groups()
-                if keep := logger.startswith("ippoko") and level != "DEBUG":  # what the live handler would have kept
+                if keep := logger.startswith("ippoko") and level != "DEBUG" and not _ignored(logger, text):
                     events.append(self._event(ts, logging.getLevelNamesMapping().get(level, logging.INFO), logger, text))
             elif keep:
                 events[-1]["text"] += "\n" + line

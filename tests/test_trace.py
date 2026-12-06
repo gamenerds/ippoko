@@ -113,6 +113,21 @@ def test_history_starts_from_the_log_file_with_the_name_filled_in(tmp_path: Path
     assert trace.history()[-1]["text"] == "Listening: started by the orb", "lines seen live stay newest"
 
 
+def test_empty_standby_hearings_are_dropped_live_and_from_seeded_logs(tmp_path: Path) -> None:
+    log_file = tmp_path / "ippoko.log"
+    log_file.write_text(
+        "2026-12-06 12:30:01,000 [INFO] ippoko.wake: Standby heard '' (rms=0.0338, 3.20s; no wake)\n"
+        "2026-12-06 12:30:05,000 [INFO] ippoko.wake: Standby heard 'hello' / prompted '' (rms=0.0200, 1.10s; no wake)\n",
+        encoding="utf-8",
+    )
+    trace = TraceLog(_named(tmp_path))
+    trace.seed(log_file)
+    trace.handle(_record("ippoko.wake", "Standby heard '' (rms=0.0338, 3.20s; no wake)"))
+    assert [e["text"] for e in trace.history()] == [
+        "Standby heard 'hello' / prompted '' (rms=0.0200, 1.10s; no wake)",
+    ]
+
+
 def test_a_missing_log_file_starts_an_empty_history(tmp_path: Path) -> None:
     trace = TraceLog(_named(tmp_path))
     trace.seed(tmp_path / "nope.log")
