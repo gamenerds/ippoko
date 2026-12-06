@@ -29,12 +29,6 @@ struct LocalModelOption: Identifiable, Equatable, Decodable {
 
     var title: String { note.isEmpty ? label : "\(label) (\(note))" }
 
-    /// The utility model is loaded anyway, so picking it to chat adds nothing.
-    var menuTitle: String {
-        let ram = isUtility ? "0 GB RAM" : ramGb > 0 ? "+\(ramGb) GB RAM" : ""
-        return "\(label) (\([engine == "mlx" ? "MLX" : "GGUF", ram, quality].filter { !$0.isEmpty }.joined(separator: ", ")))"
-    }
-
     static func formatBytes(_ bytes: Int64) -> String {
         let f = ByteCountFormatter()
         f.countStyle = .file
@@ -50,11 +44,13 @@ struct SpeechModelOption: Identifiable, Equatable, Decodable {
     let ramMb: Int
     let downloaded: Bool
 
-    var menuTitle: String {
-        let ram = ramMb >= 1000 ? String(format: "~%.1f GB RAM", Double(ramMb) / 1000) : ramMb > 0 ? "~\(ramMb) MB RAM" : ""
-        let details = [note, ram].filter { !$0.isEmpty }.joined(separator: ", ")
-        return details.isEmpty ? label : "\(label) (\(details))"
+    var ramLabel: String {
+        ramMb >= 1000 ? String(format: "~%.1f GB", Double(ramMb) / 1000) : ramMb > 0 ? "~\(ramMb) MB" : "—"
     }
+}
+
+struct DownloadedModelPrompt: Identifiable, Equatable {
+    let kind: String, id: String, label: String
 }
 
 struct LocalModelDownload: Equatable {
@@ -115,6 +111,8 @@ final class AppState: ObservableObject {
     @Published var localModelDownload: LocalModelDownload?
     @Published var speechModels: [SpeechModelOption] = []
     @Published var speechModelId = ""
+    @Published var speechDownloadingIds: Set<String> = []
+    @Published var pendingModelSwitch: DownloadedModelPrompt?
     @Published var deletingLocalModelIds: Set<String> = []
     @Published var micOptions: [AudioDeviceInfo] = []
     @Published var preferredMicUID = AppState.stored("preferredMicUID", "") { didSet { Self.persist(preferredMicUID, "preferredMicUID") } }

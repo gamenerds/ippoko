@@ -47,6 +47,8 @@ def _bg(fn: Callable, *args: Any) -> None:
 
 
 class NativeHost:
+    _speech_models_cache: tuple[tuple[str, int], list[dict[str, Any]]] | None = None
+
     def __init__(self, config: IppokoConfig, audio_sock: str, ctrl_sock: str) -> None:
         self.config = config
         self.bridge = NativeBridge(audio_sock, ctrl_sock)
@@ -64,6 +66,7 @@ class NativeHost:
         cfg, d = self.config, self.daemon
         out: dict[str, Any] = {"model": current_model(cfg).key, "local_model": current_local_model(cfg).id,
                                "speech_model": cfg.stt.model, "speech_models": self._speech_models(),
+                               "speech_downloading": sorted(d._speech_downloading) if d is not None and isinstance(getattr(d, "_speech_downloading", None), set) else [],
                                "assistant_name": cfg.assistant.name.strip() or "Dopa",
                                "personality": cfg.assistant.personality, "custom_persona": cfg.assistant.custom_persona,
                                "mode": cfg.conversation.mode, "voice": cfg.tts.voice_preset, "update": self.updater.status.to_dict(),
@@ -90,8 +93,14 @@ class NativeHost:
         return out
 
     def _speech_models(self) -> list[dict[str, Any]]:
-        return [{"id": c.id, "label": c.label, "note": c.note, "ram_mb": c.ram_mb, "downloaded": is_speech_model_downloaded(c.id)}
-                for c in speech_catalog(self.config)]
+        key = (self.config.stt.model, getattr(self.daemon, "_speech_download_gen", 0))
+        cached = self._speech_models_cache
+        if cached is None or cached[0] != key:
+            models = [{"id": c.id, "label": c.label, "note": c.note, "ram_mb": c.ram_mb, "downloaded": is_speech_model_downloaded(c.id)}
+                      for c in speech_catalog(self.config)]
+            self._speech_models_cache = (key, models)
+            return models
+        return cached[1]
 
     def _push_state(self, *, force: bool = False) -> None:
         with self._push_lock:
@@ -136,7 +145,9 @@ class NativeHost:
         self.bridge.send({"type": "model_catalog", "models": models, "local_models": local_models})
 
     def _refresh_local_models(self) -> None:
+        self._speech_models_cache = None
         self._send_model_catalog()
+        self._push_state()
         unsized = [c.repo for c in local_catalog(self.config) if not find_local_model(c.id) and not known_download_size(c.repo)]
         if any([fetch_download_size(repo) for repo in unsized]):
             self._send_model_catalog()
@@ -161,6 +172,7 @@ class NativeHost:
                 log.debug("Download progress failed: %s", exc)
 
     def _on_reconnect(self) -> None:
+        self._speech_models_cache = None
         self._send_model_catalog()
         self._push_state(force=True)
 
@@ -186,6 +198,24 @@ class NativeHost:
 
     def _find_speech_model(self, msg: dict[str, Any]) -> SpeechModelChoice | None:
         return next((c for c in speech_catalog(self.config) if c.id == msg.get("id")), None)
+
+    def _on_model_downloaded(self, kind: str, choice: LocalModelChoice | SpeechModelChoice) -> None:
+        name = self.config.assistant.name.strip() or "Dopa"
+        send_macos_notification(f"{name} — Model Ready", f"{choice.label} finished downloading. Switch to it in Settings.")
+        if kind == "local":
+            self._send_model_catalog()
+        else:
+            self._speech_models_cache = None
+            self._push_state()
+        self.bridge.send({"type": "model_downloaded", "kind": kind, "id": choice.id, "label": choice.label})
+
+    def _download_local_model(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
+        if choice := self._find_local_model(msg):
+            d.download_local_model(choice, on_done=lambda c: self._on_model_downloaded("local", c))
+
+    def _download_speech_model(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
+        if choice := self._find_speech_model(msg):
+            d.download_speech_model_only(choice, on_done=lambda c: self._on_model_downloaded("speech", c))
 
     def _delete_local_model(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
         choice = self._find_local_model(msg)
@@ -248,7 +278,7 @@ class NativeHost:
                           "failed": self.updater.home.failed()})
 
     _HANDLERS: dict[str, Callable[[NativeHost, IppokoDaemon, dict[str, Any]], None]] = {
-        "trace_history": lambda h, d, m: h.bridge.send({"type": "trace_history", "events": h.trace.history()}),
+        "trace_history": lambda h, d, m: h.trace.send_history(lambda events: h.bridge.send({"type": "trace_history", "events": events})),
         "talk_now": lambda h, d, m: d.trigger_manual_listen(str(m.get("from") or "the app")),
         "cancel_listening": lambda h, d, m: d.cancel_turn(),
         "interrupt": lambda h, d, m: d.interrupt(str(m.get("from") or "the app")),
@@ -261,7 +291,9 @@ class NativeHost:
             d.tts.speak, f"Hey, it's {h.config.assistant.name.strip() or 'Dopa'}. This is how I sound now. Ready when you are."),
         "set_model": lambda h, d, m: (c := find_model(str(m.get("provider", "")), str(m.get("model", "")))) and d.switch_model(c),
         "set_local_model": lambda h, d, m: (c := h._find_local_model(m)) and d.switch_local_model(c),
+        "download_local_model": _download_local_model,
         "set_speech_model": lambda h, d, m: (c := h._find_speech_model(m)) and d.switch_speech_model(c),
+        "download_speech_model": _download_speech_model,
         "refresh_local_models": lambda h, d, m: _bg(h._refresh_local_models),
         "delete_local_model": _delete_local_model,
         "set_music_comments": lambda h, d, m: d.set_music_comments(bool(m.get("enabled", True)), source="app"),
@@ -305,6 +337,7 @@ class NativeHost:
 
     def stop(self) -> None:
         self._stop.set()
+        self.updater.stop(wait=False)
         if self.daemon is not None:
             self.daemon.stop()
 
@@ -336,6 +369,7 @@ class NativeHost:
             self.daemon.run_forever()
         finally:
             self._stop.set()
+            self.updater.stop(wait=True, timeout=1.0)
             logging.getLogger("ippoko").removeHandler(self.trace)
             b.close()
         return 0

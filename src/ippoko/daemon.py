@@ -48,7 +48,7 @@ from ippoko.models import (
 )
 from ippoko.models import current as current_model
 from ippoko.music import MusicMonitor, get_now_playing, looks_like_music_noise
-from ippoko.promises import describe_proactive_schedule, honor_reply_promises
+from ippoko.promises import asks_about_schedule, describe_proactive_schedule, honor_reply_promises
 from ippoko.registry import ThreadRegistry
 from ippoko.reply_stream import ReplyStream
 from ippoko.router import RouteDecision, route_utterance
@@ -187,6 +187,11 @@ class IppokoDaemon:
         self._manual_listen_event = threading.Event()
         self._music_changed = threading.Event()
         self._busy_lock = threading.Lock()
+        self._speech_lock = threading.Lock()
+        self._speech_wanted = ""
+        self._speech_downloading: set[str] = set()
+        self._speech_download_gen = 0
+        self._local_downloading: set[str] = set()
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
         self._turn_end_request: str | None = None
         self._proactive_queue: queue.Queue[tuple[str, bool, str | None]] = queue.Queue()
@@ -309,17 +314,92 @@ class IppokoDaemon:
     def switch_local_model(self, choice: LocalModelChoice) -> bool:
         return set_local_model(self.config, choice, source="app")
 
-    def switch_speech_model(self, choice: SpeechModelChoice) -> None:
-        """Download the model first, so the current one keeps transcribing until the new one is ready."""
+    def download_local_model(
+        self, choice: LocalModelChoice, *, on_done: Callable[[LocalModelChoice], None] | None = None
+    ) -> None:
+        """Download a local chat model in the background without switching away from the active one."""
+        with self._speech_lock:
+            if choice.id in self._local_downloading:
+                return
+            self._local_downloading.add(choice.id)
 
         def run() -> None:
             try:
+                self.local_brain.download_model(choice)
+            except Exception as exc:
+                log.error("Could not download local model %s: %s", choice.label, exc)
+                send_macos_notification(f"{self.assistant_name} — Model Download Error", f"Couldn't download {choice.label}. See ippoko.log.")
+                return
+            finally:
+                with self._speech_lock:
+                    self._local_downloading.discard(choice.id)
+            if on_done is not None:
+                on_done(choice)
+
+        threading.Thread(target=run, name="local-model-download", daemon=True).start()
+
+    def download_speech_model_only(
+        self, choice: SpeechModelChoice, *, on_done: Callable[[SpeechModelChoice], None] | None = None
+    ) -> None:
+        """Download a speech model without switching away from the current one; notify via `on_done` when ready."""
+        with self._speech_lock:
+            if choice.id in self._speech_downloading:
+                return
+            self._speech_downloading.add(choice.id)
+        self._notify_changed()
+
+        def run() -> None:
+            downloaded = False
+            try:
                 download_speech_model(choice.id)
+                downloaded = True
             except Exception as exc:
                 log.error("Could not download speech model %s: %s", choice.label, exc)
                 send_macos_notification(f"{self.assistant_name} — Speech Model Error", f"Couldn't download {choice.label}. See ippoko.log.")
                 return
-            set_setting(self.config, "stt", "model", choice.id, source="app")
+            finally:
+                with self._speech_lock:
+                    self._speech_downloading.discard(choice.id)
+                    if downloaded:
+                        self._speech_download_gen += 1
+                    still_wanted = self._speech_wanted == choice.id
+                if not (downloaded and still_wanted):
+                    self._notify_changed()
+            if still_wanted:
+                set_setting(self.config, "stt", "model", choice.id, source="app")
+            elif on_done is not None:
+                on_done(choice)
+
+        threading.Thread(target=run, name="speech-model-download", daemon=True).start()
+
+    def switch_speech_model(self, choice: SpeechModelChoice) -> None:
+        """Download the model first, so the current one keeps transcribing until the new one is ready."""
+        with self._speech_lock:
+            self._speech_wanted = choice.id
+            if choice.id in self._speech_downloading:
+                return
+            self._speech_downloading.add(choice.id)
+        self._notify_changed()
+
+        def run() -> None:
+            downloaded = False
+            try:
+                download_speech_model(choice.id)
+                downloaded = True
+            except Exception as exc:
+                log.error("Could not download speech model %s: %s", choice.label, exc)
+                send_macos_notification(f"{self.assistant_name} — Speech Model Error", f"Couldn't download {choice.label}. See ippoko.log.")
+                return
+            finally:
+                with self._speech_lock:
+                    self._speech_downloading.discard(choice.id)
+                    if downloaded:
+                        self._speech_download_gen += 1
+                    still_wanted = self._speech_wanted == choice.id
+            if still_wanted:
+                set_setting(self.config, "stt", "model", choice.id, source="app")
+            else:
+                self._notify_changed()
 
         threading.Thread(target=run, name="speech-model-switch", daemon=True).start()
 
@@ -1072,7 +1152,11 @@ class IppokoDaemon:
             intent = self.memory.detect_snooze_intent(cleaned)
             if intent and intent.startswith("snoozed:"):
                 notes.append(f"[Daemon note: Morning wake-up pester snoozed for {intent.split(':', 1)[1]} minutes.]")
-            notes.append(describe_proactive_schedule(self.config, self.memory.load_state(), datetime.now()))
+            notes.append(
+                describe_proactive_schedule(
+                    self.config, self.memory.load_state(), datetime.now(), include_off_hours=asks_about_schedule(cleaned)
+                )
+            )
             build = decision.action == "spawn_build"
             label = (
                 "Launching HIGH build thread..."

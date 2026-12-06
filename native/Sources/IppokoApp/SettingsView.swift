@@ -34,11 +34,17 @@ struct SettingsView: View, AppControls {
                     Text(state.micName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     levelMeter(.green).frame(width: 140, height: 6)
                 }
+                if !state.outputName.isEmpty {
+                    HStack {
+                        Text("Output device")
+                        Spacer()
+                        Text(state.outputName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
             }
-            section("AI Model", footer: "Local Voice Model runs conversation and personality on this Mac; switching reloads it and starts a fresh Voice Hub conversation. Qwen3-VL 4B always handles Mac tools, turn-gating and vision, so it is always loaded and the RAM of any other model you pick comes on top. Speech Model turns your voice into text: smaller is faster, bigger makes fewer mistakes, and a new one downloads before it takes over. Build Model runs T3 Code coding threads; builds already running keep their model. You can also just say “switch to Sonnet”.") {
-                localModelPicker("Local Voice Model")
+            section("AI Model", footer: "Local Voice Model runs conversation and personality on this Mac; switching reloads it and starts a fresh Voice Hub conversation. Qwen3-VL 4B always handles Mac tools, turn-gating and vision, so it is always loaded and the RAM of any other model you pick comes on top. Speech Model turns your voice into text: smaller is faster, bigger makes fewer mistakes. Uncached models download in the background while your current model stays active. Build Model runs T3 Code coding threads; builds already running keep their model. You can also just say “switch to Sonnet”.") {
                 if !state.localModels.isEmpty { localModelStorage }
-                speechModelPicker("Speech Model")
+                if !state.speechModels.isEmpty { speechModelStorage }
                 modelPicker("Build Model")
             }
             section("Assistant", footer: "Renaming changes the wake word to “Hey \(trimmedDraft.isEmpty ? name : trimmedDraft)” and starts a fresh Voice Hub thread.") {
@@ -131,6 +137,14 @@ struct SettingsView: View, AppControls {
         } message: { _ in
             Text("You can re-download it anytime by selecting it.")
         }
+        .alert(state.pendingModelSwitch.map { "\($0.label) finished downloading" } ?? "",
+               isPresented: Binding(state.pendingModelSwitch != nil) { if !$0 { state.pendingModelSwitch = nil } },
+               presenting: state.pendingModelSwitch) { ready in
+            Button("Switch Now") { app.switchToDownloadedModel(ready) }
+            Button("Not Now", role: .cancel) { state.pendingModelSwitch = nil }
+        } message: { ready in
+            Text("Switch to \(ready.label) now?")
+        }
     }
 
     private var personaEditor: some View {
@@ -160,27 +174,37 @@ struct SettingsView: View, AppControls {
 
     private var localModelStorage: some View {
         VStack(alignment: .leading, spacing: 6) {
-            TimelineView(.periodic(from: .now, by: 2)) { _ in
-                Text("\(LocalModelOption.formatBytes(AppMemory.footprint())) of RAM in use by the whole app right now")
+            HStack {
+                Text("Local Voice Model").font(.callout.weight(.medium))
+                Spacer()
+                TimelineView(.periodic(from: .now, by: 2)) { _ in
+                    Text("\(LocalModelOption.formatBytes(AppMemory.footprint())) RAM in use")
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                .help("This app plus its Python backend and audio worker, GPU memory included")
             }
-            .font(.caption).foregroundStyle(.secondary)
-            .help("This app plus its Python backend and audio worker, GPU memory included")
-            localModelColumns(ram: "RAM est.", disk: "On disk") { Text("Model") } trailing: { Text("") }
+            localModelColumns(ram: "RAM est.", disk: "On disk") { Text("Model") } action: { Text("") } trailing: { Text("") }
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(state.localModels) { localModelRow($0) }
             localModelColumns(ram: "", disk: LocalModelOption.formatBytes(state.localModels.reduce(0) { $0 + $1.sizeBytes })) {
                 Text("Total on disk")
-            } trailing: { Text("") }
+            } action: { Text("") } trailing: { Text("") }
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    private func localModelColumns(ram: String, disk: String, @ViewBuilder name: () -> some View, @ViewBuilder trailing: () -> some View) -> some View {
+    private func localModelColumns(
+        ram: String, disk: String,
+        @ViewBuilder name: () -> some View,
+        @ViewBuilder action: () -> some View,
+        @ViewBuilder trailing: () -> some View
+    ) -> some View {
         HStack(spacing: 6) {
             name()
             Spacer(minLength: 4)
-            Text(ram).frame(width: 56, alignment: .trailing)
-            Text(disk).frame(width: 64, alignment: .trailing)
+            Text(ram).frame(width: 52, alignment: .trailing)
+            Text(disk).frame(width: 60, alignment: .trailing)
+            action().frame(width: 82, alignment: .trailing)
             trailing().frame(width: 16)
         }
         .monospacedDigit()
@@ -190,11 +214,25 @@ struct SettingsView: View, AppControls {
         let active = m.id == state.localModelId, deleting = state.deletingLocalModelIds.contains(m.id)
         let download = state.localModelDownload.flatMap { $0.id == m.id ? $0 : nil }
         let disk = deleting ? "Deleting…" : m.downloaded ? LocalModelOption.formatBytes(m.sizeBytes) : m.sizeBytes > 0 || download != nil ? "Partial" : "—"
-        return VStack(alignment: .leading, spacing: 1) {
+        return VStack(alignment: .leading, spacing: 2) {
             localModelColumns(ram: m.ramGb > 0 ? "~\(m.ramGb) GB" : "—", disk: disk) {
                 Text(m.title).lineLimit(1).foregroundStyle(m.downloaded ? .primary : .secondary).help(m.id)
                 if active { badge("Active", .green) }
                 if m.isUtility { badge("Tools & Vision", .indigo) }
+            } action: {
+                if active {
+                    Color.clear.frame(height: 1)
+                } else if download != nil {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("Loading").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if m.downloaded {
+                    Button("Use") { app.selectLocalModel(m.id) }.controlSize(.small).disabled(!state.backendConnected || deleting)
+                } else {
+                    Button("Download") { app.downloadLocalModel(m) }.controlSize(.small)
+                        .disabled(!state.backendConnected || state.localModelDownload != nil || deleting)
+                }
             } trailing: {
                 Button {
                     modelToDelete = m
@@ -211,6 +249,52 @@ struct SettingsView: View, AppControls {
                 .allowsHitTesting(m.sizeBytes > 0)
             }
             if let download { Text(download.text).font(.caption).foregroundStyle(.secondary).monospacedDigit() }
+        }
+        .font(.callout)
+    }
+
+    private var speechModelStorage: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Speech Model").font(.callout.weight(.medium))
+            HStack(spacing: 6) {
+                Text("Model")
+                Spacer(minLength: 4)
+                Text("RAM est.").frame(width: 58, alignment: .trailing)
+                Text("").frame(width: 82)
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            ForEach(state.speechModels) { speechModelRow($0) }
+        }
+    }
+
+    private func speechModelRow(_ m: SpeechModelOption) -> some View {
+        let active = m.id == state.speechModelId
+        let downloading = state.speechDownloadingIds.contains(m.id)
+        return HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(m.label).lineLimit(1).foregroundStyle(m.downloaded ? .primary : .secondary).help(m.id)
+                    if active { badge("Active", .green) }
+                }
+                if !m.note.isEmpty { Text(m.note).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            }
+            Spacer(minLength: 4)
+            Text(m.ramLabel).monospacedDigit().foregroundStyle(.secondary).frame(width: 58, alignment: .trailing)
+            Group {
+                if active {
+                    Color.clear.frame(height: 1)
+                } else if downloading {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("Loading").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if m.downloaded {
+                    Button("Use") { app.selectSpeechModel(m.id) }.controlSize(.small).disabled(!state.backendConnected)
+                } else {
+                    Button("Download") { app.downloadSpeechModel(m) }.controlSize(.small).disabled(!state.backendConnected)
+                }
+            }
+            .frame(width: 82, alignment: .trailing)
         }
         .font(.callout)
     }

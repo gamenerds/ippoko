@@ -15,8 +15,10 @@ private struct BackendMessage: Decodable {
     var models: [ModelOption]?
     var localModels: [LocalModelOption]?
     var speechModels: [SpeechModelOption]?
+    var speechDownloading: [String]?
     var sizeBytes: Int64?, totalBytes: Int64?
     var state, detail, assistantName, mode, liveMode, liveLabel, voice, focus, music, model, localModel, speechModel: String?
+    var kind, label: String?
     var personality, customPersona: String?
     var muted, listening, musicComments, speech, autoUpdate: Bool?
     var wake: Wake?
@@ -143,6 +145,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                 self.sendAudioStatus(self.audioEngine.status)
                 self.send("set_listening", ["enabled": self.appState.listeningEnabled])
                 if self.whatsNewWindow.isVisible { self.send("get_releases") }
+                if self.activityWindow.isVisible { self.send("trace_history") }
             } else {
                 self.appState.daemonState = "starting"
                 self.appState.stateDetail = "Reconnecting to MLX brain..."
@@ -338,10 +341,30 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         appState.flash("Local model: \(m.title)")
     }
 
+    func downloadLocalModel(_ m: LocalModelOption) {
+        send("download_local_model", ["id": m.id])
+        appState.flash("Downloading \(m.label)…", seconds: 3)
+    }
+
     func selectSpeechModel(_ id: String) {
         guard let m = appState.speechModels.first(where: { $0.id == id }), id != appState.speechModelId else { return }
         send("set_speech_model", ["id": id])
-        appState.flash(m.downloaded ? "Speech model: \(m.label)" : "Downloading \(m.label)…", seconds: m.downloaded ? 1.8 : 4)
+        appState.flash("Speech model: \(m.label)")
+    }
+
+    func downloadSpeechModel(_ m: SpeechModelOption) {
+        appState.speechDownloadingIds.insert(m.id)
+        send("download_speech_model", ["id": m.id])
+        appState.flash("Downloading \(m.label)…", seconds: 3)
+    }
+
+    func switchToDownloadedModel(_ prompt: DownloadedModelPrompt) {
+        appState.pendingModelSwitch = nil
+        if prompt.kind == "local" {
+            selectLocalModel(prompt.id)
+        } else {
+            selectSpeechModel(prompt.id)
+        }
     }
 
     func deleteLocalModel(_ model: LocalModelOption) {
@@ -490,6 +513,11 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             s.deletingLocalModelIds = []
         case "local_model_download":
             s.localModelDownload = msg.id?.nonEmpty.map { LocalModelDownload(id: $0, sizeBytes: msg.sizeBytes ?? 0, totalBytes: msg.totalBytes ?? 0) }
+        case "model_downloaded":
+            if let kind = msg.kind, let id = msg.id, let label = msg.label {
+                s.pendingModelSwitch = DownloadedModelPrompt(kind: kind, id: id, label: label)
+                s.flash("\(label) downloaded", seconds: 3)
+            }
         case "transcript": if let text = msg.text { s.lastTranscript = text }
         case "reply": if let text = msg.text { s.lastReply = text }
         case "trace": if let ev = msg.event { s.trace.append(ev) }
@@ -518,6 +546,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                     (s.pttHeld ? nil : msg.listening, \.listeningEnabled)])
             if let usage = msg.usage { s.usage = usage }
             if let speechModels = msg.speechModels { s.speechModels = speechModels }
+            if let downloading = msg.speechDownloading { s.speechDownloadingIds = Set(downloading) }
             if let update = msg.update { s.update = update }
         case "releases":
             s.releases.items = msg.items ?? []
@@ -735,6 +764,7 @@ func renderUISnapshots(to dir: String) {
     let main = state(daemon: "listening_off") {
         $0.stateDetail = "Listening off — hold your push-to-talk key"
         $0.micName = "MacBook Pro Microphone"
+        $0.outputName = "MacBook Pro Speakers"
         $0.aecActive = true
         $0.backendConnected = true
         $0.listeningEnabled = false

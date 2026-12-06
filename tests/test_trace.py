@@ -127,3 +127,34 @@ def test_the_app_gets_the_history_before_the_daemon_is_up(tmp_path: Path) -> Non
     host._on_message({"type": "trace_history"})
     host.bridge.send.assert_called_with({"type": "trace_history", "events": host.trace.history()})
     assert host._pending == [], "answered now, not queued for the daemon"
+
+
+def test_trace_history_and_live_events_never_cross(tmp_path: Path) -> None:
+    import threading
+
+    order: list[str] = []
+    in_emit, release_emit = threading.Event(), threading.Event()
+
+    def on_event(ev: dict[str, str]) -> None:
+        if ev["text"] == "second":
+            in_emit.set()
+            release_emit.wait(2.0)
+        order.append(f"live:{ev['text']}")
+
+    trace = TraceLog(_named(tmp_path), on_event=on_event)
+    trace.handle(_record("ippoko.daemon", "first"))
+    order.clear()
+
+    t_live = threading.Thread(target=trace.handle, args=(_record("ippoko.daemon", "second"),))
+    t_live.start()
+    assert in_emit.wait(2.0)
+
+    t_hist = threading.Thread(
+        target=trace.send_history,
+        args=(lambda events: order.append("history:" + ",".join(e["text"] for e in events)),),
+    )
+    t_hist.start()
+    release_emit.set()
+    t_live.join(2.0)
+    t_hist.join(2.0)
+    assert order == ["live:second", "history:first,second"]

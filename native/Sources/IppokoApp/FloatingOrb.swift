@@ -100,15 +100,17 @@ struct FloatingOrbView: View {
 /// Lives in its own panel so hovering never resizes (and so never shifts) the orb's.
 struct OrbTooltipView: View {
     @ObservedObject var state: AppState
+    @State private var atBottom = true
 
     /// Transparent room around the bubble for its shadow.
     static let margin: CGFloat = 16
 
     static let width: CGFloat = 300
+    static let scrollbarGutter: CGFloat = 16
     static let maxTextHeight: CGFloat = 220
     static let font = NSFont.systemFont(ofSize: 12)
 
-    static func textHeight(_ text: String) -> CGFloat {
+    static func textHeight(_ text: String, width: CGFloat = width) -> CGFloat {
         ceil(NSAttributedString(string: text, attributes: [.font: font])
             .boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading])
             .height)
@@ -116,20 +118,35 @@ struct OrbTooltipView: View {
 
     var body: some View {
         let text = state.orbTooltip, long = text.count > 44
+        let scrolls = long && Self.textHeight(text) > Self.maxTextHeight
+        let textWidth: CGFloat? = scrolls ? Self.width - Self.scrollbarGutter : (long ? Self.width : nil)
         let label = Text(text)
             .font(Font(Self.font))
             .multilineTextAlignment(.leading)
             .lineLimit(nil)
             .fixedSize(horizontal: !long, vertical: true)
-            .frame(width: long ? Self.width : nil, alignment: .leading)
+            .frame(width: textWidth, alignment: .leading)
         Group {
-            if long && Self.textHeight(text) > Self.maxTextHeight {
-                // Past the cap it scrolls, and follows the reply to its end as it streams in.
+            if scrolls {
+                // Past the cap it scrolls, and follows the reply to its end while the user stays at the bottom.
                 ScrollViewReader { proxy in
-                    ScrollView(.vertical) { label.id("text") }
-                        .frame(width: Self.width, height: Self.maxTextHeight)
-                        .onAppear { proxy.scrollTo("text", anchor: .bottom) }
-                        .onChange(of: text) { proxy.scrollTo("text", anchor: .bottom) }
+                    ScrollView(.vertical) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            label
+                            Color.clear.frame(height: 1).id("bottom")
+                                .onAppear { atBottom = true }
+                                .onDisappear { atBottom = false }
+                        }
+                        .padding(.trailing, Self.scrollbarGutter)
+                    }
+                    .frame(width: Self.width, height: Self.maxTextHeight)
+                    .onAppear {
+                        atBottom = true
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                    .onChange(of: text) {
+                        if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
                 }
             } else {
                 label

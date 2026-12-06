@@ -135,3 +135,115 @@ def test_whisper_loads_each_newly_configured_model_once(monkeypatch: pytest.Monk
     engine.warmup()
     engine.transcribe(np.zeros(16000, dtype=np.float32))
     assert loaded == [SMALL, MEDIUM, MEDIUM]
+
+
+def test_picking_a_second_model_wins_over_an_earlier_slow_download_and_dedupes(
+    hub: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_large, downloads = threading.Event(), []
+
+    def snapshot_download(repo_id: str) -> None:
+        downloads.append(repo_id)
+        if repo_id == LARGE:
+            release_large.wait(3)
+        _cache(hub, repo_id)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    _cache(hub, SMALL)
+    _cache(hub, MEDIUM)
+    d, path = _switching_daemon(tmp_path)
+
+    d.switch_speech_model(SPEECH_CATALOG[3])  # LARGE (slow)
+    assert wait_for(lambda: downloads == [LARGE])
+    d.switch_speech_model(SPEECH_CATALOG[3])  # duplicate click while downloading
+    d.switch_speech_model(SPEECH_CATALOG[2])  # MEDIUM (already cached)
+    assert wait_for(lambda: d.config.stt.model == MEDIUM)
+    host = make_host(d.config, d)
+    assert next(m for m in host._meta()["speech_models"] if m["id"] == LARGE)["downloaded"] is False
+
+    release_large.set()
+    assert wait_for(lambda: LARGE not in d._speech_downloading)
+    assert d.config.stt.model == MEDIUM and load_config(path).stt.model == MEDIUM
+    assert downloads == [LARGE], "a duplicate pick does not start a second download"
+    assert next(m for m in host._meta()["speech_models"] if m["id"] == LARGE)["downloaded"] is True
+
+
+def test_state_pushes_cache_speech_model_scan_until_model_changes(
+    hub: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ippoko.native_host as native_host_mod
+
+    scans = 0
+    real_check = native_host_mod.is_speech_model_downloaded
+
+    def counting_check(repo_id: str) -> bool:
+        nonlocal scans
+        scans += 1
+        return real_check(repo_id)
+
+    monkeypatch.setattr(native_host_mod, "is_speech_model_downloaded", counting_check)
+    cfg = IppokoConfig(root_dir=hub.parent)
+    host = make_host(cfg, MagicMock())
+
+    host._meta()
+    first = scans
+    host._meta()
+    assert scans == first, "repeated state pushes reuse cached download flags"
+
+    cfg.stt.model = MEDIUM
+    host._meta()
+    assert scans > first, "changing the configured model refreshes the cache"
+
+
+def test_download_speech_model_keeps_active_model_and_notifies_when_ready(
+    hub: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ippoko.native_host as native_host_mod
+
+    release, notices, sent = threading.Event(), [], []
+
+    def snapshot_download(repo_id: str) -> None:
+        release.wait(3)
+        _cache(hub, repo_id)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(native_host_mod, "send_macos_notification", lambda title, body: notices.append((title, body)))
+    _cache(hub, SMALL)
+    d, path = _switching_daemon(tmp_path)
+    host = make_host(d.config, d)
+    host.bridge.send = sent.append
+
+    host._on_message({"type": "download_speech_model", "id": LARGE})
+    assert wait_for(lambda: host._meta()["speech_downloading"] == [LARGE])
+    assert d.config.stt.model == SMALL
+
+    release.set()
+    assert wait_for(lambda: any(m.get("type") == "model_downloaded" for m in sent))
+    assert d.config.stt.model == SMALL and load_config(path).stt.model == SMALL, "downloading alone never switches the active model"
+    assert host._meta()["speech_downloading"] == []
+    assert next(m for m in host._meta()["speech_models"] if m["id"] == LARGE)["downloaded"] is True
+    assert len(notices) == 1
+    assert {"type": "model_downloaded", "kind": "speech", "id": LARGE, "label": "Whisper Large Turbo"} in sent
+
+
+def test_download_local_model_keeps_active_model_and_notifies_when_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ippoko.native_host as native_host_mod
+    from ippoko.models import local_catalog
+
+    notices, sent, downloaded = [], [], []
+    monkeypatch.setattr(native_host_mod, "send_macos_notification", lambda title, body: notices.append((title, body)))
+    cfg = IppokoConfig(root_dir=tmp_path)
+    d = make_daemon(cfg, _on_changed=None)
+    d.local_brain.download_model.side_effect = lambda choice: downloaded.append(choice.id)
+    host = make_host(cfg, d)
+    host.bridge.send = sent.append
+    choice = local_catalog(cfg)[1]
+
+    host._on_message({"type": "download_local_model", "id": choice.id})
+    assert wait_for(lambda: any(m.get("type") == "model_downloaded" for m in sent))
+    assert downloaded == [choice.id]
+    assert cfg.local_llm.model != choice.id, "downloading a local model keeps the active one loaded"
+    assert len(notices) == 1
+    assert {"type": "model_downloaded", "kind": "local", "id": choice.id, "label": choice.label} in sent

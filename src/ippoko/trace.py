@@ -71,6 +71,11 @@ class TraceLog(logging.Handler):
         with self._events_lock:
             return list(self.events)
 
+    def send_history(self, send: Callable[[list[TraceEvent]], Any]) -> None:
+        """Send history under the same lock as live delivery so history and live events cannot cross."""
+        with self._events_lock:
+            send(list(self.events))
+
     def emit(self, record: logging.LogRecord) -> None:
         if getattr(_local, "busy", False):
             return  # a log line written while passing an event on
@@ -80,8 +85,8 @@ class TraceLog(logging.Handler):
                              record.getMessage())
             with self._events_lock:
                 self.events.append(ev)
-            if self.on_event is not None:
-                self.on_event(ev)
+                if self.on_event is not None:
+                    self.on_event(ev)
         except Exception:  # logging must never break the code that logs
             pass
         finally:
