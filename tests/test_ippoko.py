@@ -667,7 +667,7 @@ def test_voice_settings_apply_live_and_never_reach_cloud(tmp_path: Path, monkeyp
 
     assert "Claude Opus 5.5" in say("Mika, switch model to Claude Opus.")
     assert saved().t3.model == "claude-opus-5-5"
-    d.t3.reset_thread.assert_not_called()  # the build model is not the local hub's: its conversation stays
+    d.t3.reset_thread.assert_not_called()
     assert "already" in say("switch to opus")
 
     say("switch voice to cozy")

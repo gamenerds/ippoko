@@ -65,8 +65,6 @@ ensure_signing_identity() {
         echo "Creating local code-signing identity ($SIGN_NAME)..."
         local tmp; tmp="$(mktemp -d)"
         chmod 700 "$tmp"
-        # The unencrypted private key must never outlive this block. A failure leaves no half-made keychain behind,
-        # or every later build would find it and fall back to ad-hoc signing.
         {
             cat > "$tmp/cert.cnf" <<CNF
 [req]

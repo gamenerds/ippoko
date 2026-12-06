@@ -57,7 +57,6 @@ final class BridgeServer {
         unlink(ctrlSockPath)
     }
 
-    /// Writes under `audioLock`, so a new connection or `stop` cannot close the descriptor mid-frame.
     func sendAudioFrame(_ samples: [Float]) {
         audioLock.withLock {
             if audioClientFD >= 0, !samples.withUnsafeBytes({ Self.writeAll(audioClientFD, $0) }) { Self.replace(&audioClientFD, with: -1) }

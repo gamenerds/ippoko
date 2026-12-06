@@ -1,5 +1,3 @@
-"""Regressions for subsystem bugs: music polling, memory tidy, file watcher, Kokoro/say, schedule reminders, holds, VAD."""
-
 from __future__ import annotations
 
 import io
@@ -30,15 +28,12 @@ from ippoko.nudges import is_work_time, should_nudge
 from ippoko.promises import hold_proactive
 from ippoko.tts import VOICE_PRESETS, SpeechSynthesizer
 
-# --- Music: browser players keep updating once Ippoko.app pushes Spotify / Apple Music events ---
-
 BROWSER = NowPlaying(playing=True, artist="Khruangbin", track="Maria También", app="MediaRemote")
 SPOTIFY = NowPlaying(playing=True, artist="Travis Scott", track="Burn", app="Spotify")
 
 
 @pytest.fixture()
 def media_remote(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """What nowplaying-cli reports (`now`), how often it was asked, and a tripwire on AppleScript player queries."""
     fake = SimpleNamespace(now=None, calls=0)
 
     def query() -> NowPlaying | None:
@@ -57,10 +52,10 @@ def test_browser_track_found_at_launch_updates_when_it_stops_and_changes(media_r
     mon = MusicMonitor(enabled=True)
     heard: list[NowPlaying] = []
     mon.on_change(heard.append)
-    mon.update(BROWSER)  # the daemon's launch-time snapshot in app mode
+    mon.update(BROWSER)
     t0 = datetime(2026, 12, 6, 10, 0)
 
-    media_remote.now = None  # the browser tab stopped
+    media_remote.now = None
     assert not mon.current(now=t0).playing
     assert heard[-1] == NowPlaying(playing=False)
 
@@ -97,9 +92,6 @@ def test_evented_media_remote_poll_is_throttled(media_remote: SimpleNamespace) -
     assert media_remote.calls == 2
 
 
-# --- Memory tidy: opposite lines are never auto-deleted as duplicates ---
-
-
 @pytest.mark.parametrize(
     ("a", "b"),
     [
@@ -112,7 +104,6 @@ def test_opposite_memories_are_not_deleted_as_duplicates(a: str, b: str) -> None
     text = f"## Preferences\n- {a}\n- {b}\n"
     result = plan_tidy(text, today=DAY.date())
     assert result.removed == [] and result.new_text == text
-    # The local model still gets to see the pair, and a reversal is queued for the user, not deleted
     reviewed = plan_tidy(text, today=DAY.date(), judge_fn=lambda _a, _b: "replaced")
     assert reviewed.removed == [] and len(reviewed.queued) == 1
 
@@ -131,9 +122,6 @@ def test_review_queue_shows_the_assistants_name(tmp_path: Path) -> None:
     assert "Mika" in item and "{assistant_name}" not in item
 
 
-# --- FileWatcher: stop() gives back every descriptor ---
-
-
 def _open_fds() -> int:
     return len(os.listdir("/dev/fd"))
 
@@ -146,7 +134,7 @@ def test_file_watcher_stop_closes_every_descriptor(tmp_path: Path) -> None:
     for _ in range(3):
         watcher = FileWatcher(files, lambda _p: None).start()
         watcher.stop()
-        watcher.stop()  # a second stop is harmless
+        watcher.stop()
     assert _open_fds() == before
 
 
@@ -156,11 +144,7 @@ def test_unstarted_file_watcher_stop_closes_its_descriptors(tmp_path: Path) -> N
     assert _open_fds() == before
 
 
-# --- Kokoro: atomic download, no retry storm, bad blends; macOS say reads dash-led text ---
-
-
 class _Stream(io.BytesIO):
-    """An HTTP response body; `fail_after` bytes in, the connection drops."""
 
     def __init__(self, data: bytes, fail_after: int | None = None) -> None:
         super().__init__(data)
@@ -177,7 +161,6 @@ class _Stream(io.BytesIO):
 
 @pytest.fixture()
 def kokoro_net(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
-    """A synthesizer whose downloads go to a fake network (`net.body(url)`) and whose clock (`net.clock`) we move."""
     net = SimpleNamespace(urls=[], clock=1000.0, body=lambda url: _Stream(b"weights for " + url.encode()))
 
     def urlopen(url: str, data: object = None, timeout: float | None = None) -> _Stream:
@@ -215,7 +198,6 @@ def test_failed_kokoro_download_is_not_retried_on_every_line(kokoro_net: SimpleN
     for _ in range(5):
         kokoro_net.tts.speak("Hello there.")
     assert len(kokoro_net.urls) == 1
-    # The network comes back later: Kokoro is picked up again without a restart
     kokoro_net.body = lambda url: _Stream(b"weights")
     kokoro_net.clock += 3600
     assert kokoro_net.tts.ensure_kokoro_loaded() and len(kokoro_net.loaded) == 1
@@ -255,14 +237,10 @@ def test_say_reads_text_that_starts_with_a_dash(tmp_path: Path, monkeypatch: pyt
     SpeechSynthesizer(cfg).speak("-r 5 hi there")
     monkeypatch.setattr(subprocess, "Popen", popen)
     [cmd] = argv
-    # Run what the synthesizer ran, into a file: real speech comes out, not an empty clip from eaten flags
     out, one_word = tmp_path / "said.aiff", tmp_path / "hi.aiff"
     subprocess.run([cmd[0], "-o", str(out), *cmd[1:]], check=True, timeout=30, stdin=subprocess.DEVNULL)
     subprocess.run(["say", "-o", str(one_word), "hi"], check=True, timeout=30)
     assert out.stat().st_size > one_word.stat().st_size
-
-
-# --- Schedule block reminders respect conversations, snoozes and the morning alarm ---
 
 
 def _block_at_14(cfg: IppokoConfig) -> None:
@@ -273,7 +251,7 @@ def _block_at_14(cfg: IppokoConfig) -> None:
 @pytest.fixture(params=["nudge", "legacy reminder"])
 def block_env(request: pytest.FixtureRequest, checkin_env):  # noqa: ANN201
     cfg = checkin_env.cfg
-    cfg.nudges.enabled = request.param == "nudge"  # nudges off: the plain schedule reminder
+    cfg.nudges.enabled = request.param == "nudge"
     _block_at_14(cfg)
     return checkin_env
 
@@ -312,12 +290,8 @@ def test_block_reminder_waits_until_the_user_is_up(block_env) -> None:
     assert len(spoken) == 1
 
 
-# --- Memory tidy keeps today's run when it aborts ---
-
-
 @pytest.fixture()
 def tidy_env(checkin_env, monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    """The nightly tidy at 3:30 with tidy_memory's outcomes scripted by `outcomes` (a result or an exception)."""
     outcomes: list[TidyResult | Exception] = []
     calls: list[int] = []
 
@@ -373,9 +347,6 @@ def test_concurrent_memory_edit_is_reported_as_retry(tmp_path: Path, monkeypatch
     assert done.written and not done.retry
 
 
-# --- Holds never shorten a longer snooze; malformed quiet hours are ignored ---
-
-
 def test_short_hold_keeps_a_longer_snooze(checkin_env) -> None:
     cfg, memory, *_ = checkin_env
     with memory.edit_state() as st:
@@ -395,9 +366,6 @@ def test_malformed_quiet_hours_do_not_silence_the_afternoon(bad: str) -> None:
     cfg.nudges.quiet_hours = [bad, "17:00-17:30"]
     assert is_work_time(cfg, at(15)) and is_work_time(cfg, at(10))
     assert not is_work_time(cfg, at(17, 10)), "a valid window next to it still holds"
-
-
-# --- Wake detector: reset() also clears Silero VAD's memory of the last utterance ---
 
 
 def test_wake_reset_clears_vad_memory() -> None:

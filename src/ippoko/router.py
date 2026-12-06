@@ -128,12 +128,15 @@ def _back_to_hub_matches(text: str, assistant_name: str) -> bool:
     ))
 
 
+_PLACEHOLDER_GOAL_RE = re.compile(r"^\(.*\)\.?$")
+_LOCAL_SNOOZE_MAX_WORDS = 10
+
+
 def _goal_items(goals_md: str) -> list[str]:
-    """The open goals: list items that are not ticked off, empty, or the template's "(Why these goals...)" hints."""
     items = []
     for line in goals_md.splitlines():
         m = re.match(r"^\s*-\s+(?:\[(.)\]\s*)?(.*)$", line)
-        if m and m.group(1) not in ("x", "X") and (item := m.group(2).strip()) and not re.match(r"^\(.*\)\.?$", item):
+        if m and m.group(1) not in ("x", "X") and (item := m.group(2).strip()) and not _PLACEHOLDER_GOAL_RE.match(item):
             items.append(item)
     return items
 
@@ -144,7 +147,7 @@ def _local_reply(
     def local(reason: str, reply: str, target: TrackedThread | None = None) -> RouteDecision:
         return RouteDecision("local", "local_reply", f"{reason} (0 tokens)", msg, target_thread=target, local_reply=reply)
 
-    short = len(msg.split()) <= 10  # a longer message goes to the hub, and the daemon saves its snooze then
+    short = len(msg.split()) <= _LOCAL_SNOOZE_MAX_WORDS
     intent = memory.detect_snooze_intent(msg, now=now, persist=short and not dry_run)
     if intent and intent.startswith("snoozed:") and short:
         mins = intent.split(":", 1)[1]
@@ -200,7 +203,6 @@ def route_utterance(
     last_assistant_line: str = "",
     dry_run: bool = False,
 ) -> RouteDecision:
-    """Where `text` goes. With `dry_run`, nothing is saved: no snooze, no focus change."""
     now = now or datetime.now()
     msg = text.strip()
     scratch_pm = ProjectMatch("No project", config.t3.resolved_project, True)

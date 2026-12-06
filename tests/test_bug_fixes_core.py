@@ -1,5 +1,3 @@
-"""Regression tests for core bugs: escalation, cancelling T3 Code, memory growth, concurrent writes, and state edge cases."""
-
 from __future__ import annotations
 
 import argparse
@@ -59,9 +57,6 @@ def _gone(pid: int) -> bool:
     return False
 
 
-# --- 1. An escalated build never claims to have started when T3 Code failed -------------------
-
-
 class ScriptedHubBrain:
     def __init__(self, *replies: str) -> None:
         self.replies = list(replies)
@@ -93,9 +88,6 @@ def test_a_launched_build_is_counted_once(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(client, "_run_t3_cli", lambda *_a, **_kw: T3Reply("thread:b1", "Build launched", "running"))
     reply = client.send_hub_message("Fix the mic bug in Ippoko", now=NOW)
     assert reply.launched_async is True and reg.load_usage(NOW).high_turns == 1
-
-
-# --- 2. Cancelling a cloud turn stops the `t3` process it started ---------------------------------
 
 
 def _client(tmp_path: Path, timeout: int = 300) -> T3CodeClient:
@@ -136,7 +128,7 @@ def test_a_cancellable_turn_times_out_and_kills_the_cli(tmp_path: Path) -> None:
 
 def test_a_cancellable_turn_sends_all_input_and_reads_the_reply(tmp_path: Path) -> None:
     cli = _script(tmp_path / "t3", """n=$(wc -c | tr -d ' ')\nprintf '{"threadId":"t1","status":"completed","reply":"%s"}' "$n" """)
-    payload = "x" * 300_000  # more than a pipe holds: writing and reading must not wait on each other
+    payload = "x" * 300_000
     with cancellable(threading.Event()):
         reply = _client(tmp_path)._run_t3_cli([str(cli), "chat"], payload, wait=True)
     assert (reply.thread_id, reply.reply) == ("t1", str(len(payload)))
@@ -155,11 +147,7 @@ def test_run_cancellable_passes_on_any_exception() -> None:
         run_cancellable(lambda: sys.exit(3))
 
 
-# --- 3. Memory that used to grow forever ------------------------------------------------------------
-
-
 def _bridge(ack: bool) -> tuple[NativeBridge, list[dict]]:
-    """A connected bridge; with `ack` the app reports each clip played as soon as it gets it."""
     bridge, sent = NativeBridge("unused-a", "unused-c"), []
     bridge._link_up.set()
 
@@ -185,7 +173,7 @@ def test_chimes_nobody_waits_for_leave_nothing_behind() -> None:
 
 
 def test_blocking_playback_returns_once_played_and_forgets_every_clip() -> None:
-    bridge, sent = _bridge(ack=True)  # done arrives before the wait starts
+    bridge, sent = _bridge(ack=True)
     bridge.play_clips(_clips(5))
     assert [m["type"] for m in sent] == ["play_pcm"] * 5, "played to the end: no stop_playback"
     assert bridge._done_ids == set() and bridge._tracked_ids == set()
@@ -200,7 +188,6 @@ def test_a_clip_reported_after_its_wait_gave_up_is_not_kept() -> None:
 
 
 def _fake_mlx(monkeypatch: pytest.MonkeyPatch) -> tuple[LocalBrain, list[object]]:
-    """A loaded LocalBrain whose MLX generation records the prompt cache it was given."""
     import mlx_vlm
 
     states: list[object] = []
@@ -250,9 +237,6 @@ def test_invalidating_the_hub_frees_its_prompt_cache(tmp_path: Path, monkeypatch
     assert states[1] is not states[0]
 
 
-# --- 4. Concurrent writers ----------------------------------------------------------------------------
-
-
 def test_concurrent_atomic_writes_never_collide(tmp_path: Path) -> None:
     target, errors = tmp_path / "state.json", []
     texts = [f"writer {i}\n" * 2000 for i in range(16)]
@@ -299,7 +283,7 @@ def test_a_multiline_array_is_replaced_whole(tmp_path: Path) -> None:
         '[activity]\nprivate_apps = [\n  "1Password",\n  "Messages",\n]\nkeep_days = 14\n\n[updates]\nenabled = true\n',
         encoding="utf-8",
     )
-    update_toml_value(path, "activity", "private_apps", ["Mail"])  # type: ignore[arg-type]
+    update_toml_value(path, "activity", "private_apps", ["Mail"])
     update_toml_value(path, "activity", "keep_days", 7)
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     assert data == {"activity": {"private_apps": ["Mail"], "keep_days": 7}, "updates": {"enabled": True}}
@@ -310,7 +294,7 @@ def test_concurrent_registry_updates_are_never_lost(tmp_path: Path) -> None:
     ThreadRegistry(cfg)
 
     def work(i: int) -> None:
-        reg = ThreadRegistry(cfg)  # each part of the app has its own registry over the same files
+        reg = ThreadRegistry(cfg)
         for _ in range(10):
             reg.record_usage("local", now=NOW)
         reg.append_context_note(f"note {i}", now=NOW)
@@ -324,9 +308,6 @@ def test_concurrent_registry_updates_are_never_lost(tmp_path: Path) -> None:
     assert reg.load_usage(NOW).local_turns == 200
     notes = {ln.split("] ", 1)[1] for ln in reg.read_rolling_context().splitlines() if ln.startswith("- [")}
     assert notes == {f"note {i}" for i in range(20)}
-
-
-# --- 5. State edge cases -----------------------------------------------------------------------------
 
 
 @pytest.fixture()
@@ -347,7 +328,7 @@ def model_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNames
 @pytest.mark.parametrize(("utility_answers", "running"), [(True, UTILITY_MODEL), (False, LOCAL_CATALOG[2].id)])
 def test_a_model_that_fails_to_load_is_not_left_in_settings(model_daemon: SimpleNamespace, utility_answers: bool, running: str) -> None:
     cfg, d = model_daemon.cfg, model_daemon.d
-    if not utility_answers:  # the model before the switch was not the utility one
+    if not utility_answers:
         set_setting(cfg, "local_llm", "model", running, source="test")
         assert wait_for(lambda: d.local_brain.reload.call_count == 1)
     d.local_brain.reset_mock()

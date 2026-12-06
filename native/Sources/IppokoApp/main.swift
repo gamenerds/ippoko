@@ -176,11 +176,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                 self.appState.daemonState = "starting"
                 self.appState.stateDetail = "Reconnecting to MLX brain..."
                 self.appState.liveMode = ""
-                // Work the old backend had underway ends with it, and a new one never reports it finished.
-                self.appState.localModelDownload = nil
-                self.appState.speechDownloadingIds = []
-                self.appState.deletingLocalModelIds = []
-                self.appState.pttHeld = false
+                self.appState.forgetBackendWork()
             }
         }
         bridge.onControlMessage = { [weak self] data in self?.handleBackendMessage(data) }
@@ -264,7 +260,6 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
     }
 
-    /// Permission granted in System Settings while we run starts the mic without a restart.
     private func recheckMicPermission() {
         guard appState.micDenied, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         NSLog("[IppokoAudio] Microphone permission granted; starting audio")
@@ -487,7 +482,6 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         if show && !appState.showFloatingOrb { setOrb(true) }
     }
 
-    /// Starts a new conversation, and forgets the old one everywhere it shows.
     func resetThread() {
         send("reset_thread")
         appState.clearConversation()

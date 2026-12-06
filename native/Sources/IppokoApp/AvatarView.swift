@@ -20,7 +20,6 @@ enum AvatarAssets {
 
     private static var previews: [URL: NSImage] = [:]
 
-    /// A preview read from disk once. Settings re-renders on every mic level tick, so decoding there would stall it.
     @MainActor static func preview(_ path: String, in catalog: AvatarCatalog) -> NSImage? {
         guard let file = catalog.file(path) else { return nil }
         if let image = previews[file] { return image }
@@ -30,7 +29,6 @@ enum AvatarAssets {
     }
 }
 
-/// `delay` counts from now, and is negative for a clip queued while paused that starts at the pause.
 enum AvatarSpeech {
     case clip(LipFrames, delay: TimeInterval)
     case paused, resumed

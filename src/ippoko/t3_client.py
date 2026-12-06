@@ -516,7 +516,6 @@ class T3CodeClient:
                                              async_run=self.config.routing.async_builds, now=now)
         except Exception as exc:
             log.warning("Failed to spawn escalated HIGH build thread: %s", exc)
-            # The hub's words promised a build; say what really happened instead
             reply.reply = "I couldn't reach T3 Code to start that build, so nothing is running yet. Want me to try again?"
             reply.launched_async = False
             return reply
@@ -634,7 +633,7 @@ class T3CodeClient:
         timeout = self.config.t3.timeout_seconds if wait else 30
         if wait and is_cancellable():
             proc = _run_until_cancelled(cmd, stdin_text, timeout)
-        else:  # a background launch takes a moment and must be recorded once it starts
+        else:
             proc = subprocess.run(cmd, input=stdin_text, text=True, capture_output=True, timeout=timeout, check=False)
         stdout, stderr = (proc.stdout or "").strip(), (proc.stderr or "").strip()
         parsed = _last_json(stdout)
@@ -664,7 +663,6 @@ class T3CodeClient:
 
 
 def _run_until_cancelled(cmd: list[str], stdin_text: str, timeout: float) -> subprocess.CompletedProcess[str]:
-    """`subprocess.run`, except that cancelling the turn (or the timeout) stops the CLI and everything it started."""
     check_cancelled()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             start_new_session=True)

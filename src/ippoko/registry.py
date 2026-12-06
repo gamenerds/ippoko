@@ -11,7 +11,6 @@ from typing import Any, TypeVar
 from ippoko.config import IppokoConfig, parse_iso, read_json, stamp, write_atomic, write_json_atomic
 
 T = TypeVar("T")
-# One per process: every registry reads, changes and writes back the same threads.json, usage.json and context.md
 _LOCK = threading.RLock()
 
 

@@ -801,7 +801,7 @@ def set_voice_preset(config: IppokoConfig, key: str, *, source: str) -> bool:
 def switch_model(config: IppokoConfig, choice: ModelChoice, reset_thread: Callable[[], None] | None) -> bool:
     if not set_model(config, choice):
         return False
-    if reset_thread and not config.uses_local_hub:  # the build model is not the local hub's: keep its conversation
+    if reset_thread and not config.uses_local_hub:
         reset_thread()
     log.info("AI model switched to %s (%s)", choice.label, choice.key)
     return True

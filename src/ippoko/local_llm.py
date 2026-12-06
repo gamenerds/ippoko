@@ -21,7 +21,7 @@ from ippoko.stt import has_resume_listening_evidence
 log = logging.getLogger("ippoko.local_llm")
 
 HUB_SLOT, CLASSIFIER_SLOT = 0, 1
-MAX_PROMPT_STATES = 16  # cached system prompts per model; each holds a KV cache in GPU memory
+MAX_PROMPT_STATES = 16
 
 
 @dataclass
@@ -302,7 +302,7 @@ class LocalBrain:
         self._load_failed = False
         self.downloading = ""  # the repo being downloaded right now
         self._prompt_states: dict[str, object] = {}
-        self._hub_cache_key: str | None = None  # the one chat system prompt worth keeping cached
+        self._hub_cache_key: str | None = None
         self._util_model = None
         self._util_processor = None
         self._util_tokenizer = None
@@ -445,7 +445,6 @@ class LocalBrain:
         mx.clear_cache()
 
     def clear_prompt_cache(self) -> None:
-        """Drop the cached system prompts, e.g. after the assistant's name, persona or projects changed."""
         with self._lock:
             if not self._prompt_states:
                 return
@@ -454,7 +453,6 @@ class LocalBrain:
             self._free_mlx_memory()
 
     def _prompt_cache_state(self, states: dict[str, object], cache_key: str, slot: int | None) -> object:
-        """The KV cache for `cache_key`, most recently used last; the hub keeps only its newest system prompt."""
         from mlx_vlm.generate.common import PromptCacheState
 
         if slot == HUB_SLOT and states is self._prompt_states and cache_key != self._hub_cache_key:

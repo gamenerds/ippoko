@@ -229,14 +229,12 @@ def effective_interval(config: IppokoConfig, state: IppokoState) -> timedelta:
 
 
 def extend_until(state: IppokoState, attr: str, until: datetime) -> None:
-    """Push a hold out to `until`, never shortening a longer one."""
     current = parse_iso(getattr(state, attr))
     if current is None or current < until:
         setattr(state, attr, stamp(until))
 
 
 def held_by_user(config: IppokoConfig, state: IppokoState, now: datetime) -> NudgeDecision | None:
-    """Why the user has put check-ins on hold right now (not up yet, a snooze, standby quiet), or None."""
     if not is_up_today(config, state, now):
         return NudgeDecision(False, "not confirmed awake yet (morning pester owns this)")
     for label, ts in (("snoozed", state.snoozed_until), ("nudges snoozed", state.nudge_snoozed_until), ("standby", state.standby_quiet_until)):

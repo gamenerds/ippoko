@@ -55,7 +55,7 @@ def run_cancellable(call: Callable[[], T]) -> T:
     def run() -> None:
         try:
             results.append(call())
-        except BaseException as exc:  # anything, or `results[0]` below would fail with an unrelated IndexError
+        except BaseException as exc:
             errors.append(exc)
         finally:
             done.set()

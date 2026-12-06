@@ -59,7 +59,7 @@ class NativeBridge:
         self._closed = threading.Event()
         self._link_up = threading.Event()
         self._done_cv = threading.Condition()
-        self._tracked_ids: set[str] = set()  # clips someone will wait for; only their `playback_done` is kept
+        self._tracked_ids: set[str] = set()
         self._done_ids: set[str] = set()
         self._route_changes = 0
         self.aec_active, self.mic_name, self.output_name = False, "", ""
@@ -201,10 +201,7 @@ class NativeBridge:
     def enqueue_pcm(
         self, samples: np.ndarray, sample_rate: int, *, speech: bool = True, text: str = "", reply_id: str = "", track: bool = True,
     ) -> str:
-        """
-        Queue a clip; `text` is what it says as written, for the orb to show once it is heard, as part of reply `reply_id`.
-        With `track`, its `playback_done` is kept until `wait_done` collects it, so the caller must wait or `forget` it.
-        """
+        """Queue a clip; `text` is what it says as written, for the orb to show once it is heard, as part of reply `reply_id`."""
         pid = uuid.uuid4().hex
         if track:
             with self._done_cv:
@@ -239,7 +236,6 @@ class NativeBridge:
                 self._forget_unlocked(pid)
 
     def forget(self, pids: Iterable[str]) -> None:
-        """Stop keeping the `playback_done` of tracked clips nobody will wait for."""
         with self._done_cv:
             for pid in pids:
                 self._forget_unlocked(pid)

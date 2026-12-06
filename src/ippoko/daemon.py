@@ -149,7 +149,7 @@ class DaemonState(str, Enum):
 
 _BOOTING = frozenset({DaemonState.STARTING, DaemonState.DOWNLOADING})
 _RESTING = frozenset({DaemonState.IDLE, DaemonState.SESSION, DaemonState.LISTENING_OFF, *_BOOTING})
-_LOCAL_MODEL_FALLBACK = "local model failed to load"  # the source of the setting change that puts back the running model
+_LOCAL_MODEL_FALLBACK = "local model failed to load"
 
 
 class IppokoDaemon:
@@ -440,8 +440,12 @@ class IppokoDaemon:
 
         return report
 
+    def _revert_failed_local_model(self, failed_id: str, previous: str) -> None:
+        running = UTILITY_MODEL if self.local_brain._loaded else previous
+        if running and running != failed_id:
+            set_setting(self.config, "local_llm", "model", running, source=_LOCAL_MODEL_FALLBACK)
+
     def _reload_local_brain(self, previous: str = "") -> None:
-        """Load the configured chat model; when it fails, Settings go back to the model that really answers."""
         choice = current_local_model(self.config)
         self.t3.reset_thread()
         report_phase = self._local_model_phase(choice)
@@ -453,9 +457,7 @@ class IppokoDaemon:
                 log.info("Local model switched to %s", choice.label)
                 self.t3.prewarm_local_hub(background=True)
             elif self.config.local_llm.enabled:
-                running = UTILITY_MODEL if self.local_brain._loaded else previous
-                if running and running != choice.id:
-                    set_setting(self.config, "local_llm", "model", running, source=_LOCAL_MODEL_FALLBACK)
+                self._revert_failed_local_model(choice.id, previous)
                 send_macos_notification(
                     f"{self.assistant_name} — Local Model Error",
                     f"Couldn't load {choice.label}. See logs/ippoko.log.",
@@ -587,7 +589,6 @@ class IppokoDaemon:
         return HybridWakeDetector(self.config.wake, self.whisper, assistant_name=name, wake_log=wake_log, noise_floor=tracker)
 
     def confirm_awake(self) -> None:
-        """The user says they are up: the wake-up alarm stops talking and gives back their volume."""
         self.memory.confirm_awake()
         self.tts.stop()
         self._restore_wake_volume()

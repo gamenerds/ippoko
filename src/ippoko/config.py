@@ -159,7 +159,6 @@ def ensure_macos() -> None:
 
 
 def write_atomic(path: Path, text: str) -> None:
-    """Replace `path` with `text` in one step; each writer gets its own temp file, so concurrent writers never mix."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
@@ -224,7 +223,10 @@ def fmt_clock(t: time | datetime, *, meridiem: bool = True) -> str:
     return t.strftime("%I:%M %p" if meridiem else "%I:%M").lstrip("0")
 
 
-def update_toml_value(config_path: Path, section: str, key: str, value: str | bool | int | float) -> None:
+_TOML_MULTILINE_ARRAY = r"\[[^\]\n]*(?:#[^\n]*)?\n(?:[^\n]*\n)*?[ \t]*\][^\n]*"
+
+
+def update_toml_value(config_path: Path, section: str, key: str, value: str | bool | int | float | list[str]) -> None:
     text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
     if isinstance(value, bool):
         literal = "true" if value else "false"
@@ -242,8 +244,7 @@ def update_toml_value(config_path: Path, section: str, key: str, value: str | bo
     nxt = re.search(r"(?m)^\[[^\]]+\][ \t]*(?:#.*)?$", text[start:])
     end = start + nxt.start() if nxt else len(text)
     block = text[start:end]
-    # A multi-line array (`key = [` ... `]`) is replaced whole, through its closing bracket
-    pat = re.compile(rf"(?m)^{re.escape(key)}[ \t]*=[ \t]*(?:\[[^\]\n]*(?:#[^\n]*)?\n(?:[^\n]*\n)*?[ \t]*\][^\n]*|[^\n]*)$")
+    pat = re.compile(rf"(?m)^{re.escape(key)}[ \t]*=[ \t]*(?:{_TOML_MULTILINE_ARRAY}|[^\n]*)$")
     block = pat.sub(lambda _: line, block, count=1) if pat.search(block) else f"\n{line}{block}"
     write_atomic(config_path, text[:start] + block + text[end:])
 

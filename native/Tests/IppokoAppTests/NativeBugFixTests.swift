@@ -4,7 +4,6 @@ import IppokoAvatarCore
 import XCTest
 
 final class ChildProcessTests: XCTestCase {
-    /// The backend's helpers must be found to be killed: one, two or three children used to come back as none.
     func testEveryChildProcessIsListed() throws {
         let sleepers = try (0..<2).map { _ -> Process in
             let process = Process()
@@ -64,7 +63,6 @@ final class EditShortcutTests: XCTestCase {
         }
     }
 
-    /// Settings, Activity and What's New get the shortcuts from the main menu, so each one must be there.
     func testTheMainMenuAnswersEveryShortcut() {
         let items = EditShortcut.mainMenu().items.compactMap(\.submenu).flatMap(\.items)
         for command in EditShortcut.edit + [EditShortcut.close] {

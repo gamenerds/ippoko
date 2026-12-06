@@ -41,18 +41,15 @@ export class Performer {
     this.nodAt = ACTIVITIES[activity].nod ? this.time + 0.35 : Infinity;
   }
 
-  // frames is [open, bright, open, bright, ...] for a clip that starts playing `delay` seconds from now. While paused,
-  // the clip's times are on the clock as it stood at the pause, so a negative delay means it starts right at the pause.
+  // frames is [open, bright, open, bright, ...] for a clip that starts playing `delay` seconds from now.
   speak(frames, frameRate, delay) {
     const start = clock() + delay;
     this.clips = this.clips.filter((clip) => clip.end > (this.pausedAt ?? clock()));
     this.clips.push({ frames, frameRate, start, end: start + frames.length / 2 / frameRate });
   }
 
-  // Playback stopped mid-clip (the audio output changed): the mouth closes until it resumes.
   pause() { this.pausedAt ??= clock(); }
 
-  // Everything still to be heard at the pause is heard that much later.
   resume() {
     if (this.pausedAt === null) return;
     const shift = clock() - this.pausedAt;
