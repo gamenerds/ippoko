@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import shutil
+import signal
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -10,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ippoko.audio import canonical_volume_spec
-from ippoko.cancel import check_cancelled, run_cancellable
+from ippoko.cancel import check_cancelled, is_cancellable, run_cancellable
 from ippoko.config import IppokoConfig, stamp
 from ippoko.memory import MemoryStore
 from ippoko.models import effort_option
@@ -508,14 +511,18 @@ class T3CodeClient:
             "%s Hub requested HIGH build escalation -> project=%s | task=%s",
             "Local" if self.uses_local_hub else "LOW", proj.name, eb.task[:90],
         )
-        self.registry.record_usage("high", now=now)
         try:
             build = self._spawn_build_thread(eb.task, project=proj, thought_level=self.config.t3.build_thought_level or "high",
                                              async_run=self.config.routing.async_builds, now=now)
-            reply.reply = reply.reply or build.reply
-            reply.launched_async = build.launched_async
         except Exception as exc:
             log.warning("Failed to spawn escalated HIGH build thread: %s", exc)
+            # The hub's words promised a build; say what really happened instead
+            reply.reply = "I couldn't reach T3 Code to start that build, so nothing is running yet. Want me to try again?"
+            reply.launched_async = False
+            return reply
+        self.registry.record_usage("high", now=now)
+        reply.reply = reply.reply or build.reply
+        reply.launched_async = build.launched_async
         return reply
 
     def _start_new_hub_thread(self, message: str, *, now: datetime, extra_context: str = "") -> T3Reply:
@@ -621,15 +628,14 @@ class T3CodeClient:
         return None
 
     def _run_t3_cli(self, cmd: list[str], stdin_text: str, *, wait: bool = True) -> T3Reply:
-        if not Path(cmd[0]).exists():
+        if not (Path(cmd[0]).exists() or shutil.which(cmd[0])):
             raise RuntimeError(f"T3 Code CLI not found at {cmd[0]}. Open T3 Code once to install ~/.t3/bin/t3.")
         log.info("Running T3 Code: %s", " ".join(cmd[:12]))
-
-        def run() -> subprocess.CompletedProcess[str]:
-            return subprocess.run(cmd, input=stdin_text, text=True, capture_output=True,
-                                  timeout=self.config.t3.timeout_seconds if wait else 30, check=False)
-
-        proc = run_cancellable(run) if wait else run()  # a background launch takes a moment and must be recorded once it starts
+        timeout = self.config.t3.timeout_seconds if wait else 30
+        if wait and is_cancellable():
+            proc = _run_until_cancelled(cmd, stdin_text, timeout)
+        else:  # a background launch takes a moment and must be recorded once it starts
+            proc = subprocess.run(cmd, input=stdin_text, text=True, capture_output=True, timeout=timeout, check=False)
         stdout, stderr = (proc.stdout or "").strip(), (proc.stderr or "").strip()
         parsed = _last_json(stdout)
         if proc.returncode == 2:
@@ -655,3 +661,30 @@ class T3CodeClient:
             quiet_until=str(_field(out, "quiet_until") or "").strip(), screen_activity=_screen_activity_from_output(out),
             volume=_volume_from_output(out),
         )
+
+
+def _run_until_cancelled(cmd: list[str], stdin_text: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    """`subprocess.run`, except that cancelling the turn (or the timeout) stops the CLI and everything it started."""
+    check_cancelled()
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    try:
+        stdout, stderr = run_cancellable(lambda: proc.communicate(stdin_text, timeout=timeout))
+    except BaseException:
+        _stop_process_group(proc)
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def _stop_process_group(proc: subprocess.Popen[str]) -> None:
+    for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, None)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            break
+        try:
+            proc.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+    proc.wait()
