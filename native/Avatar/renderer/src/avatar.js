@@ -136,6 +136,8 @@ window.avatar = {
   show,
   setActivity: (activity) => performer.setActivity(activity),
   speak: (frames, frameRate, delay) => performer.speak(frames, frameRate, delay),
+  pause: () => performer.pause(),
+  resume: () => performer.resume(),
   hush: () => performer.hush(),
   // Read by the native render check.
   inspect: () => ({ ...performer.inspect(), headOnScreen: vrm && screenPosition('head') }),

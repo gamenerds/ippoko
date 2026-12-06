@@ -80,6 +80,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         }
         IppokoPaths.holdRunningVersion()
         NSApp.setActivationPolicy(.accessory)
+        NSApp.mainMenu = EditShortcut.mainMenu()
         // launchd stops us with SIGTERM; route it through NSApp.terminate so cleanup (and input restore) runs.
         signal(SIGTERM, SIG_IGN)
         sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
@@ -118,7 +119,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         // updates, so read the new values on the next runloop turn.
         let s = appState
         Publishers.MergeMany(s.$daemonState.changed, s.$assistantName.changed, s.$toast.changed, s.$emoji.changed,
-                             s.$showFloatingOrb.changed, s.$liveMode.changed)
+                             s.$showFloatingOrb.changed, s.$liveMode.changed, s.$micDenied.changed)
             .sink { [weak self] in
                 DispatchQueue.main.async {
                     self?.appState.scheduleEmojiClearIfIdle()
@@ -175,6 +176,11 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                 self.appState.daemonState = "starting"
                 self.appState.stateDetail = "Reconnecting to MLX brain..."
                 self.appState.liveMode = ""
+                // Work the old backend had underway ends with it, and a new one never reports it finished.
+                self.appState.localModelDownload = nil
+                self.appState.speechDownloadingIds = []
+                self.appState.deletingLocalModelIds = []
+                self.appState.pttHeld = false
             }
         }
         bridge.onControlMessage = { [weak self] data in self?.handleBackendMessage(data) }
@@ -223,9 +229,12 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         observe("com.ippoko.debug.toggleAEC") { $0.setAEC(!$0.appState.aecEnabled) }
         observe("com.apple.screenIsUnlocked") {
             $0.refreshStatusItem(reason: "screen unlocked")
+            $0.recheckMicPermission()
             $0.audioEngine.restartIfInputStalled(reason: "screen unlocked")
         }
     }
+
+    func applicationDidBecomeActive(_ notification: Notification) { recheckMicPermission() }
 
     /// AVAudioEngine silently delivers zeros without mic permission, so ask explicitly first.
     private func startAudioWhenAuthorized() {
@@ -248,11 +257,19 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
 
     private func showMicDenied() {
         NSLog("[IppokoAudio] Microphone permission denied for Ippoko.app")
-        appState.stateDetail = "Mic permission needed: System Settings → Privacy → Microphone → Ippoko"
+        appState.micDenied = true
         let key = "micSettingsOpenedAt", now = Date().timeIntervalSince1970
         guard now - UserDefaults.standard.double(forKey: key) > 86_400 else { return }
         UserDefaults.standard.set(now, forKey: key)
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+    }
+
+    /// Permission granted in System Settings while we run starts the mic without a restart.
+    private func recheckMicPermission() {
+        guard appState.micDenied, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        NSLog("[IppokoAudio] Microphone permission granted; starting audio")
+        appState.micDenied = false
+        audioEngine.start(aecEnabled: appState.aecEnabled, preferredMicUID: appState.preferredMicUID)
     }
 
     func applicationWillTerminate(_ notification: Notification) { cleanupForExit() }
@@ -271,6 +288,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            recheckMicPermission()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }
@@ -319,7 +337,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         button.image = NSImage(systemSymbolName: s.stateSymbol, accessibilityDescription: "\(s.assistantName): \(s.liveModeLabel)")
         button.image?.isTemplate = true
         button.imagePosition = .imageLeading
-        button.toolTip = "\(s.assistantName): \(s.daemonState == "listening" ? s.liveModeLabel : s.stateDetail)"
+        button.toolTip = "\(s.assistantName): \(s.daemonState == "listening" ? s.liveModeLabel : s.shownDetail)"
         button.title = " " + (s.toast.isEmpty ? name : s.toast)
     }
 
@@ -469,6 +487,12 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         if show && !appState.showFloatingOrb { setOrb(true) }
     }
 
+    /// Starts a new conversation, and forgets the old one everywhere it shows.
+    func resetThread() {
+        send("reset_thread")
+        appState.clearConversation()
+    }
+
     func setListening(_ on: Bool) {
         send("set_listening", ["enabled": on])
         appState.flash(on ? "Listening on" : "Listening off")
@@ -571,6 +595,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             let now = AppState.uptime
             DispatchQueue.main.async { [weak self] in
                 self?.speechTimeline.stopAll()
+                self?.appState.avatarSpeech.send(.stopped)
                 self?.appState.updateTranscript(at: now) { $0.stopAll(at: now) }
             }
         default:
@@ -587,7 +612,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     /// clip without words to show.
     private func clipQueued(_ id: String, _ frames: LipFrames?, _ spoken: SpokenClip?, duration: TimeInterval) {
         let now = AppState.uptime, delay = speechTimeline.enqueue(id: id, duration: duration, now: now)
-        if let frames { appState.avatarSpeech.send(.clip(frames, delay: max(0, delay))) }
+        if let frames { appState.avatarSpeech.send(.clip(frames, delay: delay)) }
         if let spoken {
             appState.updateTranscript(at: now) {
                 $0.enqueueClip(id: id, replyId: spoken.replyId, text: spoken.text, startTime: now + delay, duration: duration,
@@ -597,8 +622,12 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func clipFinished(_ id: String) {
-        let now = AppState.uptime
-        if speechTimeline.finished(id: id, now: now) { appState.avatarSpeech.send(.stopped) }
+        let now = AppState.uptime, wasPaused = speechTimeline.isPaused
+        if speechTimeline.finished(id: id, now: now) {
+            appState.avatarSpeech.send(.stopped)
+        } else if wasPaused && !speechTimeline.isPaused {
+            appState.avatarSpeech.send(.resumed)
+        }
         let clearTranscriptPause = !speechTimeline.isPaused
         appState.updateTranscript(at: now) {
             $0.clipFinished(id: id, now: now)
@@ -608,11 +637,14 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
 
     private func playbackPaused(at now: TimeInterval) {
         speechTimeline.pause(at: now)
-        if speechTimeline.isPaused { appState.updateTranscript(at: now) { $0.pausePlayback(at: now) } }
+        guard speechTimeline.isPaused else { return }
+        appState.avatarSpeech.send(.paused)
+        appState.updateTranscript(at: now) { $0.pausePlayback(at: now) }
     }
 
     private func playbackResumed(at now: TimeInterval) {
         speechTimeline.resume(at: now)
+        appState.avatarSpeech.send(.resumed)
         appState.updateTranscript(at: now) { $0.resumePlayback(at: now) }
     }
 

@@ -29,7 +29,8 @@ enum AppMemory {
         return max(0, totalRAMBytes() - usedPages * Int64(pageSize))
     }
 
-    private static func children(of pid: pid_t) -> [pid_t] {
+    /// `proc_listchildpids` answers with a count of PIDs, not bytes.
+    static func children(of pid: pid_t) -> [pid_t] {
         var pids = [pid_t](repeating: 0, count: 256)
         let count = proc_listchildpids(pid, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
         return pids.prefix(max(0, Int(count))).filter { $0 > 0 }

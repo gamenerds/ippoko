@@ -36,7 +36,7 @@ struct AvatarPicker: View {
     private func card(_ name: String, preview: String, selected: Bool, choose: @escaping () -> Void) -> some View {
         Button(action: choose) {
             VStack(spacing: 4) {
-                if let image = catalog.file(preview).flatMap(NSImage.init(contentsOf:)) {
+                if let image = AvatarAssets.preview(preview, in: catalog) {
                     Image(nsImage: image).resizable().interpolation(.high).scaledToFit().frame(width: 92, height: 92)
                 }
                 Text(name).font(.caption).foregroundStyle(.primary).lineLimit(1).minimumScaleFactor(0.8)

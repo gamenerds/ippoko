@@ -18,6 +18,7 @@ const BLINK_SECONDS = 0.16;
 const ARM_ANGLE = 1.28;
 
 const between = (low, high) => low + Math.random() * (high - low);
+const clock = () => performance.now() / 1000;
 const clamp01 = (x) => Math.min(1, Math.max(0, x));
 
 export class Performer {
@@ -29,6 +30,7 @@ export class Performer {
   glance = { x: 0, y: 0, until: 0 };
   nodAt = Infinity;
   clips = [];
+  pausedAt = null;
   mouth = { open: 0, bright: 0 };
   lids = 0;
   nodding = 0;
@@ -39,14 +41,33 @@ export class Performer {
     this.nodAt = ACTIVITIES[activity].nod ? this.time + 0.35 : Infinity;
   }
 
-  // frames is [open, bright, open, bright, ...] for a clip that starts playing `delay` seconds from now.
+  // frames is [open, bright, open, bright, ...] for a clip that starts playing `delay` seconds from now. While paused,
+  // the clip's times are on the clock as it stood at the pause, so a negative delay means it starts right at the pause.
   speak(frames, frameRate, delay) {
-    const start = performance.now() / 1000 + delay;
-    this.clips = this.clips.filter((clip) => clip.end > performance.now() / 1000);
+    const start = clock() + delay;
+    this.clips = this.clips.filter((clip) => clip.end > (this.pausedAt ?? clock()));
     this.clips.push({ frames, frameRate, start, end: start + frames.length / 2 / frameRate });
   }
 
-  hush() { this.clips = []; }
+  // Playback stopped mid-clip (the audio output changed): the mouth closes until it resumes.
+  pause() { this.pausedAt ??= clock(); }
+
+  // Everything still to be heard at the pause is heard that much later.
+  resume() {
+    if (this.pausedAt === null) return;
+    const shift = clock() - this.pausedAt;
+    for (const clip of this.clips) {
+      if (clip.end <= this.pausedAt) continue;
+      clip.start += shift;
+      clip.end += shift;
+    }
+    this.pausedAt = null;
+  }
+
+  hush() {
+    this.clips = [];
+    this.pausedAt = null;
+  }
 
   inspect() { return { activity: this.activity, mouth: this.mouth.open, roll: this.pose.roll, nod: this.nodding, lids: this.lids }; }
 
@@ -64,8 +85,8 @@ export class Performer {
   }
 
   #updateMouth(delta) {
-    const now = performance.now() / 1000;
-    const clip = this.clips.find((c) => now >= c.start && now < c.end);
+    const now = clock();
+    const clip = this.pausedAt === null && this.clips.find((c) => now >= c.start && now < c.end);
     let open = 0, bright = this.mouth.bright;
     if (clip) {
       const i = 2 * Math.min(clip.frames.length / 2 - 1, Math.floor((now - clip.start) * clip.frameRate));

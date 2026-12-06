@@ -112,6 +112,9 @@ final class AppState: ObservableObject {
     @Published var assistantName = "Dopa"
     @Published var daemonState = "starting"
     @Published var stateDetail = "Starting native audio & MLX brain..."
+    /// Shown in place of `stateDetail` until the mic is allowed, whatever the backend reports meanwhile.
+    @Published var micDenied = false
+    var shownDetail: String { micDenied ? "Mic permission needed: System Settings → Privacy → Microphone → Ippoko" : stateDetail }
     @Published var mode = "always_on"
     @Published var liveMode = ""
     @Published var liveLabel = ""
@@ -205,6 +208,14 @@ final class AppState: ObservableObject {
     func updateTranscript(at now: TimeInterval = AppState.uptime, _ change: (inout AudibleTranscript) -> Void) {
         change(&transcript)
         syncTranscript(at: now)
+    }
+
+    func clearConversation() {
+        lastTranscript = ""
+        lastReply = ""
+        lastSpoken = ""
+        emoji = ""
+        updateTranscript { $0.clearReply() }
     }
 
     private func syncTranscript(at now: TimeInterval) {

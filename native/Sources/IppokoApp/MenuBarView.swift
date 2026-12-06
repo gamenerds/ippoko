@@ -29,7 +29,7 @@ struct MenuBarView: View, AppControls {
                                 .background(Color.green.opacity(0.2)).foregroundStyle(.green).clipShape(Capsule())
                         }
                     }
-                    Text(state.stateDetail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(state.shownDetail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
             }
@@ -92,7 +92,7 @@ struct MenuBarView: View, AppControls {
                     Button("I'm Awake") { app.send("confirm_awake") }
                     Button("Goals") { app.openFile("data/goals.md") }
                     Button("Config") { app.openFile("config.toml") }
-                    Button("Reset Chat") { app.send("reset_thread") }
+                    Button("Reset Chat", action: app.resetThread)
                     Spacer()
                 }
                 HStack(spacing: 8) {

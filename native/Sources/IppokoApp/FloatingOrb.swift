@@ -244,18 +244,54 @@ final class KeyablePanel: NSPanel {
     }
 }
 
-/// Ippoko has no main menu, so nothing else maps ⌘X, ⌘C, ⌘V, ⌘A and ⌘Z onto a text field.
+/// The standard edit and close shortcuts. The main menu carries them while Ippoko is active; the orb's tooltip and the
+/// menu bar popover take keys while another app stays in front, where the main menu never sees them.
 enum EditShortcut {
-    private static let actions: [String: Selector] = [
-        "x": #selector(NSText.cut(_:)), "c": #selector(NSText.copy(_:)), "v": #selector(NSText.paste(_:)),
-        "a": #selector(NSText.selectAll(_:)), "z": Selector(("undo:")),
+    struct Command {
+        let title, key: String
+        let modifiers: NSEvent.ModifierFlags
+        let action: Selector
+    }
+
+    static let edit = [
+        Command(title: "Undo", key: "z", modifiers: .command, action: Selector(("undo:"))),
+        Command(title: "Redo", key: "z", modifiers: [.command, .shift], action: Selector(("redo:"))),
+        Command(title: "Cut", key: "x", modifiers: .command, action: #selector(NSText.cut(_:))),
+        Command(title: "Copy", key: "c", modifiers: .command, action: #selector(NSText.copy(_:))),
+        Command(title: "Paste", key: "v", modifiers: .command, action: #selector(NSText.paste(_:))),
+        Command(title: "Select All", key: "a", modifiers: .command, action: #selector(NSText.selectAll(_:))),
     ]
+    static let close = Command(title: "Close", key: "w", modifiers: .command, action: #selector(NSWindow.performClose(_:)))
+
+    static func action(for event: NSEvent) -> Selector? {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        return (edit + [close]).first { $0.key == key && $0.modifiers == modifiers }?.action
+    }
 
     static func perform(_ event: NSEvent, in window: NSWindow? = nil) -> Bool {
-        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-              let action = actions[event.charactersIgnoringModifiers?.lowercased() ?? ""] else { return false }
+        guard let action = action(for: event) else { return false }
         if let responder = window?.firstResponder, responder.tryToPerform(action, with: nil) { return true }
         return NSApp.sendAction(action, to: nil, from: nil)
+    }
+
+    /// An accessory app has no menu bar of its own, but its main menu still answers key equivalents in its windows.
+    static func mainMenu() -> NSMenu {
+        func menu(_ title: String, _ commands: [Command]) -> NSMenuItem {
+            let submenu = NSMenu(title: title)
+            for command in commands {
+                let item = submenu.addItem(withTitle: command.title, action: command.action, keyEquivalent: command.key)
+                item.keyEquivalentModifierMask = command.modifiers
+            }
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            return item
+        }
+        let main = NSMenu()
+        main.addItem(menu("Ippoko", [Command(title: "Quit Ippoko", key: "", modifiers: [], action: #selector(NSApplication.terminate(_:)))]))
+        main.addItem(menu("Edit", edit))
+        main.addItem(menu("Window", [close]))
+        return main
     }
 }
 

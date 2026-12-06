@@ -33,6 +33,8 @@ public struct AudibleTranscript: Equatable {
 
     public init() {}
 
+    private init(mode: TranscriptDisplayMode) { self.mode = mode }
+
     /// A reply from before a restart, all of it already heard.
     public static func seeded(_ text: String) -> AudibleTranscript {
         var transcript = AudibleTranscript()
@@ -44,6 +46,11 @@ public struct AudibleTranscript: Equatable {
     }
 
     public var hasReply: Bool { !fullText.isEmpty || !clips.isEmpty }
+
+    /// Forgets the reply and its clips; the display mode stays.
+    public mutating func clearReply() {
+        self = AudibleTranscript(mode: mode)
+    }
 
     public mutating func receiveFullText(replyId: String, text: String) {
         let newReply = replyId.isEmpty ? !text.hasPrefix(fullText) : replyId != self.replyId

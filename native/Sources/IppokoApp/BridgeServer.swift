@@ -49,16 +49,19 @@ final class BridgeServer {
         backendProc = nil
         adoptedPid = 0
         if !keepBackend { Self.terminateBackend(pid) }
-        [audioClientFD, ctrlClientFD, audioListenFD, ctrlListenFD].filter { $0 >= 0 }.forEach { Darwin.close($0) }
-        (audioClientFD, ctrlClientFD, audioListenFD, ctrlListenFD) = (-1, -1, -1, -1)
+        audioLock.withLock { Self.replace(&audioClientFD, with: -1) }
+        ctrlLock.withLock { Self.replace(&ctrlClientFD, with: -1) }
+        Self.replace(&audioListenFD, with: -1)
+        Self.replace(&ctrlListenFD, with: -1)
         unlink(audioSockPath)
         unlink(ctrlSockPath)
     }
 
+    /// Writes under `audioLock`, so a new connection or `stop` cannot close the descriptor mid-frame.
     func sendAudioFrame(_ samples: [Float]) {
-        let fd = audioLock.withLock { audioClientFD }
-        guard fd >= 0, !samples.withUnsafeBytes({ Self.writeAll(fd, $0) }) else { return }
-        audioLock.withLock { if audioClientFD == fd { Self.replace(&audioClientFD, with: -1) } }
+        audioLock.withLock {
+            if audioClientFD >= 0, !samples.withUnsafeBytes({ Self.writeAll(audioClientFD, $0) }) { Self.replace(&audioClientFD, with: -1) }
+        }
     }
 
     func sendControl(_ payload: [String: Any]) {
@@ -78,6 +81,7 @@ final class BridgeServer {
         var sent = 0
         while sent < bytes.count {
             let n = Darwin.send(fd, bytes.baseAddress! + sent, bytes.count - sent, 0)
+            if n < 0 && errno == EINTR { continue }
             if n <= 0 { return false }
             sent += n
         }
@@ -231,14 +235,6 @@ final class BridgeServer {
         }
     }
 
-    private static func childPids(of pid: pid_t) -> [pid_t] {
-        let count = proc_listchildpids(pid, nil, 0)
-        guard count > 0 else { return [] }
-        var pids = [pid_t](repeating: 0, count: Int(count))
-        let bytes = proc_listchildpids(pid, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        return bytes > 0 ? Array(pids.prefix(Int(bytes) / MemoryLayout<pid_t>.size)).filter { $0 > 0 } : []
-    }
-
     private static func terminateBackend(_ pid: pid_t) {
         guard pid > 0 else { return }
         kill(pid, SIGTERM)
@@ -250,7 +246,7 @@ final class BridgeServer {
         let deadline = Date().addingTimeInterval(1.5)
         while isRunning() && Date() < deadline { usleep(50_000) }
         if isRunning() {
-            let children = childPids(of: pid)
+            let children = AppMemory.children(of: pid)
             NSLog("[IppokoBridge] Python backend (pid=%d) ignored SIGTERM; killing", pid)
             kill(pid, SIGKILL)
             for child in children {
