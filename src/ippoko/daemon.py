@@ -799,6 +799,11 @@ class IppokoDaemon:
         streak, started_at = 0, time.monotonic()
         while speak_thread.is_alive() and not self._stop_event.is_set():
             frame = self._next_frame(0.08)
+            if not self._barge_in_enabled():
+                streak = 0
+                recent.clear()
+                soft_speech.clear()
+                continue
             if frame is None or self._muted or not self._listening_enabled or time.monotonic() - started_at < 0.35:
                 continue
             recent.append(frame)
@@ -813,6 +818,10 @@ class IppokoDaemon:
                 return next_turn(np.concatenate(list(recent)))
         speak_thread.join(timeout=1.0)
 
+        if not self._barge_in_enabled():
+            time.sleep(0.28)
+            self._reset_mic()
+            return next_turn(None)
         if self.config.conversation.mode == "wake_word":
             self._reset_mic()
             self._prefix_overlapped_tts = False

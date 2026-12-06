@@ -60,6 +60,7 @@ class NativeBridge:
         self._link_up = threading.Event()
         self._done_cv = threading.Condition()
         self._done_ids: set[str] = set()
+        self._route_changes = 0
         self.aec_active, self.mic_name, self.output_name = False, "", ""
         self.output_is_headphones: bool | None = None
         self.frames_received, self.peak_rms = 0, 0.0
@@ -174,6 +175,10 @@ class NativeBridge:
                 self.output_is_headphones = bool(msg["output_is_headphones"])
             elif "output" in msg:
                 self.output_is_headphones = None
+        if kind in ("aec_status", "playback_paused"):
+            with self._done_cv:
+                self._route_changes += 1
+                self._done_cv.notify_all()
         if (cb := self.on_message) is not None:
             try:
                 cb(msg)
@@ -203,11 +208,16 @@ class NativeBridge:
         self.send(payload)
         return pid
 
-    def wait_done(self, pid: str, timeout: float, stop_event: threading.Event | None = None) -> bool:
+    def wait_done(
+        self, pid: str, timeout: float, stop_event: threading.Event | None = None, *, route_changes_at_start: int | None = None
+    ) -> bool:
         deadline = time.monotonic() + timeout
         with self._done_cv:
+            if route_changes_at_start is None:
+                route_changes_at_start = self._route_changes
             while pid not in self._done_ids:
-                remaining = deadline - time.monotonic()
+                recovery_slack = min(18.0, 6.0 * (self._route_changes - route_changes_at_start))
+                remaining = deadline + recovery_slack - time.monotonic()
                 if not self.connected or (stop_event is not None and stop_event.is_set()) or remaining <= 0:
                     return False
                 self._done_cv.wait(timeout=min(remaining, 0.05))
@@ -225,13 +235,22 @@ class NativeBridge:
     ) -> None:
         """Play `(samples, rate)` or `(samples, rate, text)` clips in order; see `enqueue_pcm`."""
         last_id, ends_at = None, 0.0
+        with self._done_cv:
+            route_changes_at_start = self._route_changes
         for samples, rate, *text in clips:
             if samples.size == 0:
                 continue
             last_id = self.enqueue_pcm(samples, rate, speech=speech, text=text[0] if text else "", reply_id=reply_id)
             ends_at = max(ends_at, time.monotonic()) + samples.size / float(rate)  # playback pauses when a clip comes late
         if blocking and last_id is not None:
-            self.wait_done(last_id, timeout=max(ends_at - time.monotonic(), 0.0) + 3.0, stop_event=stop_event)
+            completed = self.wait_done(
+                last_id,
+                timeout=max(ends_at - time.monotonic(), 0.0) + 3.0,
+                stop_event=stop_event,
+                route_changes_at_start=route_changes_at_start,
+            )
+            if not completed and self.connected and (stop_event is None or not stop_event.is_set()):
+                self.stop_playback()
 
     def stop_playback(self) -> None:
         self.send({"type": "stop_playback"})

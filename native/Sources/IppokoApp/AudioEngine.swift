@@ -222,7 +222,9 @@ final class NativeAudioEngine {
     private var startedWhileLocked = false
     private var diagFramesLogged = 0
     private let playbackLock = NSLock()
-    private var activePlaybackIds: Set<String> = []
+    private var playbackQueue = PlaybackQueue() // audioQueue only
+    private var playbackGeneration: UInt64 = 0
+    private var pausedAt: TimeInterval?
     private let diagLock = NSLock()
     private var _status = AudioStatus()
     private var lastInputBufferAt = Date.distantPast
@@ -237,8 +239,10 @@ final class NativeAudioEngine {
     var onStatusChange: ((AudioStatus) -> Void)?
     var onInputDead: (() -> Void)?
     var onDefaultInputRestored: (() -> Void)?
-    /// The reason, and whether Voice Processing failed and must stay off from now on.
-    var onRelaunchNeeded: ((String, Bool) -> Void)?
+    var onPlaybackPaused: ((TimeInterval) -> Void)?
+    var onPlaybackResumed: ((TimeInterval) -> Void)?
+    /// The reason, whether Voice Processing failed and must stay off, and when playback paused.
+    var onRelaunchNeeded: ((String, Bool, TimeInterval?) -> Void)?
 
     var status: AudioStatus { diagLock.withLock { _status } }
     private var lastInput: Date { diagLock.withLock { lastInputBufferAt } }
@@ -267,6 +271,7 @@ final class NativeAudioEngine {
         let stopped = DispatchSemaphore(value: 0)
         audioQueue.async {
             self.stopInternal()
+            self.playbackQueue.clear().forEach { self.onPlaybackDone?($0) }
             stopped.signal()
         }
         if stopped.wait(timeout: .now() + timeout) == .timedOut {
@@ -276,7 +281,8 @@ final class NativeAudioEngine {
 
     private func requestRelaunch(_ reason: String, disableAEC: Bool = false) {
         NSLog("[IppokoAudio] %@; requesting a fresh audio process", reason)
-        DispatchQueue.main.async { [weak self] in self?.onRelaunchNeeded?(reason, disableAEC) }
+        let interrupted = playbackLock.withLock { pausedAt }
+        DispatchQueue.main.async { [weak self] in self?.onRelaunchNeeded?(reason, disableAEC, interrupted) }
     }
 
     private func cancelPendingRecovery() {
@@ -307,6 +313,7 @@ final class NativeAudioEngine {
     }
 
     private func stopInternal() {
+        pausePlayback()
         cancelPendingRecovery()
         removeConfigObserver()
         observeOutputDataSource(of: nil)
@@ -315,7 +322,6 @@ final class NativeAudioEngine {
         activeVoiceProcessing = nil
         autoreleasepool {
             if let engine {
-                playerNode?.stop()
                 engine.stop()
                 engine.inputNode.removeTap(onBus: 0)
                 engine.reset()
@@ -326,17 +332,31 @@ final class NativeAudioEngine {
                 self.playerNode = nil
             }
         }
-        finishQueuedPlayback()
         residual.removeAll(keepingCapacity: true)
         converter = nil
     }
 
-    private func finishQueuedPlayback() {
-        let ids = playbackLock.withLock { () -> Set<String> in
-            defer { activePlaybackIds.removeAll() }
-            return activePlaybackIds
+    /// AVAudioPlayerNode also completes discarded buffers when stopped. Invalidate them first.
+    private func pausePlayback(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let firstPause = playbackLock.withLock {
+            guard pausedAt == nil else { return false }
+            playbackGeneration &+= 1
+            pausedAt = now
+            return true
         }
-        ids.forEach { onPlaybackDone?($0) }
+        guard firstPause else { return }
+        playbackQueue.pause(at: now).forEach { onPlaybackDone?($0) }
+        onPlaybackPaused?(now)
+        playerNode?.stop()
+    }
+
+    private func resumePlayback(on playerNode: AVAudioPlayerNode) {
+        let now = ProcessInfo.processInfo.systemUptime
+        playbackLock.withLock { pausedAt = nil }
+        onPlaybackResumed?(now)
+        let clips = playbackQueue.resume(at: now)
+        if !clips.isEmpty { NSLog("[IppokoAudio] Resuming %d clips after engine restart", clips.count) }
+        clips.forEach { schedule($0, on: playerNode) }
     }
 
     private func escalateStalledRecovery(reason: String) {
@@ -397,13 +417,18 @@ final class NativeAudioEngine {
 
     /// Core Audio reports a disconnect before the new default output settles, so decide again once it has.
     private func scheduleRelaunch(reason: String) {
+        pausePlayback()
         scheduleRecovery(.relaunch, delay: 0.4) { engine in
             switch engine.routeChangeAction() {
             case .relaunch: engine.requestRelaunch("Output or Voice Processing changed (\(reason))")
             case .rebuild: engine.scheduleRebuild(reason: reason, delay: 0)
             case .ignore:
                 // A configuration change stops the engine even when the route comes straight back.
-                if engine.engine?.isRunning != true { engine.rewireInternal(reason: reason) }
+                if engine.engine?.isRunning == true, let player = engine.playerNode {
+                    engine.resumePlayback(on: player)
+                } else {
+                    engine.rewireInternal(reason: reason)
+                }
             }
         }
     }
@@ -445,8 +470,7 @@ final class NativeAudioEngine {
             case .ignore:
                 // With AEC off, plugging in headphones needs no new engine, but Python's listening policy depends on it.
                 if self.recordOutput(CoreAudioHelper.defaultOutputInfo()) {
-                    let snap = self.status
-                    DispatchQueue.main.async { self.onStatusChange?(snap) }
+                    self.onStatusChange?(self.status)
                 }
             }
         }
@@ -544,13 +568,12 @@ final class NativeAudioEngine {
         rewireAttempts += 1
         cancelPendingRecovery()
         removeConfigObserver()
-        playerNode.stop()
+        pausePlayback()
         if engine.isRunning { engine.stop() }
         engine.inputNode.removeTap(onBus: 0)
         engine.disconnectNodeOutput(engine.mainMixerNode)
         engine.disconnectNodeOutput(playerNode)
         isRunning = false
-        finishQueuedPlayback()
         residual.removeAll(keepingCapacity: true)
         converter = nil
         if screenIsLocked() { startedWhileLocked = true }
@@ -583,8 +606,10 @@ final class NativeAudioEngine {
         // right after start (e.g. built-in mic 1ch -> 3ch, aggregate 3ch -> 5ch), which stops the engine.
         let startTime = Date()
         configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            let interrupted = ProcessInfo.processInfo.systemUptime
             self?.audioQueue.async { [weak self] in
                 guard let self, self.startGeneration == gen else { return }
+                self.pausePlayback(at: interrupted)
                 switch AudioRecoveryPolicy.configChangeAction(activeRoute: self.activeRoute, currentRoute: CoreAudioHelper.currentRoute(),
                                                               activeVoiceProcessing: self.activeVoiceProcessing ?? self.lastAECEnabled,
                                                               desiredVoiceProcessing: self.desiredVoiceProcessing,
@@ -606,8 +631,9 @@ final class NativeAudioEngine {
         do {
             try engine.start()
             isRunning = true
-            let snap = status
-            DispatchQueue.main.async { [weak self] in self?.onStatusChange?(snap) }
+            // Publish the new echo-cancellation policy before the worker accepts or resumes speech.
+            onStatusChange?(status)
+            resumePlayback(on: playerNode)
             audioQueue.asyncAfter(deadline: .now() + 4.0) { [weak self] in
                 guard let self, self.isRunning, self.startGeneration == gen else { return }
                 if self.lastInput >= startTime {
@@ -700,31 +726,55 @@ final class NativeAudioEngine {
     func playPCM(id: String, sampleRate: Double, samples: [Float]) {
         audioQueue.async { [weak self] in
             guard let self else { return }
-            let srcFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
-            guard self.isRunning, let engine = self.engine, engine.isRunning, let playerNode = self.playerNode,
-                  !samples.isEmpty, let srcFormat,
-                  let src = samples.withUnsafeBufferPointer({ Self.monoBuffer(srcFormat, $0.baseAddress!, count: $0.count) }) else {
+            guard sampleRate.isFinite, sampleRate > 0, !samples.isEmpty else {
                 self.onPlaybackDone?(id)
                 return
             }
-            var playBuf = src
-            if abs(sampleRate - 24000) >= 1, let conv = AVAudioConverter(from: srcFormat, to: self.playbackFormat) {
-                playBuf = Self.convert(src, conv, to: self.playbackFormat) ?? src
-            }
-            NSLog("[IppokoAudio] Playing %d samples @ %.0f Hz (id=%@)", samples.count, sampleRate, String(id.prefix(8)))
-            self.playbackLock.withLock { _ = self.activePlaybackIds.insert(id) }
-            if !playerNode.isPlaying { playerNode.play() }
-            playerNode.scheduleBuffer(playBuf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                guard let self, self.playbackLock.withLock({ self.activePlaybackIds.remove(id) != nil }) else { return }
-                self.onPlaybackDone?(id)
+            let clip = PlaybackClip(id: id, sampleRate: sampleRate, samples: samples)
+            if !self.isRunning || self.engine?.isRunning != true { self.pausePlayback() }
+            let playing = self.playbackLock.withLock { self.pausedAt == nil }
+            self.playbackQueue.enqueue(clip, playing: playing, now: ProcessInfo.processInfo.systemUptime)
+            if playing, let player = self.playerNode { self.schedule(clip, on: player) }
+        }
+    }
+
+    private func schedule(_ clip: PlaybackClip, on player: AVAudioPlayerNode) {
+        let id = clip.id
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: clip.sampleRate, channels: 1, interleaved: false),
+              let source = clip.samples.withUnsafeBufferPointer({ Self.monoBuffer(format, $0.baseAddress!, count: $0.count) }) else {
+            return completePlayback(id)
+        }
+        let buffer: AVAudioPCMBuffer
+        if abs(clip.sampleRate - playbackFormat.sampleRate) >= 1 {
+            guard let converter = AVAudioConverter(from: format, to: playbackFormat),
+                  let converted = Self.convert(source, converter, to: playbackFormat) else { return completePlayback(id) }
+            buffer = converted
+        } else {
+            buffer = source
+        }
+        guard engine?.isRunning == true else { return pausePlayback() }
+        guard let generation = playbackLock.withLock({ pausedAt == nil ? playbackGeneration : nil }) else { return }
+        NSLog("[IppokoAudio] Playing %d samples @ %.0f Hz (id=%@)", clip.samples.count, clip.sampleRate, String(id.prefix(8)))
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            self?.audioQueue.async { [weak self] in
+                guard let self, self.playbackLock.withLock({ self.playbackGeneration == generation }) else { return }
+                guard self.engine?.isRunning == true, self.playerNode?.isPlaying == true else { return self.pausePlayback() }
+                self.completePlayback(id)
             }
         }
+        if !player.isPlaying { player.play() }
+    }
+
+    private func completePlayback(_ id: String) {
+        if playbackQueue.markCompleted(id: id, now: ProcessInfo.processInfo.systemUptime) { onPlaybackDone?(id) }
     }
 
     func stopPlayback() {
         audioQueue.async { [weak self] in
-            self?.playerNode?.stop()
-            self?.finishQueuedPlayback()
+            guard let self else { return }
+            self.playbackLock.withLock { self.playbackGeneration &+= 1 }
+            self.playerNode?.stop()
+            self.playbackQueue.clear().forEach { self.onPlaybackDone?($0) }
         }
     }
 }

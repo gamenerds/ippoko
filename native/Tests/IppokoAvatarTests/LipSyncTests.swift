@@ -46,6 +46,36 @@ final class LipSyncTests: XCTestCase {
         XCTAssertFalse(timeline.finished(id: "2", now: 101.01), "a late report must not silence the new reply")
     }
 
+    func testPauseAndResumeShiftsScheduledEndTimes() {
+        var timeline = SpeechTimeline()
+        _ = timeline.enqueue(id: "1", duration: 2, now: 100)
+        timeline.pause(at: 101)
+        timeline.resume(at: 104)
+        XCTAssertTrue(timeline.finished(id: "1", now: 104.5))
+        var timeline2 = SpeechTimeline()
+        _ = timeline2.enqueue(id: "1", duration: 2, now: 100)
+        timeline2.pause(at: 101)
+        timeline2.resume(at: 104)
+        XCTAssertFalse(timeline2.finished(id: "1", now: 105.08))
+
+        var timeline3 = SpeechTimeline()
+        timeline3.pause(at: 100)
+        XCTAssertFalse(timeline3.isPaused, "stale pause on an empty queue must be ignored")
+        _ = timeline3.enqueue(id: "chime", duration: 0.5, now: 100)
+        timeline3.pause(at: 100)
+        XCTAssertTrue(timeline3.isPaused)
+        let delay = timeline3.enqueue(id: "1", duration: 2, now: 101)
+        XCTAssertEqual(101 + delay, 100.58, accuracy: 1e-6)
+        timeline3.resume(at: 103)
+        XCTAssertFalse(timeline3.isPaused)
+        XCTAssertFalse(timeline3.finished(id: "1", now: 105.58))
+
+        _ = timeline3.enqueue(id: "2", duration: 2, now: 106)
+        timeline3.pause(at: 106)
+        timeline3.stopAll()
+        XCTAssertFalse(timeline3.isPaused)
+    }
+
     func testActivityFollowsTheAssistant() {
         XCTAssertEqual(AvatarActivity(daemonState: "hearing_you", pttHeld: false), .hearing)
         XCTAssertEqual(AvatarActivity(daemonState: "listening", pttHeld: true), .hearing)

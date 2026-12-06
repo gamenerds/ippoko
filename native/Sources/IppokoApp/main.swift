@@ -139,6 +139,13 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             let q = visible ? (level * 20).rounded() / 20 : 0
             if q != self.appState.audioLevel { self.appState.audioLevel = q }
         }
+        audioEngine.onPlaybackPaused = { [weak self] at in
+            self?.send("playback_paused")
+            DispatchQueue.main.async { self?.playbackPaused(at: at) }
+        }
+        audioEngine.onPlaybackResumed = { [weak self] at in
+            DispatchQueue.main.async { self?.playbackResumed(at: at) }
+        }
         audioEngine.onPlaybackDone = { [weak self] id in
             self?.send("playback_done", ["id": id])
             DispatchQueue.main.async { self?.clipFinished(id) }
@@ -551,17 +558,21 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             var samples = [Float](repeating: 0, count: raw.count / MemoryLayout<Float>.size)
             _ = samples.withUnsafeMutableBytes { raw.copyBytes(to: $0) }
             let rate = msg.sampleRate ?? 24000
+            if rate.isFinite, rate > 0, !samples.isEmpty {
+                let speech = msg.speech != false, caption = msg.text?.nonEmpty
+                let frames = speech ? LipFrames(samples: samples, sampleRate: rate) : nil
+                let spoken = caption.map { SpokenClip(text: $0, replyId: msg.replyId ?? "",
+                                                      activeWindow: AudibleTranscript.activeSpeechWindow(samples: samples, sampleRate: rate)) }
+                DispatchQueue.main.async { [weak self] in self?.clipQueued(id, frames, spoken, duration: Double(samples.count) / rate) }
+            }
             audioEngine.playPCM(id: id, sampleRate: rate, samples: samples)
-            guard rate.isFinite, rate > 0 else { return }
-            let speech = msg.speech != false, caption = msg.text?.nonEmpty
-            let frames = speech ? LipFrames(samples: samples, sampleRate: rate) : nil
-            let spoken = caption.map { SpokenClip(text: $0, replyId: msg.replyId ?? "",
-                                                  activeWindow: AudibleTranscript.activeSpeechWindow(samples: samples, sampleRate: rate)) }
-            DispatchQueue.main.async { [weak self] in self?.clipQueued(id, frames, spoken, duration: Double(samples.count) / rate) }
         case "stop_playback":
             audioEngine.stopPlayback()
             let now = AppState.uptime
-            DispatchQueue.main.async { [weak self] in self?.appState.updateTranscript(at: now) { $0.stopAll(at: now) } }
+            DispatchQueue.main.async { [weak self] in
+                self?.speechTimeline.stopAll()
+                self?.appState.updateTranscript(at: now) { $0.stopAll(at: now) }
+            }
         default:
             DispatchQueue.main.async { [weak self] in self?.apply(msg) }
         }
@@ -576,7 +587,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     /// clip without words to show.
     private func clipQueued(_ id: String, _ frames: LipFrames?, _ spoken: SpokenClip?, duration: TimeInterval) {
         let now = AppState.uptime, delay = speechTimeline.enqueue(id: id, duration: duration, now: now)
-        if let frames { appState.avatarSpeech.send(.clip(frames, delay: delay)) }
+        if let frames { appState.avatarSpeech.send(.clip(frames, delay: max(0, delay))) }
         if let spoken {
             appState.updateTranscript(at: now) {
                 $0.enqueueClip(id: id, replyId: spoken.replyId, text: spoken.text, startTime: now + delay, duration: duration,
@@ -588,7 +599,21 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     private func clipFinished(_ id: String) {
         let now = AppState.uptime
         if speechTimeline.finished(id: id, now: now) { appState.avatarSpeech.send(.stopped) }
-        appState.updateTranscript(at: now) { $0.clipFinished(id: id, now: now) }
+        let clearTranscriptPause = !speechTimeline.isPaused
+        appState.updateTranscript(at: now) {
+            $0.clipFinished(id: id, now: now)
+            if clearTranscriptPause { $0.resumePlayback(at: now) }
+        }
+    }
+
+    private func playbackPaused(at now: TimeInterval) {
+        speechTimeline.pause(at: now)
+        if speechTimeline.isPaused { appState.updateTranscript(at: now) { $0.pausePlayback(at: now) } }
+    }
+
+    private func playbackResumed(at now: TimeInterval) {
+        speechTimeline.resume(at: now)
+        appState.updateTranscript(at: now) { $0.resumePlayback(at: now) }
     }
 
     private func apply(_ msg: BackendMessage) {

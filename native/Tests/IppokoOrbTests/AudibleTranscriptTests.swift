@@ -198,4 +198,44 @@ final class AudibleTranscriptTests: XCTestCase {
         XCTAssertEqual(quiet.start, 0)
         XCTAssertEqual(quiet.end, 0.5, accuracy: 0.001)
     }
+
+    func testPauseFreezesRevealAndResumeShiftsRemainingClips() {
+        var t = AudibleTranscript()
+        t.receiveFullText(replyId: "r1", text: "One two three four. Five six.")
+        t.enqueueClip(id: "a", replyId: "r1", text: "One two three four.", startTime: 10, duration: 2)
+        t.enqueueClip(id: "b", replyId: "r1", text: "Five six.", startTime: 12, duration: 1)
+
+        let atPause = t.audibleText(at: 11)
+        t.pausePlayback(at: 11)
+        XCTAssertEqual(t.audibleText(at: 13), atPause)
+        XCTAssertTrue(t.hasActivePlayback(at: 13))
+
+        t.resumePlayback(at: 14)
+        XCTAssertEqual(t.audibleText(at: 14), atPause)
+        XCTAssertEqual(t.audibleText(at: 15), "One two three four.")
+        XCTAssertEqual(t.audibleText(at: 16), "One two three four. Five six.")
+        t.clipFinished(id: "a", now: 15)
+        t.clipFinished(id: "b", now: 16)
+        XCTAssertFalse(t.hasActivePlayback(at: 16))
+    }
+
+    func testStopAllWhilePausedFreezesAtPausePoint() {
+        var t = speaking()
+        let atPause = t.audibleText(at: 11)
+        t.pausePlayback(at: 11)
+        t.stopAll(at: 14)
+        XCTAssertEqual(t.audibleText(at: 20), atPause)
+        XCTAssertFalse(t.hasActivePlayback(at: 14))
+    }
+
+    func testPausePersistsAcrossEmptyQueueAndNewReplyUntilResume() {
+        var t = AudibleTranscript()
+        t.pausePlayback(at: 10)
+        t.receiveFullText(replyId: "r2", text: "Hello world.")
+        t.enqueueClip(id: "c1", replyId: "r2", text: "Hello world.", startTime: 10.08, duration: 2)
+        XCTAssertEqual(t.audibleText(at: 12), "")
+        t.resumePlayback(at: 13)
+        XCTAssertEqual(t.audibleText(at: 13), "")
+        XCTAssertEqual(t.audibleText(at: 15.08), "Hello world.")
+    }
 }

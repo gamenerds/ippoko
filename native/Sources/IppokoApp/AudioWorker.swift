@@ -32,7 +32,9 @@ enum AudioWorkerMain {
         engine.onPlaybackDone = { connection.send(.event(.playbackDone(id: $0))) }
         engine.onStatusChange = { connection.send(.event(.status($0))) }
         engine.onInputDead = { connection.send(.event(.inputDead)) }
-        engine.onRelaunchNeeded = { connection.send(.event(.relaunch(reason: $0, disableAEC: $1))) }
+        engine.onPlaybackPaused = { connection.send(.event(.playbackPaused(at: $0))) }
+        engine.onPlaybackResumed = { connection.send(.event(.playbackResumed(at: $0))) }
+        engine.onRelaunchNeeded = { connection.send(.event(.relaunch(reason: $0, disableAEC: $1, pausedAt: $2))) }
         engine.onDefaultInputRestored = { connection.send(.event(.defaultInputRestored)) }
         CoreAudioHelper.observeSystemAudioChanges { engine.handleSystemRouteChange(reason: $0) }
 
@@ -68,15 +70,18 @@ enum AudioWorkerMain {
 /// those from a worker that is no longer current are dropped.
 final class AudioWorkerHost {
     private final class Worker {
-        let process = Process()
+        let process: Process
         let exited = DispatchGroup()
         var connection: AudioWireConnection?
         var isReady = false
+        var playbackPaused = false
         var awaitingPong = false
         private let retiredLock = NSLock()
         private var _isRetired = false
         private var outbox: [AudioWireMessage] = []
         private let sendQueue = DispatchQueue(label: "com.ippoko.audio-worker.send")
+
+        init(_ process: Process) { self.process = process }
 
         /// Read off controlQueue, to drop capture that was still in flight when the worker was replaced.
         var isRetired: Bool {
@@ -118,11 +123,16 @@ final class AudioWorkerHost {
     var onAudioFrame: (([Float]) -> Void)?
     var onAudioLevel: ((Float) -> Void)?
     var onPlaybackDone: ((String) -> Void)?
+    var onPlaybackPaused: ((TimeInterval) -> Void)?
+    var onPlaybackResumed: ((TimeInterval) -> Void)?
     var onStatusChange: ((AudioStatus) -> Void)?
     var onInputDead: (() -> Void)?
     var onAECDisabledByFailure: (() -> Void)?
 
-    private let sockPath = IppokoRuntimeDir.file("audio-worker.sock")
+    private let sockPath: String
+    private let pauseTimeout: TimeInterval
+    private let makeWorkerProcess: ([String]) -> Process
+
     private let controlQueue = DispatchQueue(label: "com.ippoko.audio-worker.control", qos: .userInitiated)
     private var aecEnabled = true
     private var preferredMicUID = ""
@@ -131,8 +141,9 @@ final class AudioWorkerHost {
     private var listener: DispatchSourceRead?
     private var worker: Worker?
     private var pendingSpawn: DispatchWorkItem?
+    private var pauseExpiry: DispatchWorkItem?
     private var throttle = RespawnThrottle()
-    private var pendingPlaybackIds: Set<String> = []
+    private var playbackQueue = PlaybackQueue()
     private let playbackDoneQueue = DispatchQueue(label: "com.ippoko.audio-worker.playback-done", qos: .userInitiated)
     /// Python may read slowly; the worker's socket must be drained regardless.
     private let frameForwardQueue = DropOldestQueue<() -> Void>(label: "com.ippoko.audio-worker.forward", capacity: 25) { $0() }
@@ -143,6 +154,18 @@ final class AudioWorkerHost {
 
     var status: AudioStatus { lock.withLock { _status } }
     private var isStopped: Bool { lock.withLock { _stopped } }
+
+    init(sockPath: String = IppokoRuntimeDir.file("audio-worker.sock"), pauseTimeout: TimeInterval = 20,
+         makeWorkerProcess: @escaping ([String]) -> Process = { arguments in
+        let process = Process()
+        process.executableURL = Bundle.main.executableURL
+        process.arguments = arguments
+        return process
+    }) {
+        self.sockPath = sockPath
+        self.pauseTimeout = pauseTimeout
+        self.makeWorkerProcess = makeWorkerProcess
+    }
 
     func start(aecEnabled: Bool, preferredMicUID: String) {
         controlQueue.async { [self] in
@@ -174,17 +197,22 @@ final class AudioWorkerHost {
 
     func playPCM(id: String, sampleRate: Double, samples: [Float]) {
         controlQueue.async { [self] in
-            // The worker's decoder drops an invalid rate, which would leave the id pending forever.
-            guard let worker, sampleRate.isFinite, sampleRate > 0 else { return playbackDone(id) }
-            pendingPlaybackIds.insert(id)
-            worker.send(.playPCM(id: id, sampleRate: sampleRate, samples: samples))
+            guard !isStopped, sampleRate.isFinite, sampleRate > 0, !samples.isEmpty else { return playbackDone(id) }
+            let now = ProcessInfo.processInfo.systemUptime
+            let ready = worker?.isReady == true
+            let playing = ready && worker?.playbackPaused == false
+            if !playing && playbackQueue.isEmpty { reportPlaybackPause(at: now) }
+            playbackQueue.enqueue(PlaybackClip(id: id, sampleRate: sampleRate, samples: samples), playing: playing, now: now)
+            if ready { worker?.send(.playPCM(id: id, sampleRate: sampleRate, samples: samples)) }
+            syncPauseExpiry()
         }
     }
 
     func stopPlayback() {
         controlQueue.async { [self] in
             worker?.send(.command(.stopPlayback))
-            finishPendingPlayback()
+            playbackQueue.clear().forEach(playbackDone)
+            syncPauseExpiry()
         }
     }
 
@@ -194,6 +222,8 @@ final class AudioWorkerHost {
         let stopped = DispatchSemaphore(value: 0)
         controlQueue.async { [self] in
             pendingSpawn?.cancel()
+            playbackQueue.clear().forEach(playbackDone)
+            syncPauseExpiry()
             retireWorker(timeout: timeout)
             if let listener {
                 listener.cancel()
@@ -223,9 +253,11 @@ final class AudioWorkerHost {
         return true
     }
 
-    private func replaceWorker(reason: String, minimumDelay: TimeInterval = 0) {
+    private func replaceWorker(reason: String, minimumDelay: TimeInterval = 0, pausedAt: TimeInterval? = nil) {
         guard listener != nil, !isStopped else { return }
-        NSLog("[IppokoAudio] Replacing audio worker (%@)", reason)
+        let now = ProcessInfo.processInfo.systemUptime
+        pausePlayback(at: min(pausedAt ?? now, now))
+        NSLog("[IppokoAudio] Replacing audio worker (%@), preserving %d clips", reason, playbackQueue.count)
         pendingSpawn?.cancel()
         retireWorker(timeout: 1.0)
         let delay = throttle.delay(now: ProcessInfo.processInfo.systemUptime, minimum: minimumDelay)
@@ -239,25 +271,49 @@ final class AudioWorkerHost {
         let retired = worker
         retired?.isRetired = true
         worker = nil
-        finishPendingPlayback()
         retired?.stop(timeout: timeout)
     }
 
-    private func finishPendingPlayback() {
-        let ids = pendingPlaybackIds
-        pendingPlaybackIds.removeAll()
-        ids.forEach(playbackDone)
+    private func pausePlayback(at now: TimeInterval) {
+        guard playbackQueue.isPlaying else { return }
+        playbackQueue.pause(at: now).forEach(playbackDone)
+        if !playbackQueue.isEmpty { reportPlaybackPause(at: now) }
+        syncPauseExpiry()
     }
+
+    private func syncPauseExpiry() {
+        guard !playbackQueue.isEmpty && !playbackQueue.isPlaying else {
+            pauseExpiry?.cancel()
+            pauseExpiry = nil
+            return
+        }
+        guard pauseExpiry == nil, pauseTimeout > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in self?.expirePausedPlayback() }
+        pauseExpiry = work
+        controlQueue.asyncAfter(deadline: .now() + pauseTimeout, execute: work)
+    }
+
+    private func expirePausedPlayback() {
+        pauseExpiry = nil
+        guard !playbackQueue.isEmpty, !playbackQueue.isPlaying else { return }
+        NSLog("[IppokoAudio] Dropping %d paused clips after %.1fs without audio recovery", playbackQueue.count, pauseTimeout)
+        worker?.send(.command(.stopPlayback))
+        playbackQueue.clear().forEach(playbackDone)
+    }
+
+    private func reportPlaybackPause(at now: TimeInterval) { playbackDoneQueue.async { self.onPlaybackPaused?(now) } }
+
+    private func reportPlaybackResume(at now: TimeInterval) { playbackDoneQueue.async { self.onPlaybackResumed?(now) } }
 
     /// Reporting writes to Python's control socket, which can block.
     private func playbackDone(_ id: String) { playbackDoneQueue.async { self.onPlaybackDone?(id) } }
 
     private func spawn() {
         guard !isStopped else { return }
-        let worker = Worker(), process = worker.process, exited = worker.exited
-        process.executableURL = Bundle.main.executableURL
-        process.arguments = ["--audio-worker", "--sock", sockPath, "--aec", aecEnabled ? "1" : "0", "--mic", preferredMicUID]
+        let arguments = ["--audio-worker", "--sock", sockPath, "--aec", aecEnabled ? "1" : "0", "--mic", preferredMicUID]
             + (pendingRestoreOriginalDefault ? ["--restore-default"] : [])
+        let process = makeWorkerProcess(arguments)
+        let worker = Worker(process), exited = worker.exited
         exited.enter()
         process.terminationHandler = { [weak self, weak worker] process in
             NSLog("[IppokoAudio] Audio worker pid=%d exited (%@ %d)", process.processIdentifier,
@@ -329,21 +385,45 @@ final class AudioWorkerHost {
     private func handle(_ event: AudioWorkerEvent, from worker: Worker) {
         switch event {
         case .ready:
+            guard !worker.isReady else { return }
             worker.isReady = true
+            if !playbackQueue.isEmpty {
+                let now = ProcessInfo.processInfo.systemUptime
+                let clips = worker.playbackPaused ? playbackQueue.remainingClips : playbackQueue.resume(at: now)
+                if !worker.playbackPaused { reportPlaybackResume(at: now) }
+                NSLog("[IppokoAudio] Resuming %d clips (%d samples) on worker pid=%d", clips.count,
+                      clips.reduce(0) { $0 + $1.samples.count }, worker.process.processIdentifier)
+                for clip in clips { worker.send(.playPCM(id: clip.id, sampleRate: clip.sampleRate, samples: clip.samples)) }
+            }
+            syncPauseExpiry()
             scheduleHealthCheck(of: worker)
         case .pong: worker.awaitingPong = false
         case .defaultInputRestored: pendingRestoreOriginalDefault = false
-        case .playbackDone(let id): if pendingPlaybackIds.remove(id) != nil { playbackDone(id) }
+        case .playbackDone(let id):
+            if playbackQueue.markCompleted(id: id, now: ProcessInfo.processInfo.systemUptime) { playbackDone(id) }
+            syncPauseExpiry()
+        case .playbackPaused(let at):
+            worker.playbackPaused = true
+            pausePlayback(at: min(at, ProcessInfo.processInfo.systemUptime))
+        case .playbackResumed(let at):
+            worker.playbackPaused = false
+            if worker.isReady {
+                let now = min(at, ProcessInfo.processInfo.systemUptime)
+                let wasPaused = !playbackQueue.isEmpty && !playbackQueue.isPlaying
+                playbackQueue.markPlaying(at: now)
+                if wasPaused { reportPlaybackResume(at: now) }
+            }
+            syncPauseExpiry()
         case .status(let status):
             lock.withLock { _status = status }
             DispatchQueue.main.async { self.onStatusChange?(status) }
         case .inputDead: DispatchQueue.main.async { self.onInputDead?() }
-        case .relaunch(let reason, let disableAEC):
+        case .relaunch(let reason, let disableAEC, let pausedAt):
             if disableAEC {
                 aecEnabled = false
                 DispatchQueue.main.async { self.onAECDisabledByFailure?() }
             }
-            replaceWorker(reason: reason)
+            replaceWorker(reason: reason, pausedAt: pausedAt)
         }
     }
 }

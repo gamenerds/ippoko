@@ -29,6 +29,7 @@ public struct AudibleTranscript: Equatable {
     public private(set) var fullText = ""
     public private(set) var mode: TranscriptDisplayMode = .audibleOnly
     public private(set) var clips: [Clip] = []
+    private var pausedAt: TimeInterval?
 
     public init() {}
 
@@ -70,22 +71,43 @@ public struct AudibleTranscript: Equatable {
     /// A clip that ends early was cut off, and nothing queued after it plays.
     public mutating func clipFinished(id: String, now: TimeInterval) {
         guard let i = clips.firstIndex(where: { $0.id == id && $0.phase == .scheduled }) else { return }
-        guard now < clips[i].endTime - Self.cutShortMargin else {
+        let effectiveNow = pausedAt.map { min(now, $0) } ?? now
+        if effectiveNow < clips[i].endTime - Self.cutShortMargin {
+            clips[i].phase = .stoppedAt(effectiveNow)
+            for j in clips.indices.dropFirst(i + 1) where clips[j].phase == .scheduled { clips[j].phase = .stoppedAt(clips[j].startTime) }
+        } else {
             clips[i].phase = .completed
-            return
         }
-        clips[i].phase = .stoppedAt(now)
-        for j in clips.indices.dropFirst(i + 1) where clips[j].phase == .scheduled { clips[j].phase = .stoppedAt(clips[j].startTime) }
+        if !clips.contains(where: { $0.phase == .scheduled }) { pausedAt = nil }
+    }
+
+    public mutating func pausePlayback(at now: TimeInterval) {
+        if pausedAt == nil { pausedAt = now }
+    }
+
+    public mutating func resumePlayback(at now: TimeInterval) {
+        guard let paused = pausedAt else { return }
+        pausedAt = nil
+        let shift = max(0, now - paused)
+        guard shift > 0 else { return }
+        for i in clips.indices where clips[i].phase == .scheduled && clips[i].endTime > paused {
+            let c = clips[i]
+            clips[i] = Clip(id: c.id, text: c.text, startTime: c.startTime + shift, activeStart: c.activeStart + shift,
+                            activeEnd: c.activeEnd + shift, endTime: c.endTime + shift, phase: c.phase)
+        }
     }
 
     public mutating func stopAll(at now: TimeInterval) {
-        for i in clips.indices where clips[i].phase == .scheduled { clips[i].phase = .stoppedAt(now) }
+        let stopTime = pausedAt.map { min(now, $0) } ?? now
+        pausedAt = nil
+        for i in clips.indices where clips[i].phase == .scheduled { clips[i].phase = .stoppedAt(stopTime) }
     }
 
     public mutating func toggleMode() { mode = mode == .audibleOnly ? .showAll : .audibleOnly }
 
     public func audibleText(at now: TimeInterval) -> String {
-        clips.map { Self.heard($0, at: now).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
+        let effectiveNow = pausedAt.map { min(now, $0) } ?? now
+        return clips.map { Self.heard($0, at: effectiveNow).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     public func displayedText(at now: TimeInterval) -> String {
@@ -98,7 +120,8 @@ public struct AudibleTranscript: Equatable {
     }
 
     public func hasActivePlayback(at now: TimeInterval) -> Bool {
-        clips.contains { $0.phase == .scheduled && now < $0.endTime + Self.playbackGrace }
+        let effectiveNow = pausedAt.map { min(now, $0) } ?? now
+        return clips.contains { $0.phase == .scheduled && effectiveNow < $0.endTime + Self.playbackGrace }
     }
 
     /// Where speech starts and ends inside a clip, so leading and trailing silence doesn't skew the word timing.

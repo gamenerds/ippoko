@@ -20,7 +20,9 @@ public enum AudioWorkerEvent: Equatable {
     case playbackDone(id: String)
     case status(AudioStatus)
     case inputDead
-    case relaunch(reason: String, disableAEC: Bool)
+    case playbackPaused(at: TimeInterval)
+    case playbackResumed(at: TimeInterval)
+    case relaunch(reason: String, disableAEC: Bool, pausedAt: TimeInterval? = nil)
     /// The engine carried out a requested `restoreOriginalDefault`.
     case defaultInputRestored
     case pong
@@ -34,7 +36,12 @@ public enum AudioWorkerEvent: Equatable {
             json["output_is_headphones"] = s.outputIsHeadphones
             return json
         case .inputDead: return ["type": "input_dead"]
-        case .relaunch(let reason, let disableAEC): return ["type": "relaunch", "reason": reason, "disable_aec": disableAEC]
+        case .playbackPaused(let at): return ["type": "playback_paused", "at": at]
+        case .playbackResumed(let at): return ["type": "playback_resumed", "at": at]
+        case .relaunch(let reason, let disableAEC, let pausedAt):
+            var json: [String: Any] = ["type": "relaunch", "reason": reason, "disable_aec": disableAEC]
+            json["paused_at"] = pausedAt
+            return json
         case .defaultInputRestored: return ["type": "default_input_restored"]
         case .pong: return ["type": "pong"]
         }
@@ -50,9 +57,15 @@ public enum AudioWorkerEvent: Equatable {
             guard let aec = json["aec"] as? Bool, let mic = json["mic"] as? String, let output = json["output"] as? String else { return nil }
             self = .status(AudioStatus(aecActive: aec, micName: mic, outputName: output, outputIsHeadphones: json["output_is_headphones"] as? Bool))
         case "input_dead": self = .inputDead
+        case "playback_paused":
+            guard let at = json["at"] as? Double else { return nil }
+            self = .playbackPaused(at: at)
+        case "playback_resumed":
+            guard let at = json["at"] as? Double else { return nil }
+            self = .playbackResumed(at: at)
         case "relaunch":
             guard let reason = json["reason"] as? String, let disableAEC = json["disable_aec"] as? Bool else { return nil }
-            self = .relaunch(reason: reason, disableAEC: disableAEC)
+            self = .relaunch(reason: reason, disableAEC: disableAEC, pausedAt: json["paused_at"] as? Double)
         case "default_input_restored": self = .defaultInputRestored
         case "pong": self = .pong
         default: return nil
