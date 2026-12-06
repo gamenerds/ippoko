@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import select
@@ -58,10 +59,21 @@ class FileWatcher:
         return self
 
     def stop(self) -> None:
+        if self._stop.is_set():
+            return
         self._stop.set()
-        os.write(self._wake_w, b"x")
+        with contextlib.suppress(OSError):
+            os.write(self._wake_w, b"x")
         if self._thread is not None:
             self._thread.join(timeout=2)
+            if self._thread.is_alive():
+                log.warning("File watcher thread did not stop; leaving its descriptors open.")
+                return
+        for fd in [*self._fds, self._wake_r, self._wake_w]:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        self._fds.clear()
+        self._kq.close()
 
     def _run(self) -> None:
         while not self._stop.is_set():

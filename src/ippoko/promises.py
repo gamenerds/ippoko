@@ -4,9 +4,9 @@ import logging
 import re
 from datetime import datetime, time, timedelta
 
-from ippoko.config import IppokoConfig, fmt_clock, parse_hhmm, parse_iso, stamp
+from ippoko.config import IppokoConfig, fmt_clock, parse_hhmm, parse_iso
 from ippoko.memory import IppokoState, MemoryStore
-from ippoko.nudges import is_work_time, next_work_time, should_nudge
+from ippoko.nudges import extend_until, is_work_time, next_work_time, should_nudge
 from ippoko.wake_schedule import LATEST, _spoken_numbers, _time_was_said, ask_local, first_line, wake_pending, wake_window
 
 log = logging.getLogger("ippoko.promises")
@@ -82,7 +82,8 @@ def hold_proactive(config: IppokoConfig, memory: MemoryStore, until: datetime, *
         return ""
     note = f"Holding the wake-up alarm and check-ins until {fmt_clock(until)}"
     with memory.edit_state() as state:
-        state.snoozed_until = state.nudge_snoozed_until = stamp(until)
+        extend_until(state, "snoozed_until", until)
+        extend_until(state, "nudge_snoozed_until", until)
         state.nudge_awaiting_reply = False
         if wake_pending(config, state, until) and wake_window(config, state, until.date()).end <= until.time() <= LATEST:
             state.wake_override_date, state.wake_override_time = until.date().isoformat(), until.strftime("%H:%M")

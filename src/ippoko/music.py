@@ -96,6 +96,9 @@ def looks_like_music_noise(text: str) -> bool:
     return len(words) >= 4 and len(set(words)) <= 2
 
 
+_EVENTED_APPS = ("Spotify", "Apple Music")
+
+
 class MusicMonitor:
     def __init__(
         self,
@@ -139,7 +142,11 @@ class MusicMonitor:
         self._listeners.append(listener)
 
     def update(self, info: NowPlaying) -> None:
+        """A Now Playing event pushed by Ippoko.app, which only reports Spotify and Apple Music."""
         self._evented = True
+        self._set(info)
+
+    def _set(self, info: NowPlaying) -> None:
         if info == self._cached:
             return
         self._cached = info
@@ -153,12 +160,16 @@ class MusicMonitor:
     def current(self, *, max_age_sec: float = 8.0, now: datetime | None = None) -> NowPlaying:
         if not self.enabled:
             return NowPlaying(playing=False)
-        if self._evented:
+        if self._evented and self._cached.playing and self._cached.app in _EVENTED_APPS:
             return self._cached
         now = now or datetime.now()
         if self._last_poll is None or (now - self._last_poll).total_seconds() >= max_age_sec:
-            self._cached = get_now_playing()
             self._last_poll = now
+            if not self._evented:
+                self._cached = get_now_playing()
+            elif (info := _query_nowplaying_cli() or NowPlaying(playing=False)).playing or self._cached.playing:
+                # The app pushes no browser or other MediaRemote players, so those still need a poll
+                self._set(info)
         return self._cached
 
     def check_for_comment_opportunity(

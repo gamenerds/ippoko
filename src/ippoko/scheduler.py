@@ -33,6 +33,8 @@ from ippoko.nudges import (
     compose_local_nudge,
     current_and_next_block,
     done_count,
+    extend_until,
+    held_by_user,
     reset_nudges_if_new_day,
     should_nudge,
     today_blocks,
@@ -47,6 +49,7 @@ from ippoko.wake_schedule import wake_active, wake_pending, wake_window
 log = logging.getLogger("ippoko.scheduler")
 
 IDLE_AWAY_SEC = 900
+TIDY_RETRY = timedelta(minutes=15)
 
 
 def _checkin_activity(screen_verdict: str, front_class: str) -> str:
@@ -63,12 +66,6 @@ def _in_time_window(now: datetime, start_h: int, start_m: int, end_h: int, end_m
 
 def _first_goal_line(goals_md: str) -> str:
     return next(iter(unchecked_priorities(goals_md, limit=1)), "")
-
-
-def _extend_until(state: IppokoState, attr: str, until: datetime) -> None:
-    current = parse_iso(getattr(state, attr))
-    if current is None or current < until:
-        setattr(state, attr, stamp(until))
 
 
 _WAKE_LINES = (
@@ -229,6 +226,7 @@ class ProactiveScheduler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._tidy_thread: threading.Thread | None = None
+        self._tidy_retry_at = datetime.min
         self._held_for_lock = False
         self._skip_reason = ""
         self._activity = ActivityTracker(config, local_brain, self._explain_capture_prompt)
@@ -284,11 +282,13 @@ class ProactiveScheduler:
         due = find_due_schedule_block(self.memory, now) if ci.enabled and ci.schedule_reminders else None
         if due is not None:
             key, block = due
-            if not (self.nudges_active and self.config.nudges.block_nudges):
-                self._trigger_schedule_reminder(key, block, now)
-            elif not self._nudges_held(now):
-                self._mark_block_notified(key)
+            if self._block_reminder_held(now):
+                return
+            self._mark_block_notified(key)
+            if self.nudges_active and self.config.nudges.block_nudges:
                 self.trigger_nudge(now=now, block=block)
+            else:
+                self._trigger_schedule_reminder(block, now)
         elif self.nudges_active:
             self._maybe_nudge(now)
         elif ci.enabled and ci.idle_checkin_minutes > 0 and _in_time_window(now, ci.active_start_hour, 0, ci.active_end_hour, 0):
@@ -353,12 +353,18 @@ class ProactiveScheduler:
     def _maybe_tidy_memory(self, now: datetime) -> None:
         if self._tidy_thread is not None and self._tidy_thread.is_alive():
             return
-        if self._is_engaged() or not should_tidy_memory(self.config, self.memory.load_state(), now):
+        if now < self._tidy_retry_at or self._is_engaged() or not should_tidy_memory(self.config, self.memory.load_state(), now):
+            return
+        self._tidy_thread = threading.Thread(target=self._tidy_for_today, args=(now,), name="ippoko-memory-tidy", daemon=True)
+        self._tidy_thread.start()
+
+    def _tidy_for_today(self, now: datetime) -> None:
+        result = self.run_memory_tidy()
+        if result is None or result.retry:
+            self._tidy_retry_at = now + TIDY_RETRY
             return
         with self.memory.edit_state() as state:
             state.memory_tidy_date = now.date().isoformat()
-        self._tidy_thread = threading.Thread(target=self.run_memory_tidy, name="ippoko-memory-tidy", daemon=True)
-        self._tidy_thread.start()
 
     def run_memory_tidy(self, *, dry_run: bool = False):  # noqa: ANN201
         brain = self._local_brain if self.config.memory_tidy.use_local_llm else None
@@ -391,6 +397,16 @@ class ProactiveScheduler:
         elif not self._nudges_held(now):
             self.trigger_nudge(now=now)
 
+    def _block_reminder_held(self, now: datetime) -> bool:
+        if self._is_engaged():
+            self._skipped("held while you're in a conversation")
+            return True
+        held = held_by_user(self.config, self.memory.load_state(), now)
+        if held is not None:
+            self._skipped(held.reason)
+            return True
+        return self._nudges_held(now)
+
     def _nudges_held(self, now: datetime) -> bool:
         if self._is_in_pomodoro():
             self._skipped("held while you're in a pomodoro sprint")
@@ -411,7 +427,7 @@ class ProactiveScheduler:
             return None
         until = (now or datetime.now()) + timedelta(minutes=minutes)
         with self.memory.edit_state() as state:
-            _extend_until(state, "standby_quiet_until", until)
+            extend_until(state, "standby_quiet_until", until)
             state.nudge_awaiting_reply = False
             state.nudge_unanswered_streak = 0
         return until
@@ -537,7 +553,7 @@ class ProactiveScheduler:
     def back_off_nudges(self, *, now: datetime | None = None, minutes: int | None = None) -> datetime:
         until = (now or datetime.now()) + timedelta(minutes=minutes or self.config.nudges.not_now_snooze_minutes)
         with self.memory.edit_state() as state:
-            _extend_until(state, "nudge_snoozed_until", until)
+            extend_until(state, "nudge_snoozed_until", until)
         return until
 
     def _mark_block_notified(self, notify_key: str) -> None:
@@ -546,8 +562,7 @@ class ProactiveScheduler:
                 state.notified_schedule_keys = (state.notified_schedule_keys + [notify_key])[-100:]
 
 
-    def _trigger_schedule_reminder(self, notify_key: str, block: dict, now: datetime) -> None:
-        self._mark_block_notified(notify_key)
+    def _trigger_schedule_reminder(self, block: dict, now: datetime) -> None:
         title, notes = block.get("title", "your scheduled task"), block.get("notes", "")
         prompt = (
             f"It is {now.strftime('%I:%M %p')}. The user's schedule block '{title}' ({block.get('time', '')}) is starting now. "

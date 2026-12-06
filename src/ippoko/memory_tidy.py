@@ -15,9 +15,9 @@ log = logging.getLogger("ippoko.memory_tidy")
 _DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _PLACEHOLDER_RE = re.compile(r"^\(.*\)\.?$")
 _STOPWORDS = frozenset(
-    """a an and are as at be been but by do does for from has have i if in into is it its me my not of on
+    """a an and are as at be been but by do does for from has have i if in into is it its me my of on
     or so than that the their them then there they this to too up us was we were what when which who will
-    with you your user user's always never just only very also it's i'm don't""".split()
+    with you your user user's just very also it's i'm""".split()
 )
 _VERIFY_CONTAINMENT = 0.75
 _PAIR_MIN_SHARED = 3
@@ -80,6 +80,7 @@ class TidyResult:
     written: bool = False
     backup: Path | None = None
     skipped: str = ""
+    retry: bool = False
 
     def summary(self) -> str:
         if self.skipped:
@@ -245,7 +246,7 @@ def tidy_memory(
         except OSError:
             unchanged = False
         if not unchanged:
-            result.skipped = "memory.md changed while tidying; trying again next time"
+            result.skipped, result.retry = "memory.md changed while tidying; trying again next time", True
             return result
         folder = config.memory_backups_dir
         folder.mkdir(parents=True, exist_ok=True)
@@ -276,4 +277,5 @@ def read_review_items(config: IppokoConfig) -> list[str]:
         text = config.memory_review_path.read_text(encoding="utf-8")
     except OSError:
         return []
-    return [ln[2:].strip() for ln in text.splitlines() if ln.startswith("- ")]
+    name = config.assistant.name.strip() or "Dopa"
+    return [ln[2:].strip().replace("{assistant_name}", name) for ln in text.splitlines() if ln.startswith("- ")]

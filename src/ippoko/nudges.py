@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import time as dt_time
 from typing import Any
 
-from ippoko.config import IppokoConfig, fmt_clock, parse_hhmm, parse_iso
+from ippoko.config import IppokoConfig, fmt_clock, parse_hhmm, parse_iso, stamp
 from ippoko.memory import IppokoState
 from ippoko.screens import NON_WORK_EXAMPLES, WORK_EXAMPLES
 from ippoko.wake_schedule import wake_active, wake_window
+
+log = logging.getLogger("ippoko.nudges")
 
 DAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 REPLY_WINDOW_MIN = 20
@@ -21,13 +24,22 @@ def _in_window(t: dt_time, start: dt_time, end: dt_time) -> bool:
     return start <= t < end if start <= end else (t >= start or t < end)
 
 
+_warned_quiet_hours: set[str] = set()
+
+
 def in_quiet_hours(config: IppokoConfig, now: datetime) -> bool:
     for spec in config.nudges.quiet_hours or []:
         parts = str(spec).split("-")
-        if len(parts) == 2:
-            start, end = (parse_hhmm(p, dt_time(0, 0)) for p in parts)
-            if start != end and _in_window(now.time(), start, end):
-                return True
+        if len(parts) != 2:
+            continue
+        start, end = (parse_hhmm(p) for p in parts)
+        if start is None or end is None:
+            if spec not in _warned_quiet_hours:
+                _warned_quiet_hours.add(spec)
+                log.warning("Ignoring quiet hours %r: use HH:MM-HH:MM.", spec)
+            continue
+        if start != end and _in_window(now.time(), start, end):
+            return True
     return False
 
 
@@ -216,18 +228,32 @@ def effective_interval(config: IppokoConfig, state: IppokoState) -> timedelta:
     return timedelta(minutes=minutes)
 
 
-def should_nudge(config: IppokoConfig, state: IppokoState, now: datetime) -> NudgeDecision:
-    cfg = config.nudges
-    if not cfg.enabled or not config.checkin.enabled:
-        return NudgeDecision(False, "nudges disabled")
-    if not is_work_time(config, now):
-        return NudgeDecision(False, "outside working hours / quiet hours")
+def extend_until(state: IppokoState, attr: str, until: datetime) -> None:
+    """Push a hold out to `until`, never shortening a longer one."""
+    current = parse_iso(getattr(state, attr))
+    if current is None or current < until:
+        setattr(state, attr, stamp(until))
+
+
+def held_by_user(config: IppokoConfig, state: IppokoState, now: datetime) -> NudgeDecision | None:
+    """Why the user has put check-ins on hold right now (not up yet, a snooze, standby quiet), or None."""
     if not is_up_today(config, state, now):
         return NudgeDecision(False, "not confirmed awake yet (morning pester owns this)")
     for label, ts in (("snoozed", state.snoozed_until), ("nudges snoozed", state.nudge_snoozed_until), ("standby", state.standby_quiet_until)):
         until = parse_iso(ts)
         if until and now < until:
             return NudgeDecision(False, f"{label} until {until.strftime('%H:%M')}", due_at=until)
+    return None
+
+
+def should_nudge(config: IppokoConfig, state: IppokoState, now: datetime) -> NudgeDecision:
+    cfg = config.nudges
+    if not cfg.enabled or not config.checkin.enabled:
+        return NudgeDecision(False, "nudges disabled")
+    if not is_work_time(config, now):
+        return NudgeDecision(False, "outside working hours / quiet hours")
+    if (held := held_by_user(config, state, now)) is not None:
+        return held
     last_nudge = parse_iso(state.last_nudge_at)
     due = last_nudge + effective_interval(config, state) if last_nudge is not None and last_nudge.date() == now.date() else None
     last_user = parse_iso(state.last_user_interaction_at)

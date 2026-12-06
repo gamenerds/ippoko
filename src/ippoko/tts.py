@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
+import time
 import urllib.request
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -28,6 +32,7 @@ KOKORO_MODEL_URL = f"{_KOKORO_RELEASE}/kokoro-v1.0.onnx"
 KOKORO_VOICES_URL = f"{_KOKORO_RELEASE}/voices-v1.0.bin"
 _PEAK = 0.92
 _BLOCK = 2048
+_KOKORO_RETRY_SEC = 600.0
 
 
 @dataclass(frozen=True)
@@ -180,11 +185,25 @@ def _limit_peak(audio: np.ndarray) -> np.ndarray:
     return audio * (_PEAK / peak) if peak > _PEAK else audio
 
 
+def _download(url: str, path: Path) -> None:
+    part = path.with_name(path.name + ".part")
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp, part.open("wb") as out:
+            shutil.copyfileobj(resp, out, 1 << 20)
+        if part.stat().st_size <= 0:
+            raise OSError(f"empty download from {url}")
+        os.replace(part, path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
 class SpeechSynthesizer:
     def __init__(self, config: IppokoConfig, output_device: int | None = None) -> None:
         self.config = config
         self.output_device = output_device
         self._kokoro: Any = None
+        self._kokoro_retry_at = 0.0
         self._stop_event = threading.Event()
         self._on_stop: Callable[[], None] | None = None
         self._say_proc: subprocess.Popen[str] | None = None
@@ -208,6 +227,8 @@ class SpeechSynthesizer:
             return False
         if self._kokoro is not None:
             return True
+        if time.monotonic() < self._kokoro_retry_at:
+            return False
         models_dir = self.config.models_dir
         model_path, voices_path = models_dir / "kokoro-v1.0.onnx", models_dir / "voices-v1.0.bin"
         downloads = [(model_path, KOKORO_MODEL_URL, "model (~310MB)"), (voices_path, KOKORO_VOICES_URL, "voices (~27MB)")]
@@ -215,9 +236,11 @@ class SpeechSynthesizer:
             for path, url, what in downloads:
                 if auto_download and not path.exists():
                     log.info("Downloading Kokoro TTS %s to %s...", what, path)
-                    urllib.request.urlretrieve(url, path)
+                    models_dir.mkdir(parents=True, exist_ok=True)
+                    _download(url, path)
         except Exception as exc:
             log.warning("Could not download Kokoro models (%s); falling back to macOS say.", exc)
+            self._kokoro_retry_at = time.monotonic() + _KOKORO_RETRY_SEC
             return False
         if not (model_path.exists() and voices_path.exists()):
             return False
@@ -230,6 +253,7 @@ class SpeechSynthesizer:
             return True
         except Exception as exc:
             log.warning("Failed to load Kokoro TTS (%s); falling back to macOS say.", exc)
+            self._kokoro_retry_at = time.monotonic() + _KOKORO_RETRY_SEC
             return False
 
     def warmup_backchannels(self) -> None:
@@ -418,7 +442,12 @@ class SpeechSynthesizer:
 
     def _speak_kokoro(self, chunks: Iterable[tuple[str, str]], reply_id: str) -> None:
         spec, speed, lang = resolve_voice_settings(self.config)
-        voice = (self._resolve_kokoro_voice_param(spec), speed, lang)
+        try:
+            voice_param = self._resolve_kokoro_voice_param(spec)
+        except Exception as exc:
+            log.warning("Kokoro voice %r is not usable (%s); speaking with the default voice.", spec, exc)
+            voice_param = self._resolve_kokoro_voice_param(VOICE_PRESETS[DEFAULT_VOICE_PRESET].voice_spec)
+        voice = (voice_param, speed, lang)
         bridge = get_active_bridge()
         if bridge is not None:
             def skip(exc: Exception, sentence: str) -> None:
@@ -449,7 +478,9 @@ class SpeechSynthesizer:
         if self._stop_event.is_set():
             return
         try:
-            self._say_proc = subprocess.Popen(["say", "-v", self.config.tts.macos_voice, "-r", str(self.config.tts.macos_rate), text])
+            self._say_proc = subprocess.Popen(
+                ["say", "-v", self.config.tts.macos_voice, "-r", str(self.config.tts.macos_rate), "--", text]
+            )
             self._say_proc.wait()
         finally:
             self._say_proc = None

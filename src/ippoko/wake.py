@@ -91,6 +91,7 @@ class HybridWakeDetector:
     def reset(self) -> None:
         if self._oww is not None:
             self._oww.reset()
+        self._vad.reset_states()
         self._preroll.clear()
         self._clear_speech()
         self._near_miss = None
