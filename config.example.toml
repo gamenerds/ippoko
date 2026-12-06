@@ -252,3 +252,9 @@ private_apps = []
 # Installing always waits for you to click "Restart to Update". "Check for Updates" in the menu works either way.
 # Also in Settings → Updates.
 enabled = true
+
+[pomodoro]
+# Focus timer: say "start a pomodoro" (or use the menu bar). Work runs straight into the break, then it stops.
+# Minutes, 1 to 60 each. Also set by voice: "set pomodoro work to 25 minutes", "set pomodoro break to 10 minutes".
+work_minutes = 15
+break_minutes = 5

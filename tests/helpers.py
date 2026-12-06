@@ -20,6 +20,7 @@ from ippoko.daemon import DaemonState, IppokoDaemon
 from ippoko.local_llm import LocalBrain
 from ippoko.native_host import NativeHost
 from ippoko.nudges import NudgeContext
+from ippoko.pomodoro import PomodoroTimer
 from ippoko.promises import HOLD_PROMISE_PROMPT
 from ippoko.scheduler import ProactiveScheduler
 from ippoko.t3_client import ListenControl
@@ -148,6 +149,7 @@ def make_daemon(config: IppokoConfig | None = None, **attrs) -> IppokoDaemon:
     d.smart_turn = None
     d.music.current.return_value = MagicMock(playing=False, label="")
     d.local_brain.classify_setting.return_value = "none"
+    d.pomodoro = PomodoroTimer(d.config)
     for name, value in attrs.items():
         setattr(d, name, value)
     return d

@@ -151,6 +151,9 @@ _CHIMES: dict[str, tuple[list[tuple[float, float]], float]] = {
     "thinking": ([(523.25, 0.09), (659.25, 0.14)], 0.17),
     "thinking_pulse": ([(523.25, 0.10)], 0.09),
     "wake_alarm": ([(523.25, 0.11), (659.25, 0.11), (783.99, 0.11), (1046.50, 0.24)], 0.28),
+    # A major, slower and softer than the wake alarm's C major run, so the two never sound alike
+    "pomodoro_work_done": ([(440.00, 0.15), (554.37, 0.15), (659.25, 0.15), (880.00, 0.45)], 0.22),
+    "pomodoro_break_done": ([(783.99, 0.10), (987.77, 0.24)], 0.20),
 }
 _FALLBACK_CHIME = ([(880.0, 0.12)], 0.18)
 _HARMONICS = ((1.0, 0.78), (2.0, 0.16), (3.0, 0.06))

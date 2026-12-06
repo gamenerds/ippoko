@@ -48,6 +48,7 @@ from ippoko.models import (
 )
 from ippoko.models import current as current_model
 from ippoko.music import MusicMonitor, get_now_playing, looks_like_music_noise
+from ippoko.pomodoro import PomodoroPhase, PomodoroSnapshot, PomodoroTimer, execute_pomodoro_command, parse_pomodoro_command
 from ippoko.promises import asks_about_schedule, describe_proactive_schedule, honor_reply_promises
 from ippoko.registry import ThreadRegistry
 from ippoko.reply_stream import ReplyStream
@@ -211,9 +212,11 @@ class IppokoDaemon:
         def enqueue(text: str, listen_after: bool, chime: str | None) -> None:
             self._proactive_queue.put((text, listen_after, chime))
 
+        self.pomodoro = PomodoroTimer(config, on_change=self._notify_changed, on_phase_complete=self._on_pomodoro_complete)
         self.scheduler = ProactiveScheduler(
             config, self.memory, self.t3, registry=self.registry, on_speak_proactive=enqueue, is_busy=is_busy,
             is_engaged=lambda: self._in_session or self._muted, local_brain=self.local_brain,
+            is_in_pomodoro=self.pomodoro.is_working,
         )
         on_setting_change(config, self._on_setting_changed)
         self.watcher = ThreadWatcher(config, self.registry, self.t3, on_announce=enqueue, is_busy=is_busy)
@@ -444,6 +447,7 @@ class IppokoDaemon:
             self._file_watch.stop()
             self._file_watch = None
         self.tts.stop()
+        self.pomodoro.stop_watcher()
         self.scheduler.stop()
         self.watcher.stop()
         self.local_brain.close()
@@ -496,6 +500,19 @@ class IppokoDaemon:
 
     def _notify_changed(self) -> None:
         _safe_call(self._on_changed)
+
+    def _on_pomodoro_complete(self, *, completed_phase: PomodoroPhase, next_phase: PomodoroPhase, snap: PomodoroSnapshot) -> None:
+        if completed_phase is PomodoroPhase.WORK:
+            title, chime = f"{self.assistant_name} — Focus Done", "pomodoro_work_done"
+            done = "That's 1 pomodoro today." if snap.completed == 1 else f"That's {snap.completed} pomodoros today."
+            text = f"Focus sprint done, nice work! {done} Take {snap.break_minutes} minutes off."
+        else:
+            title, chime = f"{self.assistant_name} — Break Over", "pomodoro_break_done"
+            text = "Break's over. Say start a pomodoro when you're ready for the next one."
+        log.info("Pomodoro: %s finished, now %s (%d today)", completed_phase.value, next_phase.value, snap.completed)
+        send_macos_notification(title, text)
+        # No listening afterwards: the user may well have walked away for the break
+        self._proactive_queue.put((text, False, chime))
 
     def _on_music_changed(self, _info: object) -> None:
         self._music_changed.set()
@@ -887,6 +904,7 @@ class IppokoDaemon:
                 log.debug("Could not launch caffeinate: %s", exc)
         self._restore_wake_volume()
         self.scheduler.start()
+        self.pomodoro.start_watcher()
         self.watcher.start()
         self._start_file_watch()
         mic, stream_sr = self._open_mic()
@@ -1110,6 +1128,13 @@ class IppokoDaemon:
             return None
         if self._state in (DaemonState.RECORDING, DaemonState.TRANSCRIBING):
             self._set_state(DaemonState.THINKING, "Thinking...")
+        pomodoro = parse_pomodoro_command(cleaned, assistant_name=name, active=self.pomodoro.is_active())
+        if pomodoro is not None:
+            self._heard(cleaned, reason)
+            log.info("Pomodoro command (%s): %r", pomodoro.action.value, cleaned)
+            barge = self._local_reply(execute_pomodoro_command(pomodoro, self.pomodoro))
+            self._reply_window()
+            return barge
         commands = parse_settings(cleaned, self.config, self.local_brain)
         check_cancelled()
         if commands:

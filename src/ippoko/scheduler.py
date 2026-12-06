@@ -217,12 +217,14 @@ class ProactiveScheduler:
         self, config: IppokoConfig, memory: MemoryStore, t3: T3CodeClient, *, registry: ThreadRegistry | None = None,
         on_speak_proactive: Callable[[str, bool, str | None], None], is_busy: Callable[[], bool],
         is_engaged: Callable[[], bool] | None = None, local_brain: Any | None = None,
+        is_in_pomodoro: Callable[[], bool] | None = None,
     ) -> None:
         self.config, self.memory, self.t3 = config, memory, t3
         self.registry = registry or t3.registry
         self._on_speak_proactive = on_speak_proactive
         self._is_busy = is_busy
         self._is_engaged = is_engaged or (lambda: False)
+        self._is_in_pomodoro = is_in_pomodoro or (lambda: False)
         self._local_brain = local_brain
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -390,6 +392,9 @@ class ProactiveScheduler:
             self.trigger_nudge(now=now)
 
     def _nudges_held(self, now: datetime) -> bool:
+        if self._is_in_pomodoro():
+            self._skipped("held while you're in a pomodoro sprint")
+            return True
         until = parse_iso(self.memory.load_state().standby_quiet_until)
         if until is not None and now < until:
             self._skipped(f"held, standby quiet until {until.strftime('%H:%M')}")

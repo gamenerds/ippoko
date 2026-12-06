@@ -32,6 +32,7 @@ from ippoko.models import (
 from ippoko.models import current as current_model
 from ippoko.models import find as find_model
 from ippoko.music import NowPlaying
+from ippoko.pomodoro import PomodoroPhase
 from ippoko.t3_client import PERSONALITY_PROMPTS
 from ippoko.trace import TraceLog
 from ippoko.tts import VOICE_PRESETS, extract_emojis
@@ -44,6 +45,17 @@ log = logging.getLogger("ippoko.native")
 
 def _bg(fn: Callable, *args: Any) -> None:
     threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def _minutes(msg: dict[str, Any], key: str) -> int | None:
+    """A whole number of minutes from the app, or None when it sent none (or not a number)."""
+    value = msg.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        return int(float(value))
+    except ValueError:
+        return None
 
 
 class NativeHost:
@@ -73,7 +85,7 @@ class NativeHost:
                                "auto_update": cfg.updates.enabled}
         if d is None:
             return out
-        out.update(listening=d.listening_enabled, muted=d.muted)
+        out.update(listening=d.listening_enabled, muted=d.muted, pomodoro=d.pomodoro.snapshot().to_dict())
         try:
             out.update(d.live_listen)
         except Exception as exc:
@@ -252,6 +264,18 @@ class NativeHost:
         if d.state in (DaemonState.IDLE, DaemonState.SESSION):
             d._set_idle_state()
 
+    def _pomodoro_start(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
+        phase = PomodoroPhase.BREAK if msg.get("phase") == "break" else PomodoroPhase.WORK
+        d.pomodoro.start(phase, minutes=_minutes(msg, "minutes"), work_minutes=_minutes(msg, "work_minutes"),
+                         break_minutes=_minutes(msg, "break_minutes"))
+
+    def _pomodoro_set(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
+        work, rest = _minutes(msg, "work_minutes"), _minutes(msg, "break_minutes")
+        if work is not None or rest is not None:
+            d.pomodoro.set_defaults(work_minutes=work, break_minutes=rest)
+        if (minutes := _minutes(msg, "minutes")) is not None:
+            d.pomodoro.adjust(minutes)
+
     def _set_auto_update(self, enabled: bool) -> None:
         """Turning automatic updates on checks right away instead of waiting for the next scheduled check; turning them off
         stops a download in progress and deletes what it wrote."""
@@ -315,6 +339,12 @@ class NativeHost:
         "check_update": lambda h, d, m: _bg(lambda: h.updater.check(by_user=True)),
         "install_update": lambda h, d, m: _bg(lambda: h._install_update(str(m.get("version", "")))),
         "get_releases": lambda h, d, m: _bg(h._send_releases),
+        "pomodoro_start": _pomodoro_start,
+        "pomodoro_pause": lambda h, d, m: d.pomodoro.pause(),
+        "pomodoro_resume": lambda h, d, m: d.pomodoro.resume(),
+        "pomodoro_stop": lambda h, d, m: d.pomodoro.stop(),
+        "pomodoro_skip": lambda h, d, m: d.pomodoro.skip(),
+        "pomodoro_set": _pomodoro_set,
         "now_playing": lambda h, d, m: d.music.update(NowPlaying(playing=bool(m.get("playing")), artist=str(m.get("artist", "")),
                                                                  track=str(m.get("track", "")), app=str(m.get("app", "")))),
     }
