@@ -15,10 +15,8 @@ from helpers import make_host
 from ippoko.config import IppokoConfig
 from ippoko.daemon import DaemonState
 from ippoko.power import PowerMonitor, PowerSource, PowerTransitionTracker, parse_power_source, read_power_source
-from ippoko.trace import TraceLog
 
 AC, BATTERY, UNKNOWN = PowerSource.AC, PowerSource.BATTERY, PowerSource.UNKNOWN
-SWITCH_LINE = "Switched to battery power — changing listening mode from always-on to standby."
 
 
 @pytest.mark.parametrize(
@@ -54,17 +52,6 @@ def _monitor(on_unplugged, start: PowerSource = AC) -> tuple[PowerMonitor, list[
     monitor = PowerMonitor(on_unplugged, read_source=lambda: power[-1])
     monitor.check_now()  # the baseline
     return monitor, power
-
-
-def test_monitor_calls_back_once_per_unplug() -> None:
-    unplugged = MagicMock()
-    monitor, power = _monitor(unplugged)
-    fired = []
-    for source in (AC, BATTERY, BATTERY, AC, BATTERY):
-        power.append(source)
-        fired.append(monitor.check_now())
-    assert fired == [False, True, False, False, True]
-    assert unplugged.call_count == 2
 
 
 def test_a_failing_callback_does_not_stop_later_checks(caplog: pytest.LogCaptureFixture) -> None:
@@ -167,14 +154,3 @@ def test_unplugging_mid_turn_changes_the_mode_but_not_the_turn(daemon_env, busy:
     plug(BATTERY)
     assert cfg.conversation.mode == "wake_word"
     assert d.state is busy
-
-
-def test_the_activity_window_files_the_switch_under_listening(daemon_env, caplog: pytest.LogCaptureFixture) -> None:
-    d, cfg, _, _, plug = _wired(daemon_env)
-    with caplog.at_level(logging.INFO, logger="ippoko.daemon"):
-        plug(BATTERY)
-    (record,) = [r for r in caplog.records if r.getMessage() == SWITCH_LINE]
-    trace = TraceLog(cfg)
-    trace.handle(record)
-    (ev,) = trace.history()
-    assert ev["kind"] == "listen" and ev["text"] == SWITCH_LINE

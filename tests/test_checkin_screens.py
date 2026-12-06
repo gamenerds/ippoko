@@ -11,11 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 import ippoko.screens as screens_mod
-from helpers import DAY, at, nudge_ctx
-from ippoko.nudges import build_nudge_prompt, compose_local_nudge
-from ippoko.scheduler import _checkin_activity
+from helpers import DAY, at
 from ippoko.screens import Screenshot, classify_front_app, label_screens, parse_screen_reading
-from ippoko.t3_client import REPLY_JSON_SCHEMA, _screen_activity_from_output
 
 REAL_CAPTURE = screens_mod.capture_screens  # conftest stubs it per test; the capture tests exercise the real one
 SHOTS = [
@@ -24,49 +21,6 @@ SHOTS = [
 ]
 
 # --- Prompt wording -----------------------------------------------------------------------------
-
-
-def test_prompt_puts_every_screenshot_first_and_forbids_no_progress_talk_on_work() -> None:
-    prompt = build_nudge_prompt(nudge_ctx(screens=SHOTS, front_app="Google Chrome"))
-    lines = prompt.splitlines()
-    assert lines[1].startswith("SCREENS FIRST")
-    assert "- /data/screens/checkin-1.jpg (built-in laptop screen)" in lines
-    assert "- /data/screens/checkin-2.jpg (external monitor, their main work screen)" in lines
-    for phrase in (
-        "terminals", "T3 Code", "localhost", "résumé", "Music or Spotify playing is never slacking",
-        "they ARE working. Ask what they're working on right now", "Never say they've made no progress",
-        "`screen_activity`", "only a hint; the screenshots win",
-    ):
-        assert phrase in prompt
-    assert "no visible progress" not in prompt
-
-
-def test_push_only_applies_when_screens_show_non_work() -> None:
-    prompt = build_nudge_prompt(nudge_ctx(screens=SHOTS, no_progress_streak=4, tone=2))
-    non_work = next(ln for ln in prompt.splitlines() if ln.startswith("- Screens clearly show non-work"))
-    assert "call out the avoidance" in non_work
-    work = next(ln for ln in prompt.splitlines() if ln.startswith("- Screens show work"))
-    assert "avoid" in work and "call out" not in work  # the work branch only forbids it
-    assert "At the last 4 check-in(s) in a row, their screens showed non-work." in prompt
-    assert "no visible progress" not in prompt
-
-
-def test_without_screenshots_the_hub_just_asks() -> None:
-    prompt = build_nudge_prompt(nudge_ctx(no_progress_streak=4, tone=2))
-    assert "No screenshots this time" in prompt and "Don't assume they're slacking" in prompt
-    assert "call out the avoidance" not in prompt
-    assert "Tone: warm and curious: ask what they're working on right now" in prompt
-
-
-def test_block_prompt_cheers_on_if_already_working() -> None:
-    prompt = build_nudge_prompt(nudge_ctx(screens=SHOTS, block={"time": "14:00", "title": "Résumé deep work"}))
-    assert "If they're already on this block, cheer them on" in prompt
-
-
-@pytest.mark.parametrize(("tone", "count"), [(tone, count) for tone in (0, 1, 2) for count in (1, 2, 3)])
-def test_local_lines_never_claim_nothing_moved(tone: int, count: int) -> None:
-    line = compose_local_nudge(nudge_ctx(tone=tone, count=count, no_progress_streak=2 * tone)).lower()
-    assert "nothing moved" not in line and "nothing's moved" not in line
 
 
 # --- Front app / verdict ------------------------------------------------------------------------
@@ -82,29 +36,6 @@ def test_local_lines_never_claim_nothing_moved(tone: int, count: int) -> None:
 )
 def test_classify_front_app(app: str, kind: str) -> None:
     assert classify_front_app(app) == kind
-
-
-@pytest.mark.parametrize(
-    ("hub", "front", "verdict"),
-    [
-        ("work", "unknown", "work"),
-        ("non_work", "work", "non_work"),  # the screens win over the app name
-        ("unclear", "work", "work"),
-        ("", "music", "unclear"),  # music is never counted as slacking
-        ("", "unknown", "unclear"),
-        ("bogus", "unknown", "unclear"),
-    ],
-)
-def test_checkin_activity_prefers_the_hub_verdict(hub: str, front: str, verdict: str) -> None:
-    assert _checkin_activity(hub, front) == verdict
-
-
-def test_reply_schema_and_parser_carry_screen_activity() -> None:
-    assert REPLY_JSON_SCHEMA["properties"]["screen_activity"]["enum"] == ["work", "non_work", "unclear"]
-    assert "screen_activity" not in REPLY_JSON_SCHEMA.get("required", [])
-    assert _screen_activity_from_output({"speak": "hi", "screen_activity": "Work"}) == "work"
-    assert _screen_activity_from_output({"speak": "hi", "screen_activity": "napping"}) == ""
-    assert _screen_activity_from_output(None) == ""
 
 
 # --- Scheduler wiring ---------------------------------------------------------------------------

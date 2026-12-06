@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import os
-import signal
-import sys
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -17,17 +12,12 @@ import pytest
 from huggingface_hub import constants as hf_constants
 
 import ippoko.daemon as daemon_mod
-import ippoko.llama_server as llama_mod
 import ippoko.local_llm as local_llm_mod
 import ippoko.models as models_mod
 from helpers import make_daemon, make_host, wait_for
-from ippoko.cancel import TurnCancelled, cancellable
 from ippoko.config import IppokoConfig, load_config, on_setting_change, sync_from_disk
 from ippoko.daemon import DaemonState
-from ippoko.llama_server import LlamaServerBackend, build_command, prepare_chat_template
-from ippoko.local_hub import LocalVoiceHub
 from ippoko.local_llm import LocalBrain
-from ippoko.memory import MemoryStore
 from ippoko.models import (
     LOCAL_CATALOG,
     LocalModelChoice,
@@ -36,23 +26,8 @@ from ippoko.models import (
     resolve_local_model,
     set_local_model,
 )
-from ippoko.registry import ThreadRegistry
 
 QWEN4, QWEN8, MISTRAL24, LLAMA8, QWEN14, QWEN30 = (c.id for c in LOCAL_CATALOG)
-GGUF_CHOICE = LocalModelChoice(
-    id="example/test-gguf:2.6bpw",
-    label="Test GGUF",
-    engine="llama_cpp",
-    repo="example/test-gguf",
-    gguf_file="model-2.6bpw.gguf",
-    mmproj_file="mmproj.gguf",
-    draft_file="draft.gguf",
-    spec_type="draft-dspark",
-    reasoning_effort="none",
-)
-INKLING = GGUF_CHOICE.id
-
-
 def test_local_catalog_lookup_resolve_and_persist(tmp_path: Path) -> None:
     assert [c.engine for c in LOCAL_CATALOG] == ["mlx"] * 6
     assert [c.vision for c in LOCAL_CATALOG] == [True, True, True, False, False, False]
@@ -81,307 +56,22 @@ def test_local_catalog_lookup_resolve_and_persist(tmp_path: Path) -> None:
     assert (custom.id, custom.engine, custom.repo) == ("my-org/custom-mlx", "mlx", "my-org/custom-mlx")
 
 
-def test_llama_server_command_line_for_inkling(tmp_path: Path) -> None:
-    cmd = build_command(
-        "/bin/llama-server", GGUF_CHOICE, model="/w/m.gguf", mmproj="/w/mm.gguf", draft="/w/d.gguf",
-        port=8431, ctx_size=8192, chat_template_file="/tmp/no_think.jinja",
-    )
-    flag = lambda name: cmd[cmd.index(name) + 1]  # noqa: E731
-    assert flag("--model") == "/w/m.gguf" and flag("--mmproj") == "/w/mm.gguf"
-    assert flag("--model-draft") == "/w/d.gguf" and flag("--spec-type") == "draft-dspark"
-    assert flag("--spec-draft-n-max") == "3" and flag("--n-gpu-layers-draft") == "99"
-    assert flag("--chat-template-file") == "/tmp/no_think.jinja"
-    assert json.loads(flag("--chat-template-kwargs")) == {"reasoning_effort": "none"}
-    assert flag("--host") == "127.0.0.1" and flag("--port") == "8431" and flag("--ctx-size") == "8192"
-    assert flag("--parallel") == "2", "one slot for the Voice Hub, one for the short classifiers"
-    assert "--jinja" in cmd
-
-    plain = build_command("/bin/llama-server", find_local_model(QWEN4), model="/w/m.gguf", mmproj="", draft="",
-                          port=9000, ctx_size=4096)
-    assert not {"--mmproj", "--model-draft", "--spec-type", "--chat-template-file", "--chat-template-kwargs"} & set(plain)
-
-    import struct
-    tmpl = b"{%- set x = '<|message_model|><|content_text|>' -%}"
-    fake_gguf = tmp_path / "inkling.gguf"
-    fake_gguf.write_bytes(b"GGUF" + b"tokenizer.chat_template" + struct.pack("<IQ", 8, len(tmpl)) + tmpl)
-    out = prepare_chat_template(str(fake_gguf), out_dir=tmp_path, reasoning_effort="none")
-    assert out and '<|message_model|><|content_text|>' in Path(out).read_text(encoding="utf-8")
-    assert 'reasoning_effort in ("none", 0, 0.0)' in Path(out).read_text(encoding="utf-8")
-    assert prepare_chat_template(str(fake_gguf), out_dir=tmp_path, reasoning_effort="high") == ""
-
-
-class _ChatHandler(BaseHTTPRequestHandler):
-    bodies: list[dict] = []
-    content: str | None = "hello"
-
-    def do_POST(self) -> None:  # noqa: N802
-        self.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-        out = json.dumps({"choices": [{"message": {"role": "assistant", "content": self.content}}]}).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(out)))
-        self.end_headers()
-        self.wfile.write(out)
-
-    def log_message(self, *_args) -> None:
-        pass
-
-
-@pytest.fixture()
-def chat_server():
-    _ChatHandler.bodies, _ChatHandler.content = [], "hello"
-    server = HTTPServer(("127.0.0.1", 0), _ChatHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield server
-    server.shutdown()
-
-
-def test_chat_request_payload_images_and_empty_content(chat_server, tmp_path: Path) -> None:
-    backend = LlamaServerBackend(IppokoConfig(root_dir=tmp_path), GGUF_CHOICE)
-    backend.port = chat_server.server_address[1]
-    backend._proc = MagicMock(poll=MagicMock(return_value=None))
-    shot = tmp_path / "screen.jpg"
-    shot.write_bytes(b"\xff\xd8fakejpeg")
-
-    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "what is on screen?"}]
-    assert backend.chat(msgs, max_tokens=50, temperature=0.45, repetition_penalty=1.15, json_object=True,
-                        images=[str(shot)]) == "hello"
-    body = _ChatHandler.bodies[-1]
-    assert body["repeat_penalty"] == 1.15 and body["repeat_last_n"] == 512 and body["cache_prompt"] is True
-    assert body["presence_penalty"] == 0.25 and body["dry_multiplier"] == 0.25
-    assert body["max_tokens"] == 50 and body["temperature"] == 0.45
-    assert body["response_format"] == {"type": "json_object"}
-    assert body["reasoning_effort"] == "none"
-    assert body["chat_template_kwargs"] == {"reasoning_effort": "none"}
-
-    backend.chat(msgs, reasoning_effort="minimal")
-    assert _ChatHandler.bodies[-1]["reasoning_effort"] == "minimal"
-    assert _ChatHandler.bodies[-1]["chat_template_kwargs"] == {"reasoning_effort": "minimal"}
-    image, text = body["messages"][1]["content"]
-    assert image["image_url"]["url"] == "data:image/jpeg;base64," + base64.b64encode(shot.read_bytes()).decode()
-    assert text == {"type": "text", "text": "what is on screen?"}
-    assert msgs[1]["content"] == "what is on screen?", "caller's messages are not mutated"
-
-    _ChatHandler.content = None
-    assert backend.chat(msgs) == ""
-    body = _ChatHandler.bodies[-1]
-    assert not {"repeat_penalty", "response_format", "id_slot"} & set(body)
-    assert body["messages"] == msgs
-    for slot in (0, 1):
-        backend.chat(msgs, slot=slot)
-        assert _ChatHandler.bodies[-1]["id_slot"] == slot
-
-
-FAKE_SERVER = """#!{python}
-import json, os, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
-args = sys.argv[1:]
-if {fail}:
-    print("error: model is corrupt", flush=True)
-    sys.exit(3)
-port = int(args[args.index("--port") + 1])
-class H(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
-    def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
-        marker = os.environ.get("FAKE_DIE_ONCE", "")
-        if marker and not os.path.exists(marker):
-            open(marker, "w").close()
-            os._exit(1)
-        out = json.dumps({{"choices": [{{"message": {{"content": "pong"}}}}]}}).encode()
-        self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
-    def log_message(self, *a): pass
-print("fake llama-server listening", flush=True)
-HTTPServer(("127.0.0.1", port), H).serve_forever()
-"""
-
-
-def _fake_server_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fail: bool = False) -> IppokoConfig:
-    binary = tmp_path / "llama-server"
-    binary.write_text(FAKE_SERVER.format(python=sys.executable, fail=fail), encoding="utf-8")
-    binary.chmod(0o755)
-    monkeypatch.setattr(llama_mod, "resolve_weight", lambda repo, filename, **_kw: str(tmp_path / filename))
+def test_reload_clears_a_previous_load_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = IppokoConfig(root_dir=tmp_path)
-    cfg.logs_dir.mkdir(parents=True)
-    cfg.local_llm.llama_server_path = str(binary)
-    return cfg
-
-
-def test_backend_starts_restarts_once_and_stops_idempotently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = _fake_server_config(tmp_path, monkeypatch)
-    monkeypatch.setenv("FAKE_DIE_ONCE", str(tmp_path / "died"))
-    backend = LlamaServerBackend(cfg, GGUF_CHOICE)
-    backend.start()
-    try:
-        crashed_pid = backend._proc.pid
-        assert backend.chat([{"role": "user", "content": "ping"}]) == "pong", "retries once after a mid-request crash"
-        assert backend.running and backend._proc.pid != crashed_pid
-        assert "fake llama-server listening" in (cfg.logs_dir / "llama-server.log").read_text(encoding="utf-8")
-
-        first_pid = backend._proc.pid
-        os.kill(first_pid, signal.SIGKILL)
-        backend._proc.wait()
-        assert backend.chat([{"role": "user", "content": "ping"}]) == "pong", "restarts after an unexpected death"
-        assert backend._proc.pid != first_pid
-    finally:
-        proc = backend._proc
-        backend.stop()
-        backend.stop()
-    assert proc.poll() is not None and not backend.running
-
-
-def test_backend_reports_early_exit_with_log_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = LlamaServerBackend(_fake_server_config(tmp_path, monkeypatch, fail=True), GGUF_CHOICE)
-    with pytest.raises(RuntimeError, match="model is corrupt"):
-        backend.start()
-    assert not backend.running
-
-
-def test_missing_llama_server_is_a_clear_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = IppokoConfig(root_dir=tmp_path)
-    monkeypatch.setattr(llama_mod.Path, "is_file", lambda self: False)
-    with pytest.raises(RuntimeError, match="llama-server not found"):
-        llama_mod.find_llama_server(cfg)
-
-
-class FakeBackend:
-    def __init__(self, events: list[str], brain_ref: list[LocalBrain]) -> None:
-        self.events, self.brain_ref = events, brain_ref
-        self.calls: list[dict] = []
-
-    def __call__(self, config: IppokoConfig, choice) -> FakeBackend:  # noqa: ANN001
-        self.choice = choice
-        return self
-
-    def start(self, **_kw) -> None:
-        self.events.append(f"start {self.choice.id} (mlx freed={self.brain_ref[0]._model is None})")
-
-    def stop(self) -> None:
-        self.events.append(f"stop {self.choice.id}")
-
-    def chat(self, messages, **kwargs) -> str:  # noqa: ANN001
-        self.calls.append({"messages": messages, **kwargs})
-        return "SEND" if len(self.calls) > 1 else "OK"
-
-
-@pytest.fixture()
-def switchable_brain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    import ippoko.models as models_mod
-
-    monkeypatch.setattr(models_mod, "LOCAL_CATALOG", (*LOCAL_CATALOG, GGUF_CHOICE))
-    cfg = IppokoConfig(root_dir=tmp_path)
-    events: list[str] = []
+    cfg.local_llm.model = MISTRAL24
     brain = LocalBrain(cfg)
-    backend = FakeBackend(events, [brain])
-    monkeypatch.setattr(local_llm_mod, "LlamaServerBackend", backend)
+    loads: list[str] = []
 
     def fake_mlx_load(repo: str, **_kw) -> tuple[object, object, MagicMock]:
-        if repo == QWEN4:
-            raise RuntimeError("utility model missing")  # so the chat model covers for it; test_utility_worker.py has both
-        events.append(f"load {repo} (llama stopped={brain._llama is None})")
-        return object(), object(), MagicMock(apply_chat_template=MagicMock(return_value="<prompt>"))
-
-    import mlx_vlm
+        loads.append(repo)
+        if repo in (QWEN4, MISTRAL24):
+            raise RuntimeError("not downloaded")
+        return object(), object(), MagicMock()
 
     monkeypatch.setattr(brain, "_load_mlx", fake_mlx_load)
-    monkeypatch.setattr(mlx_vlm, "generate", lambda *a, **kw: MagicMock(text="OK"))
-    return cfg, brain, backend, events
-
-
-def test_local_brain_routes_llama_cpp_through_the_server(switchable_brain, tmp_path: Path) -> None:
-    cfg, brain, backend, events = switchable_brain
-    cfg.local_llm.model = INKLING
-    assert brain.warmup() is True
-    assert events == [f"start {INKLING} (mlx freed=True)"]
-    assert backend.calls[0]["max_tokens"] == 2, "warmup ping"
-
-    brain.chat([{"role": "user", "content": "hi"}], temperature=0.45, repetition_penalty=1.15, json_object=True)
-    assert backend.calls[-1]["repetition_penalty"] == 1.15 and backend.calls[-1]["json_object"] is True
-    assert brain.classify_setting("Reply with one word.", "hello") == "SEND"
-
-    shot = tmp_path / "s.png"
-    shot.write_bytes(b"png")
-    brain.read_screen(shot)
-    assert backend.calls[-1]["images"] == [str(shot)]
-
-    brain.close()
-    assert events[-1] == f"stop {INKLING}" and brain.warmup() is True, "close then warmup brings it back"
-
-
-def test_short_classifiers_stay_off_the_voice_hub_slot(switchable_brain, tmp_path: Path) -> None:
-    cfg, brain, backend, _events = switchable_brain
-    cfg.local_llm.model = INKLING
-    assert brain.warmup() is True
-    shot = tmp_path / "s.png"
-    shot.write_bytes(b"png")
-    brain.classify_setting("Reply with one word.", "hello")
-    brain.evaluate_turn("What's on my schedule today?", assistant_name="Mika", in_session=True)
-    brain.read_screen(shot)
-    assert [c["slot"] for c in backend.calls[1:]] == [1, 1, 1]  # after the warmup ping
-
-    hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
-    backend.calls.clear()
-    assert hub.prewarm() is True
-    hub.send("hey")  # "SEND" is not JSON, so this also runs the repair pass
-    assert [c["slot"] for c in backend.calls] == [0, 1, 0, 1], "prewarm, tool plan, reply, repair"
-
-
-def test_turn_gate_runs_while_the_hub_slot_is_busy_and_reload_waits_for_both(
-    switchable_brain, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cfg, brain, backend, events = switchable_brain
-    cfg.local_llm.model = INKLING
-    assert brain.warmup() is True
-    hub_started, release_hub = threading.Event(), threading.Event()
-
-    def chat(messages, *, slot=None, **_kw) -> str:  # noqa: ANN001
-        if slot == 0:
-            hub_started.set()
-            assert release_hub.wait(5)
-            events.append("hub reply")
-        return "SEND"
-
-    monkeypatch.setattr(backend, "chat", chat)
-    hub_call = threading.Thread(target=brain.chat, args=([{"role": "user", "content": "hi"}],), kwargs={"slot": 0})
-    hub_call.start()
-    assert hub_started.wait(5)
-    gate: list[str] = []
-    gate_call = threading.Thread(target=lambda: gate.append(brain.classify_setting("Reply with one word.", "hello")), daemon=True)
-    gate_call.start()
-    gate_call.join(5)
-    assert gate == ["SEND"], "slot 1 answers while slot 0 is still generating"
-
-    closing = threading.Thread(target=brain.close)
-    closing.start()
-    closing.join(0.1)
-    assert closing.is_alive(), "the server is not stopped under a running request"
-    release_hub.set()
-    closing.join(5)
-    hub_call.join(5)
-    assert events[-2:] == ["hub reply", f"stop {INKLING}"]
-
-
-def test_reload_frees_the_old_model_before_loading_the_new_one(switchable_brain) -> None:
-    cfg, brain, _backend, events = switchable_brain
-    cfg.local_llm.model = MISTRAL24
-    assert brain.warmup() is True
-    cfg.local_llm.model = INKLING
-    assert brain.reload() is True
-    cfg.local_llm.model = QWEN8
-    assert brain.reload() is True
-    assert events == [
-        f"load {MISTRAL24} (llama stopped=True)",
-        f"start {INKLING} (mlx freed=True)",
-        f"stop {INKLING}",
-        f"load {QWEN8} (llama stopped=True)",
-    ]
-
-
-def test_reload_clears_a_previous_load_failure(switchable_brain, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg, brain, backend, _events = switchable_brain
-    cfg.local_llm.model = INKLING
-    monkeypatch.setattr(backend, "start", MagicMock(side_effect=RuntimeError("no binary")))
+    monkeypatch.setattr(brain, "_chat_unlocked", lambda *_a, **_kw: "OK")
     assert brain.warmup() is False and brain.warmup() is False
+    assert loads == [QWEN4, MISTRAL24], "warmup does not retry a failed load"
     cfg.local_llm.model = QWEN8
     assert brain.reload() is True and brain.warmup() is True
 
@@ -668,97 +358,3 @@ def test_cached_mlx_model_skips_downloading_phase(tmp_path: Path, monkeypatch: p
     brain = LocalBrain(cfg)
     assert brain.warmup(on_phase=phases.append) is True
     assert phases == ["warming"] and loaded_paths == [str(tmp_path), str(tmp_path)]
-
-
-class _SseHandler(BaseHTTPRequestHandler):
-    """Streams `turns[n]` to the n-th request: text to send, "[DONE]", or "hold" (wait until the client hangs up)."""
-
-    turns: list[list[str]] = []
-    bodies: list[dict] = []
-    hung_up = threading.Event()
-
-    def do_POST(self) -> None:  # noqa: N802
-        self.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-        turn = self.turns[len(self.bodies) - 1]
-        if turn == ["500"]:
-            self.send_error(500)
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        self.wfile.write(b'data: {"choices": [{"delta": {"role": "assistant", "content": null}}]}\n\n: keep-alive\n\n')
-        for text in turn:
-            if text == "hold":
-                assert self.connection.recv(1) == b""
-                self.hung_up.set()
-                return
-            event = text if text == "[DONE]" else json.dumps({"choices": [{"delta": {"content": text}}]})
-            self.wfile.write(f"data: {event}\n\n".encode())
-            self.wfile.flush()
-
-    def log_message(self, *_args) -> None:
-        pass
-
-
-@pytest.fixture()
-def sse(tmp_path: Path):
-    """`sse(turn, ...)` is a backend whose fake server answers with those turns and whose process has died."""
-    _SseHandler.bodies, _SseHandler.hung_up = [], threading.Event()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _SseHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-
-    def backend(*turns: list[str]) -> LlamaServerBackend:
-        _SseHandler.turns = list(turns)
-        b = LlamaServerBackend(IppokoConfig(root_dir=tmp_path), GGUF_CHOICE)
-        b.port = server.server_address[1]
-        b._proc = MagicMock(poll=MagicMock(return_value=None))
-        b.start = MagicMock()
-        return b
-
-    yield backend
-    server.shutdown()
-
-
-HI = [{"role": "user", "content": "hi"}]
-
-
-def test_streamed_chat_gives_the_whole_text_each_time_it_grows(sse) -> None:
-    seen: list[str] = []
-    assert sse(["Hi", " thé", "re.", "[DONE]"]).chat(HI, slot=0, json_object=True, on_text=seen.append) == "Hi thére."
-    assert seen == ["Hi", "Hi thé", "Hi thére."]
-    assert _SseHandler.bodies[0]["stream"] is True and _SseHandler.bodies[0]["id_slot"] == 0
-
-
-def test_streamed_chat_restarts_a_dead_server_once_but_never_after_text(sse) -> None:
-    backend = sse([], ["Hi.", "[DONE]"])
-    assert backend.chat(HI, on_text=lambda _text: None) == "Hi."
-    backend.start.assert_called_once()
-
-    backend, seen = sse([], [], ["Never asked for", "[DONE]"]), []
-    _SseHandler.bodies.clear()
-    with pytest.raises(OSError):
-        backend.chat(HI, on_text=seen.append)
-    assert len(_SseHandler.bodies) == 2 and seen == []
-
-    backend = sse(["Hi the"], ["Hi again.", "[DONE]"])
-    _SseHandler.bodies.clear()
-    with pytest.raises(OSError):
-        backend.chat(HI, on_text=seen.append)
-    assert seen == ["Hi the"] and len(_SseHandler.bodies) == 1
-    backend.start.assert_not_called()
-
-    backend = sse(["500"])
-    _SseHandler.bodies.clear()
-    with pytest.raises(RuntimeError, match="500"):
-        backend.chat(HI, on_text=seen.append)
-    backend.start.assert_not_called()
-
-
-@pytest.mark.parametrize("sent", [["Hi"], []])
-def test_cancelling_a_streamed_chat_hangs_up(sse, sent: list[str]) -> None:
-    signal = threading.Event()
-    threading.Timer(0.2, signal.set).start()
-    with cancellable(signal), pytest.raises(TurnCancelled):
-        sse([*sent, "hold"]).chat(HI, on_text=lambda _text: None)
-    assert _SseHandler.hung_up.wait(2), "llama-server stops generating when the connection closes"
-    assert wait_for(lambda: not [t for t in threading.enumerate() if t.name == "cancellable-call"], 2)

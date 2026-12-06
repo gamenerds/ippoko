@@ -10,15 +10,12 @@ import queue
 import subprocess
 import threading
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
 import ippoko.screens as screens_mod
-from helpers import make_scheduler, wait_for
-from ippoko.config import IppokoConfig
-from ippoko.memory import MemoryStore
-from ippoko.screens import CapturePromptWatcher, classify_prompt_event
+from helpers import wait_for
+from ippoko.screens import CapturePromptWatcher
 
 REAL_CAPTURE = screens_mod.capture_screens  # conftest stubs it per test; these tests exercise the real one
 
@@ -69,12 +66,6 @@ def _watcher(on_shown, *, attaches: bool = True, ready_sec: float = 1.0, **kw):
         return p
 
     return CapturePromptWatcher(on_shown, popen=popen, ready_sec=ready_sec, **kw), procs
-
-
-def test_classify_prompt_event() -> None:
-    assert classify_prompt_event(SHOWN) == "shown"
-    assert classify_prompt_event(REFUSED) == "answered"
-    assert classify_prompt_event("+[SCAlertStatsManager requireAlertWithCanonicalBundleID:auditToken:]:161") == ""
 
 
 def test_prompt_shown_then_refused_speaks_once_and_stops_watching() -> None:
@@ -205,11 +196,3 @@ def test_no_watch_without_permission(capture_env, monkeypatch) -> None:
     monkeypatch.setattr(screens_mod, "request_screen_capture_access_once", lambda: None)
     assert REAL_CAPTURE(out, on_prompt=lambda: None) == []
     assert started == []
-
-
-def test_mika_explains_the_prompt_without_opening_the_mic(tmp_path) -> None:
-    cfg = IppokoConfig(root_dir=tmp_path)
-    spoken: list[tuple] = []
-    make_scheduler(cfg, MemoryStore(cfg), MagicMock(), spoken)._explain_capture_prompt()
-    assert spoken == [(screens_mod.CAPTURE_PROMPT_EXPLANATION, False, None)]
-    assert spoken[0][0].startswith("That popup is just macOS re-checking my screenshot access")

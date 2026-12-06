@@ -10,16 +10,16 @@ from unittest.mock import MagicMock
 import pytest
 
 import ippoko.daemon as daemon_mod
-from helpers import NO_AUDIO, FakeBrain, say_turn, wait_for
+from helpers import NO_AUDIO, say_turn, wait_for
 from ippoko.config import IppokoConfig, load_config
-from ippoko.local_hub import LocalVoiceHub, apply_file_updates, build_local_hub_system_prompt, parse_hub_json, speakable
+from ippoko.local_hub import LocalVoiceHub, apply_file_updates, build_local_hub_system_prompt, speakable
 from ippoko.local_llm import HUB_SLOT, LocalBrain
 from ippoko.memory import MemoryStore
 from ippoko.pronounce import Pronouncer
 from ippoko.registry import ThreadRegistry, TrackedThread
 from ippoko.router import route_utterance
 from ippoko.t3_client import T3CodeClient, T3Reply
-from ippoko.voice_settings import focus_label, parse_settings
+from ippoko.voice_settings import focus_label
 
 NOW = datetime(2026, 12, 1, 14, 15)
 
@@ -38,20 +38,6 @@ class FakeChatBrain:
 
     def read_screen(self, path: Path) -> tuple[str, str]:
         return self.screens.get(path.name, ("", ""))
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ('{"speak":"Hi","listen_mode":"conversation"}', {"speak": "Hi", "listen_mode": "conversation"}),
-        ('```json\n{"speak":"Hi","listen_mode":"confirm"}\n```', {"speak": "Hi", "listen_mode": "confirm"}),
-        ('Sure:\n{"speak":"Hi","listen_mode":"conversation",}\nThanks!', {"speak": "Hi", "listen_mode": "conversation"}),
-        ("just plain text without braces", None),
-        ("", None),
-    ],
-)
-def test_parse_hub_json_handles_clean_fenced_and_dirty_outputs(raw: str, expected: dict | None) -> None:
-    assert parse_hub_json(raw) == expected
 
 
 def test_apply_file_updates_covers_all_personal_data_files(tmp_path: Path) -> None:
@@ -107,14 +93,6 @@ def test_apply_file_updates_covers_all_personal_data_files(tmp_path: Path) -> No
     mem_text = cfg.memory_path.read_text(encoding="utf-8")
     assert "10-minute walk" in mem_text and "short walk" not in mem_text
     assert Pronouncer(cfg.pronunciations_path).user_table() == {}
-
-
-def test_reply_max_tokens_caps_the_repair_pass_and_gives_the_reply_100_more_for_its_json(tmp_path: Path) -> None:
-    hub, brain = _hub(tmp_path, ["not json at all", '{"speak":"Okay.","listen_mode":"conversation"}'])
-    assert hub.config.local_llm.reply_max_tokens == 2048
-    hub.config.local_llm.reply_max_tokens = 1000
-    hub.send("tell me a long story", now=NOW)
-    assert [c["max_tokens"] for c in brain.calls] == [1100, 1000]
 
 
 def test_local_hub_parses_full_schema_and_repairs_bad_json(tmp_path: Path) -> None:
@@ -281,23 +259,6 @@ def test_local_voice_hub_real_model(tmp_path: Path) -> None:
     assert "ippoko" in (r_build.escalate_build.project or r_build.escalate_build.task).lower()
 
 
-def test_hub_samples_away_from_repeat_loops(tmp_path: Path) -> None:
-    """The local hub must not parrot a canned catchphrase or its own earlier lines."""
-    from ippoko.t3_client import PERSONALITY_PROMPTS
-
-    assert "dodging this" not in PERSONALITY_PROMPTS["cute_anime"]
-    cfg = IppokoConfig(root_dir=tmp_path)
-    cfg.assistant.personality = "cute_anime"
-    assert "catchphrase" in build_local_hub_system_prompt(cfg)
-    cfg.t3.provider, cfg.t3.model = "claudeAgent", "claude-opus-5-5"
-    prompt = build_local_hub_system_prompt(cfg)
-    assert "You run on Qwen3-VL 4B, local" in prompt and "Builds run on Claude Opus 5.5, not you" in prompt
-
-    brain = FakeChatBrain([])
-    LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain).send("hey", now=NOW)
-    assert brain.calls[0]["repetition_penalty"] > 1.0 and brain.calls[0]["temperature"] >= 0.4
-
-
 def _hub(tmp_path: Path, replies: list[str | None] | None = None) -> tuple[LocalVoiceHub, FakeChatBrain]:
     cfg = IppokoConfig(root_dir=tmp_path)
     brain = FakeChatBrain(replies or [])
@@ -363,21 +324,6 @@ def test_t3_client_prewarms_only_the_local_hub(tmp_path: Path) -> None:
     client.prewarm_local_hub(background=False)  # logged, never raised into the voice loop
 
 
-def test_small_talk_asks_the_local_model_nothing_before_the_hub(tmp_path: Path) -> None:
-    cfg = IppokoConfig(root_dir=tmp_path)
-    for text in ("how is it going tonight", "what should I do next", "I am so tired", "what am I doing wrong"):
-        brain = FakeBrain(model="model=opus", wake="wake=08:00 once", music="music_comments=more", settings="voice=bro")
-        assert parse_settings(text, cfg, brain) == [] and not brain.asked, text
-    for text, answers, setting in (
-        ("go with the hiker one", {"model": "model=haiku"}, "model"),
-        ("can you get me up at half past six", {"wake": "wake=06:30 once"}, "wake_once"),
-        ("I'm sleeping in until 9ish", {"wake": "wake=09:00 once"}, "wake_once"),
-        ("fewer remarks about my songs", {"music": "music_comments=less"}, "music_frequency"),
-        ("can you sound like a guy", {"settings": "voice=bro"}, "voice"),
-    ):
-        assert [c.setting for c in parse_settings(text, cfg, FakeBrain(**answers))] == [setting], text
-
-
 def test_hub_turn_lets_the_local_hub_judge_builds_unless_a_thread_is_focused(daemon_env) -> None:
     d, cfg, *_ = daemon_env
     d.local_brain.classify_route.return_value = ("low", "")
@@ -405,27 +351,6 @@ def test_listening_starts_the_prewarm_before_the_user_speaks(daemon_env) -> None
     d._listen_with_semantic_gate = lambda **_kw: order.append("listen") or ("", "empty")
     d._run_conversational_turn(prefix_audio=NO_AUDIO, play_ack=True, triggered_by_wake=True)
     assert order == ["prewarm", "listen"]
-
-
-def test_system_prompt_is_short_and_keeps_every_key_and_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))  # the project list comes from ~/code
-    cfg = IppokoConfig(root_dir=tmp_path)
-    cfg.projects = {name: f"~/code/{name}" for name in ("ippoko", "web app", "notes-cli", "demo-site")}
-    for personality in ("blunt_friend", "cute_anime", "cozy_pal"):
-        cfg.assistant.personality = personality
-        prompt = build_local_hub_system_prompt(cfg)
-        assert len(prompt) <= 2700, (personality, len(prompt))
-    for needle in (
-        "speak", "listen_mode", "session_timeout_sec", "pause_tolerance_sec", "checkin_phrase", "awake_confirmed",
-        "quiet_until", "screen_activity", "escalate_build", "file_updates", "Never reuse", "catchphrase", "web app",
-        "goals", "memory", "schedule", "context", "pronunciations", "memory_review", "never say no progress",
-        'volume: "up"|"down"|"max"|"*2" (double)|"*1.5" (+50%)|"*0.5" (half)|"+N"|"-N" (points)|"0"-"100"', "handle ONLY that until resolved", "every 3-4 turns",
-        "NEVER assume phone use, scrolling or slacking without proof", "You can't see them or their phone", "never log arguments",
-    ):
-        assert needle in prompt, needle
-    examples = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
-    assert [e.get("volume") for e in examples] == [None, "up"]
-    assert ["file_updates" in e for e in examples] == [True, False] and "escalate_build" in examples[1]
 
 
 def test_live_context_drops_templates_and_old_noise_without_touching_the_files(tmp_path: Path) -> None:

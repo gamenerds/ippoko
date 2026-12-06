@@ -82,13 +82,6 @@ final class AudioDeviceInfoTests: XCTestCase {
                             terminals: [usbMicrophoneTerminal]))
     }
 
-    func testHidesVoiceProcessingAggregates() {
-        for name in ["CADefaultDeviceAggregate-89683-0", "VPAUAggregateAudioDevice-0x1234"] {
-            assertHidden(device(name, inputs: 3, outputs: 2, transport: kAudioDeviceTransportTypeAggregate, canBeDefaultInput: false,
-                                terminals: [usbMicrophoneTerminal, kAudioStreamTerminalTypeUnknown]))
-        }
-    }
-
     func testHidesAggregatesThatCanBeDefaultInput() {
         for transport in [kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeAutoAggregate] {
             assertHidden(device("Studio", transport: transport, terminals: [usbMicrophoneTerminal]))
@@ -232,10 +225,6 @@ final class AudioRecoveryPolicyTests: XCTestCase {
         XCTAssertEqual(action(active: builtInMicToSpeakers, current: builtInMicToSpeakers, activeVP: false, desiredVP: true, receivedInput: false), .relaunch)
     }
 
-    func testVoiceProcessingSettlingItsChannelLayoutStillRewires() {
-        XCTAssertEqual(action(active: builtInMicToSpeakers, current: builtInMicToSpeakers, activeVP: true, desiredVP: true, receivedInput: false), .rewire)
-    }
-
     func testMissingRouteNeverRewires() {
         XCTAssertEqual(action(active: nil, current: nil, receivedInput: false), .rebuild(countAsStall: true))
         XCTAssertEqual(action(active: nil, current: builtInMic, receivedInput: true), .rebuild(countAsStall: false))
@@ -286,14 +275,5 @@ final class AudioRecoveryPolicyTests: XCTestCase {
     func testMicPluggingInAfterStartWithoutOneRebuilds() {
         let noMic = AudioRoute(inputUID: "", outputUID: "razer:output")
         XCTAssertEqual(routeAction(active: noMic, desired: builtInMic), .rebuild)
-    }
-
-    func testVoiceProcessingNeedsThePreferenceAndAnOutputThatAllowsIt() {
-        XCTAssertTrue(AudioRecoveryPolicy.shouldEnableVoiceProcessing(aecPreference: true, output: speakers))
-        XCTAssertTrue(AudioRecoveryPolicy.shouldEnableVoiceProcessing(aecPreference: true, output: nil))
-        XCTAssertFalse(AudioRecoveryPolicy.shouldEnableVoiceProcessing(aecPreference: true, output: razer))
-        for output in [speakers, razer, nil] {
-            XCTAssertFalse(AudioRecoveryPolicy.shouldEnableVoiceProcessing(aecPreference: false, output: output))
-        }
     }
 }

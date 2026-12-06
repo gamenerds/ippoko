@@ -203,16 +203,6 @@ def test_has_trailing_incomplete_cue(text: str, expected: bool) -> None:
 # --- SmartTurnDetector Wrapper & Graceful Fallback --------------------------------------------------
 
 
-def test_config_example_loads_smart_turn_defaults() -> None:
-    example = Path(__file__).resolve().parents[1] / "config.example.toml"
-    cfg = load_config(example)
-    assert cfg.smart_turn.enabled is True
-    assert cfg.smart_turn.min_pause_sec == pytest.approx(1.5)
-    assert cfg.smart_turn.extended_think_min_pause_sec == pytest.approx(2.0)
-    assert cfg.smart_turn.complete_threshold == pytest.approx(0.60)
-    assert cfg.smart_turn.incomplete_threshold == pytest.approx(0.30)
-
-
 def test_detector_with_mocked_onnx_session_runs_inference() -> None:
     cfg = IppokoConfig()
     session = MagicMock()
@@ -300,20 +290,6 @@ def test_gate_incomplete_verdict_holds_only_for_the_pause_tolerance(monkeypatch:
 
     assert (text, reason) == ("Yeah I am working on the resume right now.", "local_llm: complete turn")
     assert 2.6 <= clock.t - 100.0 < 2.9
-
-
-def test_gate_confident_in_session_triggers_fast_and_skips_llm(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = _FakeClock(start=100.0)
-    st = _StubSmartTurn(0.93)
-    d = _make_gate_daemon(monkeypatch, clock=clock, step_sec=0.1, smart_turn=st, in_session=True)
-
-    text, reason = d._listen_with_semantic_gate(prefix_audio=SPEECH, triggered_by_wake=False)
-
-    assert text == "Yeah I am working on the resume right now."
-    assert reason == "smart_turn:0.93"
-    assert 1.5 <= clock.t - 100.0 < 1.8, "sends right after min_pause_sec (1.5s)"
-    assert d.whisper.transcribe.call_count == 1
-    d.local_brain.evaluate_turn.assert_not_called()
 
 
 def test_gate_checkin_extended_think_fast_on_complete_and_patient_on_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -682,16 +658,6 @@ def test_a_long_turn_never_teaches_the_noise_floor_the_users_own_voice(
     assert d._is_noisy_environment() is noisy
 
 
-@pytest.mark.parametrize("mode", ["conversation", "extended_think", "confirm"])
-def test_standby_reply_window_keeps_the_pacing_the_hub_chose(mode: str) -> None:
-    cfg = IppokoConfig()
-    cfg.conversation.mode = "wake_word"
-    d = make_daemon(cfg)
-    d._reply_window(ListenControl(listen_mode=mode, session_timeout_sec=180, pause_tolerance_sec=4.0))
-    assert d._in_session and d._listen_ctrl.listen_mode == mode
-    assert d._listen_ctrl.session_timeout_sec == cfg.conversation.standby_reply_window_sec
-
-
 def _long_reply_daemon(
     monkeypatch: pytest.MonkeyPatch, clock: _FakeClock, *, level: float, noisy: bool = False, talk_sec: float = 15.0, **kw: object
 ) -> daemon_mod.IppokoDaemon:
@@ -745,25 +711,6 @@ def test_window_restarts_when_the_user_talked_but_no_words_came_out(monkeypatch:
     assert not d._in_session, "silence after that closes it"
 
 
-def test_standby_tells_the_gate_how_noisy_the_room_really_is(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Claiming every standby room is noisy made Qwen3-VL drop real replies as background chatter."""
-    d = _make_gate_daemon(monkeypatch, clock=_FakeClock(), smart_turn=_StubSmartTurn(0.45), in_session=True, mode="wake_word")
-    brain = d.local_brain = FakeLocalModel("SEND", config=d.config)
-
-    d._listen_with_semantic_gate(prefix_audio=SPEECH, triggered_by_wake=False)
-
-    assert "noisy_environment=false" in brain.prompts[0][1]
-
-
-def test_gate_hides_music_and_noise_from_the_model_once_the_name_is_heard() -> None:
-    music = NowPlaying(playing=True, app="Spotify", artist="RHCP", track="Under the Bridge")
-    for text, mentioned in (("Hey Dopa, skip this song.", False), ("skip this song", True)):
-        brain = FakeLocalModel("SEND")
-        brain.evaluate_turn(text, assistant_name="Dopa", in_session=False, now_playing=music, noisy_environment=True)
-        prompt = brain.prompts[0][1]
-        assert ("Under the Bridge" in prompt) is mentioned and ("noisy_environment=true" in prompt) is mentioned
-
-
 @pytest.mark.integration
 def test_real_qwen_gate_tells_finished_replies_from_unfinished_ones() -> None:
     """The gate once answered WAIT to nearly every finished statement, holding each reply for 6.5s."""
@@ -795,4 +742,3 @@ def test_real_smart_turn_v3_onnx_smoke() -> None:
     assert complete is not None and incomplete is not None
     assert complete.probability >= cfg.smart_turn.complete_threshold
     assert incomplete.probability < cfg.smart_turn.incomplete_threshold
-

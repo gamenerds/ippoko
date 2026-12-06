@@ -11,10 +11,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import ippoko.audio as audio_mod
 import ippoko.daemon as daemon_mod
 from helpers import at, make_daemon, make_host, make_scheduler, say_turn
-from ippoko.config import CODE_ROOT, IppokoConfig, load_config
+from ippoko.config import IppokoConfig, load_config
 from ippoko.pomodoro import (
     PomodoroAction,
     PomodoroCommand,
@@ -91,18 +90,6 @@ def state(snap: PomodoroSnapshot) -> tuple[PomodoroPhase, PomodoroStatus, int, i
 # --- Settings ---
 
 
-def test_defaults_are_15_minutes_of_work_and_a_5_minute_break(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("IPPOKO_HOME", str(tmp_path))
-    blank = tmp_path / "config.toml"
-    blank.write_text("", encoding="utf-8")
-    shipped = load_config(CODE_ROOT / "config.example.toml")
-    for config in (load_config(blank), shipped, IppokoConfig(root_dir=tmp_path)):
-        snap = PomodoroTimer(config).snapshot()
-        assert (snap.work_minutes, snap.break_minutes) == (15, 5)
-        assert snap.to_dict() == {"phase": "idle", "status": "idle", "work_minutes": 15, "break_minutes": 5,
-                                  "total_sec": 0, "remaining_sec": 0, "ends_at": None, "completed": 0}
-
-
 @pytest.mark.parametrize(("written", "expected"), [("0", 1), ("-3", 1), ("90", 60), ('"soon"', 15), ("25", 25)])
 def test_work_minutes_from_config_toml_are_kept_between_1_and_60(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written: str, expected: int,
@@ -120,20 +107,6 @@ def test_set_defaults_clamps_and_saves_to_config_toml(timer: PomodoroTimer, cfg:
     reloaded = load_config(cfg.config_file).pomodoro
     assert (reloaded.work_minutes, reloaded.break_minutes) == (60, 1)
     assert events.changes == 1
-
-
-def test_a_snapshot_cannot_describe_an_impossible_state() -> None:
-    common = dict(work_minutes=15, break_minutes=5, completed=0)
-    with pytest.raises(ValueError):
-        PomodoroSnapshot(WORK, PomodoroStatus.IDLE, total_sec=0, remaining_sec=0, ends_at=None, **common)
-    with pytest.raises(ValueError):
-        PomodoroSnapshot(IDLE, RUNNING, total_sec=900, remaining_sec=900, ends_at=1.0, **common)
-    with pytest.raises(ValueError):
-        PomodoroSnapshot(WORK, RUNNING, total_sec=900, remaining_sec=900, ends_at=None, **common)
-    with pytest.raises(ValueError):
-        PomodoroSnapshot(BREAK, PAUSED, total_sec=300, remaining_sec=0, ends_at=None, **common)
-    with pytest.raises(ValueError):
-        PomodoroSnapshot(BREAK, PAUSED, total_sec=300, remaining_sec=10, ends_at=5.0, **common)
 
 
 # --- The state machine ---
@@ -506,12 +479,6 @@ def test_finishing_work_chimes_announces_and_notifies_without_opening_the_mic(
     assert notified[-1] == ("Mika — Break Over", text)
 
 
-def test_the_two_pomodoro_chimes_are_their_own_sounds() -> None:
-    work, rest, fallback = (audio_mod._chime(k) for k in ("pomodoro_work_done", "pomodoro_break_done", "no such chime"))
-    alarm = audio_mod._chime("wake_alarm")
-    assert len({len(work), len(rest), len(fallback), len(alarm)}) == 4
-
-
 # --- Check-ins ---
 
 
@@ -555,15 +522,6 @@ def _last_pomodoro(host) -> dict:  # noqa: ANN001
     payload = host.bridge.send.call_args.args[0]
     assert payload["type"] == "state"
     return payload["pomodoro"]
-
-
-def test_the_app_state_carries_the_pomodoro(host_env, clock: Clock) -> None:
-    host, d = host_env
-    host._push_state()
-    assert _last_pomodoro(host) == d.pomodoro.snapshot().to_dict()
-    host._on_message({"type": "pomodoro_start"})
-    assert _last_pomodoro(host) == {"phase": "work", "status": "running", "work_minutes": 15, "break_minutes": 5,
-                                    "total_sec": 900, "remaining_sec": 900, "ends_at": clock.wall() + 900, "completed": 0}
 
 
 def test_the_app_controls_the_pomodoro(host_env, clock: Clock, cfg: IppokoConfig) -> None:

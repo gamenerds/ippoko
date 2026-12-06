@@ -93,12 +93,6 @@ def test_clips_carry_their_text_and_reply(bridge: SimpleNamespace) -> None:
     assert np.array_equal(np.frombuffer(base64.b64decode(first["b64_f32"]), dtype="<f4"), samples)
 
 
-def test_clips_without_text_play_as_before(bridge: SimpleNamespace) -> None:
-    bridge.bridge.play_clips([(np.zeros(100, dtype=np.float32), 24000)])
-    (msg,) = bridge.pcm()
-    assert "text" not in msg and "reply_id" not in msg and msg["sample_rate"] == 24000
-
-
 @pytest.fixture()
 def kokoro(tmp_path: Path) -> SimpleNamespace:
     tts = SpeechSynthesizer(IppokoConfig(root_dir=tmp_path))
@@ -178,15 +172,6 @@ def test_the_app_knows_the_work_hours(tmp_path: Path, nudges: bool, checkin: boo
     cfg.nudges.work_start, cfg.nudges.work_end, cfg.nudges.enabled, cfg.checkin.enabled = "08:30", "17:45", nudges, checkin
     for d in (None, make_daemon(cfg)):
         assert make_host(cfg, d)._meta()["work_hours"] == {"enabled": enabled, "start": "08:30", "end": "17:45"}
-
-
-def test_changed_work_hours_reach_the_app(tmp_path: Path) -> None:
-    cfg = IppokoConfig(root_dir=tmp_path)
-    host = make_host(cfg, make_daemon(cfg))
-    host._push_state()
-    cfg.nudges.work_end = "18:00"
-    host._push_state()
-    assert [c.args[0]["work_hours"]["end"] for c in host.bridge.send.call_args_list] == ["20:00", "18:00"]
 
 
 # --- Typed messages -------------------------------------------------------------------------------

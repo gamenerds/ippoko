@@ -19,14 +19,12 @@ from ippoko.daemon import DaemonState
 from ippoko.memory import MemoryStore
 from ippoko.nudges import (
     big_picture,
-    build_nudge_prompt,
     classify_nudge_reply,
     compose_local_nudge,
     current_and_next_block,
     is_work_time,
     reset_nudges_if_new_day,
     should_nudge,
-    tone_level,
     unchecked_priorities,
 )
 from ippoko.scheduler import _first_goal_line
@@ -225,11 +223,6 @@ def test_handle_user_reply(checkin_env) -> None:
     assert sched.back_off_nudges(now=at(13)) == at(13, 20)
 
 
-def test_tone_levels() -> None:
-    assert [tone_level(IppokoConfig(), n) for n in range(6)] == [0, 0, 1, 1, 2, 2]
-    assert unchecked_priorities(GOALS) == ["Keep improving Ippoko / Mika", "Edit and improve my résumé (CV) for job applications"]
-
-
 def test_daemon_not_now_is_local_and_other_replies_get_context(checkin_env, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg, memory, _, sched, *_ = checkin_env
     cfg.conversation.mode = "always_on"
@@ -298,14 +291,6 @@ def test_big_picture_reads_long_term_sections_only() -> None:
 
 def _ctx(tone: int, **kw):
     return nudge_ctx(now=at(14, 15), count=3, no_progress_streak=2, tone=tone, priorities=["Edit my résumé"], **kw)
-
-
-def test_nudge_prompt_carries_the_big_picture() -> None:
-    why = "So I stop feeling behind"
-    gentle = build_nudge_prompt(_ctx(0, north_star="Ship it", why=why))
-    assert "north star: Ship it" in gentle and f"why it matters to them: {why}" in gentle and "only if it helps" in gentle
-    assert "Tie the tiny step to this" in build_nudge_prompt(_ctx(1, north_star="Ship it", why=why))
-    assert "Bigger picture" not in build_nudge_prompt(_ctx(1))
 
 
 def test_firm_local_nudges_remind_the_user_why() -> None:

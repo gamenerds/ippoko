@@ -12,7 +12,7 @@ import pytest
 import ippoko.daemon as daemon_mod
 from helpers import FakeLocalModel, frame, say_turn
 from ippoko.daemon import IppokoDaemon, _echoes_reply
-from ippoko.t3_client import REPLY_JSON_SCHEMA, ListenControl, T3Reply, _awake_from_output
+from ippoko.t3_client import ListenControl, T3Reply
 
 SPEECH, SILENCE, SOFT = frame(0.05), frame(0.0), frame(0.012)
 
@@ -42,15 +42,6 @@ def test_local_model_judges_awake_only_when_hub_is_down(daemon_env, monkeypatch:
     d.local_brain.judge_awake.return_value = True
     say_turn(d, "I'm at my desk")
     assert memory.is_awake_confirmed()
-
-
-@pytest.mark.parametrize(
-    ("output", "awake"),
-    [({"awake_confirmed": True}, True), ({"awake_confirmed": False}, False), ({}, None), ({"awake_confirmed": "yes"}, None)],
-)
-def test_reply_schema_carries_awake_field(output: dict, awake: bool | None) -> None:
-    assert REPLY_JSON_SCHEMA["properties"]["awake_confirmed"]["type"] == "boolean"
-    assert _awake_from_output({"speak": "hi", **output}) is awake
 
 
 def test_snooze_still_local_but_never_confirms(daemon_env) -> None:

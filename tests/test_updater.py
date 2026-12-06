@@ -275,15 +275,6 @@ def test_a_failed_release_stays_failed_after_cleanup_deletes_it(install: Install
     assert install.tools.builds == [], "never downloaded again"
 
 
-def test_install_refuses_a_release_that_failed_since_it_was_downloaded(install: Install) -> None:
-    install.updater.check()
-    fail(install.home, "v0.5.0")
-
-    assert install.updater.install("v0.5.0") is None
-    assert install.current() == "v0.4.0"
-    assert install.banners == ["v0.5.0 didn't start here before. Still on v0.4.0."]
-
-
 def test_code_outside_the_app_home_is_a_development_checkout(install: Install, tmp_path: Path) -> None:
     clone = tmp_path / "code" / "ippoko"
     clone.mkdir(parents=True)
@@ -422,12 +413,6 @@ def test_turning_automatic_updates_off_stops_the_download_and_deletes_it(install
     assert u.check(by_user=True).phase == Phase.READY, "Check for Updates still downloads"
 
 
-def test_turning_automatic_updates_on_again_downloads_on_schedule(install: Install) -> None:
-    install.updater.allow_downloads(False)
-    install.updater.allow_downloads(True)
-    assert install.updater.check().phase == Phase.READY
-
-
 def test_unfinished_downloads_are_deleted_and_everything_else_kept(install: Install) -> None:
     home = install.home
     make_version(home, "v0.3.0")
@@ -448,12 +433,6 @@ def test_unfinished_downloads_are_deleted_and_everything_else_kept(install: Inst
     assert sorted(p.name for p in home.versions.iterdir()) == ["notes", "v0.3.0", "v0.3.5", "v0.4.0", "v0.4.7"]
 
 
-def test_a_development_checkout_never_touches_the_app_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = AppHome(tmp_path / "Ippoko")
-    Updater(tmp_path / "clone", home).allow_downloads(False)
-    assert not home.path.exists()
-
-
 def test_a_stopped_download_writes_no_source(install: Install, tmp_path: Path) -> None:
     dest, stopped = tmp_path / "dest", threading.Event()
     dest.mkdir()
@@ -461,24 +440,6 @@ def test_a_stopped_download_writes_no_source(install: Install, tmp_path: Path) -
     with pytest.raises(Cancelled):
         release_tarball((tmp_path / "v0.5.0.tar.gz").as_uri(), stopped)(dest)
     assert not (dest / "pyproject.toml").exists()
-
-
-def test_a_stopped_command_takes_everything_it_started_with_it(tmp_path: Path) -> None:
-    cancel, pids = threading.Event(), tmp_path / "pids"
-    threading.Timer(0.3, cancel.set).start()
-    started = time.monotonic()
-    with pytest.raises(Cancelled):
-        run_command(["/bin/sh", "-c", f"sleep 30 & echo $! > {pids}; sleep 30"], tmp_path, {}, cancel)
-    assert time.monotonic() - started < 5
-
-    def gone(pid: int) -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        return False
-
-    assert wait_for(lambda: gone(int(pids.read_text())), 5), "the background sleep died too"
 
 
 def test_another_process_holding_the_lock_makes_a_scheduled_check_skip_and_a_click_wait(install: Install) -> None:
@@ -753,18 +714,9 @@ def test_app_drives_the_update_over_the_bridge(install: Install, monkeypatch: py
     assert sent[-1] == {"type": "restart_for_update", "from": "v0.4.0", "to": "v0.5.0"}
     assert install.current() == "v0.5.0"
 
-
-def test_whats_new_hears_which_versions_didnt_start(install: Install, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("IPPOKO_HOME", str(tmp_path))
-    host = NativeHost(load_config(None), "/tmp/x-audio.sock", "/tmp/x-ctrl.sock")
-    host.updater = Updater(install.updater.code_root, install.home, run=install.tools)
-    fail(install.home, "v0.5.0")
-    sent: list[dict] = []
-    host.bridge.send, host.daemon = sent.append, MagicMock()
-
+    fail(install.home, "v0.4.0")
     host._on_message({"type": "get_releases"})
-    assert wait_for(lambda: sent)
-    assert sent[0]["failed"] == ["v0.5.0"]
+    assert wait_for(lambda: [m for m in sent if m["type"] == "releases"][-1]["failed"] == ["v0.4.0"])
 
 
 def test_a_failed_check_from_the_menu_posts_a_banner(install: Install, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

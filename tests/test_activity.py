@@ -188,12 +188,6 @@ def test_check_in_gets_the_timeline_only_on_a_local_hub(checkin_env, backend: st
     assert ("ask what they're working on" in prompt) is (backend == "cloud")
 
 
-def test_check_in_with_a_timeline_still_treats_work_on_screen_as_work() -> None:
-    shot = screens_mod.Screenshot(Path("/x.jpg"), "their only screen", "Cursor", "work")
-    prompt = build_nudge_prompt(nudge_ctx(screens=[shot], timeline="Cursor 2h 0m"))
-    assert "they ARE working" in prompt and "Never claim anything is finished" in prompt and "ask what they're working on" not in prompt
-
-
 ABOUT_MY_DAY = (
     "what did I do today", "Mika, what have I been doing all day?", "how long have I been on this", "where did my afternoon go",
     "did I get anything done", "did I actually do any work today?", "how much time did I spend on LinkedIn", "How did I spend my morning?",

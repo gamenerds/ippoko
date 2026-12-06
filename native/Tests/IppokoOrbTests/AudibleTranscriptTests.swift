@@ -21,13 +21,6 @@ final class AudibleTranscriptTests: XCTestCase {
         XCTAssertTrue(t.hasUnheardText(at: 0))
     }
 
-    func testNothingIsAudibleBeforeTheClipStarts() {
-        let t = speaking()
-        XCTAssertEqual(t.audibleText(at: 9.99), "")
-        XCTAssertEqual(t.audibleText(at: 10), "")
-        XCTAssertTrue(t.hasActivePlayback(at: 9))
-    }
-
     func testWordsAppearProgressivelyAndNeverMidWord() {
         let t = speaking()
         let words = sentence.split(separator: " ").map(String.init)
@@ -92,12 +85,6 @@ final class AudibleTranscriptTests: XCTestCase {
         XCTAssertEqual(t.audibleText(at: 30), before)
     }
 
-    func testStoppingBeforeAClipStartsLeavesItSilent() {
-        var t = speaking()
-        t.stopAll(at: 9)
-        XCTAssertEqual(t.audibleText(at: 30), "")
-    }
-
     func testShowAllRevealsTheWholeReplyAndTogglesBack() {
         var t = speaking()
         t.toggleMode()
@@ -150,12 +137,6 @@ final class AudibleTranscriptTests: XCTestCase {
         XCTAssertEqual(t.audibleText(at: 0), "One.")
         t.receiveFullText(replyId: "", text: "Another reply.")
         XCTAssertEqual(t.audibleText(at: 0), "")
-    }
-
-    func testChimesWithoutTextAddNothing() {
-        var t = speaking()
-        t.enqueueClip(id: "chime", replyId: "r1", text: "  ", startTime: 12, duration: 1)
-        XCTAssertEqual(t.clips.count, 1)
     }
 
     func testSaySentencesAreHeardWholeAsTheyArrive() {

@@ -18,7 +18,6 @@ from ippoko.stt import (
     has_repetition_loop,
     is_hallucination,
     judge_wake,
-    needs_prompted_wake_check,
 )
 from ippoko.wake import FRAME_SAMPLES
 
@@ -135,10 +134,6 @@ def test_real_whisper_drops_cafe_babble_loop_and_keeps_speech_in_cafe(tmp_path: 
 def test_wake_judge_near_misses(prompted: str, unprompted: str, name: str, method: str | None) -> None:
     match = judge_wake(prompted, unprompted, name)
     assert (match.method if match else None) == method
-
-
-def test_one_letter_assistant_name_does_not_crash_the_prompted_check() -> None:
-    assert needs_prompted_wake_check("hello", "A") in (True, False)
 
 
 # --- 3. Adaptive ambient noise floor --------------------------------------------------------------

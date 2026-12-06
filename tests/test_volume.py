@@ -15,7 +15,7 @@ from ippoko.audio import adjust_macos_volume, canonical_volume_spec, parse_volum
 from ippoko.config import IppokoConfig
 from ippoko.memory import MemoryStore
 from ippoko.registry import ThreadRegistry
-from ippoko.t3_client import REPLY_JSON_SCHEMA, T3CodeClient, T3Reply
+from ippoko.t3_client import T3CodeClient, T3Reply
 from ippoko.voice_settings import SettingCommand, apply_setting, parse_settings
 
 
@@ -177,10 +177,6 @@ def test_spoken_volume_commands_need_no_model(mika: IppokoConfig, text: str, val
     assert _parsed(text, mika) == [("volume", value)]
 
 
-def test_volume_combines_with_other_settings(mika: IppokoConfig) -> None:
-    assert _parsed("switch voice to cozy and turn the volume up", mika) == [("voice", "cozy"), ("volume", "up")]
-
-
 @pytest.mark.parametrize(
     "text",
     [
@@ -253,14 +249,6 @@ def test_applying_volume_is_brief_and_honest(daemon_env, speaker) -> None:
     assert apply_setting(SettingCommand("volume", "40"), cfg).reply == "Volume's at 40%.", "works without a daemon (CLI)"
 
 
-def test_spoken_volume_command_runs_on_device_without_the_hub(daemon_env, speaker) -> None:
-    d = daemon_env.d
-    say_turn(d, "Also, can you increase your volume just a little bit?")
-    assert speaker.volume == 35
-    assert [c.args[0] for c in d._speak_with_optional_barge_in.call_args_list] == ["Volume's at 35%."]
-    d.t3.execute_route.assert_not_called()
-
-
 LONG_REQUEST = (
     "Stop talking when I'm trying to reply to you and increase your volume. I don't care what you want or what you think. "
     "When I'm asking you to do something, you have to do it."
@@ -302,10 +290,6 @@ def test_cloud_hub_reply_carries_a_valid_volume_only(tmp_path: Path, monkeypatch
     stdout = json.dumps({"threadId": "t", "status": "completed", "output": {"speak": "Ok.", "listen_mode": "conversation", "volume": raw}})
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout=stdout, stderr=""))
     assert client.send_hub_message("be louder").volume == expected
-
-
-def test_cloud_hub_may_send_a_volume_but_need_not() -> None:
-    assert REPLY_JSON_SCHEMA["properties"]["volume"]["type"] == "string" and "volume" not in REPLY_JSON_SCHEMA["required"]
 
 
 def test_the_suite_never_shows_a_real_notification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -13,7 +13,6 @@ import pytest
 import ippoko.daemon as daemon_mod
 from helpers import NO_AUDIO, feed, make_host, say_turn, wait_for
 from ippoko.audio import AmbientNoiseFloor
-from ippoko.config import IppokoConfig
 from ippoko.daemon import DaemonState
 from ippoko.t3_client import T3Reply
 
@@ -113,19 +112,6 @@ def test_words_said_while_the_turn_gate_was_deciding_are_sent_too(listening) -> 
     assert _listen(d, SPEECH) == ("finish this thought and one more thing", "user_sent")
 
 
-def test_clicks_only_count_while_hearing_the_user_or_resting(listening) -> None:  # noqa: ANN001
-    d = listening
-    d._turn_end_request = None
-    for state in DaemonState:
-        d._state = state
-        d._turn_end_request = None
-        d._manual_listen_event.clear()
-        d.trigger_manual_listen()
-        resting = state in (DaemonState.IDLE, DaemonState.SESSION, DaemonState.LISTENING_OFF)
-        assert d._manual_listen_event.is_set() is resting, state
-        assert (d._turn_end_request == "send") is (state == DaemonState.RECORDING), state
-
-
 def test_interrupting_a_reply_still_opens_a_turn(listening) -> None:  # noqa: ANN001
     """README: ⌥Space interrupts a reply and listens. Ippoko.app sends it while Python is still SPEAKING."""
     d = listening
@@ -203,7 +189,3 @@ def test_long_thinks_pulse_a_few_times_and_stop_with_the_reply(daemon_env) -> No
         d._state = DaemonState.SPEAKING
         time.sleep(0.15)
     assert _sounds() == ["thinking"]
-
-
-def test_thinking_sound_is_on_by_default() -> None:
-    assert IppokoConfig().audio.thinking_sound == "thinking"

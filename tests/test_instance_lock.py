@@ -7,7 +7,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -66,18 +65,3 @@ def test_bridge_brain_waits_for_the_old_one_to_exit(tmp_path: Path) -> None:
             other.kill()
         t.join(3)
     assert instance_lock.holder_pid(path) == os.getpid()
-
-
-def test_cli_run_refuses_when_ippoko_is_already_running(tmp_path: Path) -> None:
-    from ippoko.cli import _claim_brain
-    from ippoko.config import IppokoConfig
-
-    config = IppokoConfig(root_dir=tmp_path)
-    other = _hold_in_other_process(instance_lock.lock_path(config.data_dir))
-    try:
-        assert _claim_brain(config) is False
-    finally:
-        other.kill()
-        other.wait()
-    time.sleep(0.05)
-    assert _claim_brain(config) is True

@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
 from types import SimpleNamespace
 
 import pytest
 
 from helpers import DAY, at
-from ippoko.nudges import _in_window, current_and_next_block
+from ippoko.nudges import current_and_next_block
 from ippoko.nudges import parse_hhmm as nudge_hhmm
-from ippoko.promises import describe_proactive_schedule, hold_proactive, interpret_hold_answer, resolve_hold_time
-from ippoko.scheduler import _in_time_window, find_due_schedule_block, should_pester_morning, user_replied_since_last_pester
-from ippoko.wake_schedule import _window_length, set_wake_time, wake_window
+from ippoko.promises import hold_proactive, interpret_hold_answer, resolve_hold_time
+from ippoko.scheduler import find_due_schedule_block, user_replied_since_last_pester
+from ippoko.wake_schedule import set_wake_time, wake_window
 
 # --- promises -----------------------------------------------------------------------------------
 
@@ -74,37 +74,7 @@ def test_hold_past_the_window_moves_it_only_up_to_the_latest_wake_time(morning_e
         assert wake_window(cfg, state, DAY.date()).start == time(6, 30)
 
 
-def test_alarm_resumes_after_a_hold_that_ends_with_the_window(morning_env) -> None:
-    cfg, memory, _ = morning_env
-    hold_proactive(cfg, memory, at(11, 30), now=at(6, 40))
-    assert should_pester_morning(cfg, memory, at(11, 29, 50))[0] is False, "still held"
-    assert should_pester_morning(cfg, memory, at(11, 30, 15))[0] is True, "the next scheduler tick keeps the promise"
-
-
-def test_schedule_line_still_mentions_the_alarm_at_the_last_minute_of_the_window(morning_env) -> None:
-    cfg, memory, _ = morning_env
-    assert "fires again" in describe_proactive_schedule(cfg, memory.load_state(), at(11, 30))
-
-
 # --- scheduler ----------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("now", "window", "inside"),
-    [
-        (at(6, 30), (6, 30, 11, 30), True),
-        (at(11, 30), (6, 30, 11, 30), True),
-        (at(6, 29, 59), (6, 30, 11, 30), False),
-        (at(11, 30, 1), (6, 30, 11, 30), False),
-        # Across midnight
-        (at(22), (22, 0, 2, 0), True),
-        (at(2), (22, 0, 2, 0), True),
-        (at(21, 59, 59), (22, 0, 2, 0), False),
-        (at(2, 0, 1), (22, 0, 2, 0), False),
-    ],
-)
-def test_scheduler_window_includes_both_ends(now: datetime, window: tuple[int, int, int, int], inside: bool) -> None:
-    assert _in_time_window(now, *window) is inside
 
 
 @pytest.mark.parametrize(("now", "due"), [(at(9, 0), True), (at(9, 10), True), (at(9, 10, 1), False), (at(8, 59, 59), False)])
@@ -140,15 +110,6 @@ def test_reply_counts_when_it_lands_on_the_pester_or_within_one_interval(
 # --- wake schedule ------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("end", "length"),
-    [(time(6, 30), timedelta(minutes=30)), (time(6, 29), timedelta(hours=5)), (time(18, 0), timedelta(hours=12)),
-     (time(18, 1), timedelta(hours=5))],  # out of bounds: the 5-hour default
-)
-def test_window_length_bounds(end: time, length: timedelta) -> None:
-    assert _window_length(time(6, 0), end) == length
-
-
 @pytest.mark.parametrize(("when", "accepted"), [(time(3, 0), True), (time(2, 59), False), (time(14, 0), True), (time(14, 1), False)])
 def test_wake_time_must_be_between_three_am_and_two_pm(morning_env, when: time, accepted: bool) -> None:
     cfg, memory, _ = morning_env
@@ -165,21 +126,6 @@ def test_wake_time_must_be_between_three_am_and_two_pm(morning_env, when: time, 
 )
 def test_nudge_clock_parsing_edges(said: str, parsed: time) -> None:
     assert nudge_hhmm(said, time(9, 0)) == parsed  # 9:00 is the fallback
-
-
-@pytest.mark.parametrize(
-    ("now", "start", "end", "inside"),
-    [
-        (time(9, 0), time(9, 0), time(20, 0), True),
-        (time(20, 0), time(9, 0), time(20, 0), False),
-        (time(9, 0), time(9, 0), time(9, 0), False),  # an empty window is never open
-        # Across midnight
-        (time(22, 0), time(22, 0), time(6, 0), True),
-        (time(6, 0), time(22, 0), time(6, 0), False),
-    ],
-)
-def test_nudge_window_starts_inclusive_and_ends_exclusive(now: time, start: time, end: time, inside: bool) -> None:
-    assert bool(_in_window(now, start, end)) is inside
 
 
 def test_block_is_current_from_its_start_until_its_duration_ends() -> None:

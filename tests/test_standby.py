@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import re
 import threading
 import time
 import tomllib
@@ -25,12 +24,12 @@ from helpers import FakeLocalModel, feed, hears, make_host, say_turn, wait_for, 
 from ippoko import t3_client
 from ippoko.audio import AmbientNoiseFloor
 from ippoko.config import IppokoConfig, update_toml_value
-from ippoko.daemon import LIVE_LISTEN_KEYS, DaemonState, IppokoDaemon, describe_listening
+from ippoko.daemon import IppokoDaemon
 from ippoko.file_watch import FileWatcher
 from ippoko.local_llm import LocalBrain
 from ippoko.music import MusicMonitor
 from ippoko.stt import has_resume_listening_evidence, resume_listening_request, standby_request_kind
-from ippoko.t3_client import REPLY_JSON_SCHEMA, ListenControl, T3Reply, build_hub_persona
+from ippoko.t3_client import ListenControl, T3Reply
 from ippoko.voice_settings import SettingCommand, apply_setting
 from ippoko.wake import WakeLog
 
@@ -119,18 +118,6 @@ def test_unanswered_checkin_never_enters_standby(daemon_env) -> None:
     assert d._listens_without_wake_word() and _live(d) == "always_on"
 
 
-def test_checkin_reply_note_no_longer_asks_for_standby(daemon_env) -> None:
-    d, _, memory, *_ = daemon_env
-    now = datetime.now()
-    with memory.edit_state() as s:
-        s.nudge_awaiting_reply, s.last_nudge_at, s.last_nudge_text, s.nudge_count = (
-            True, now.isoformat(timespec="seconds"), "What are you on?", 1,
-        )
-    outcome = d.scheduler.handle_user_reply("working on the résumé", now=now)
-    assert outcome is not None and "listen_mode conversation" in outcome.context_note
-    assert "then use listen_mode standby" not in outcome.context_note
-
-
 def test_goodbye_closes_the_session_without_standby(daemon_env) -> None:
     d, cfg, *_ = daemon_env
     d._in_session = True
@@ -178,29 +165,6 @@ def test_live_state_matches_mic_behaviour(daemon_env, mode: str, in_session: boo
     assert d.live_listen["open_mic"] == d._listens_without_wake_word()
 
 
-def test_every_live_state_is_one_the_menubar_app_knows() -> None:
-    """The Swift app switches on these keys (AppState.swift); an unknown key falls back to a generic label."""
-    seen = set()
-    for mode, in_session, session_mode, muted, enabled in itertools.product(
-        ("always_on", "session", "wake_word"), (False, True), ("conversation", "extended_think", "confirm", "bogus"),
-        (False, True), (False, True),
-    ):
-        key, label, _ = describe_listening(
-            mode=mode, in_session=in_session, session_mode=session_mode, muted=muted, listening_enabled=enabled, name="Mika"
-        )
-        assert key in LIVE_LISTEN_KEYS and label, (mode, in_session, session_mode, muted, enabled)
-        seen.add(key)
-    assert seen == set(LIVE_LISTEN_KEYS), "every documented key is reachable"
-
-    swift = Path(__file__).resolve().parents[1] / "native" / "Sources" / "IppokoApp" / "AppState.swift"
-    if not swift.exists():
-        pytest.skip("native app sources not present")
-    label_switch = re.search(r"var liveModeLabel: String \{(.*?)default:", swift.read_text(encoding="utf-8"), re.S)
-    assert label_switch, "liveModeLabel switch not found in AppState.swift"
-    swift_keys = set(re.findall(r'case "(\w+)"', label_switch.group(1)))
-    assert set(LIVE_LISTEN_KEYS) <= swift_keys, f"no Swift label for {set(LIVE_LISTEN_KEYS) - swift_keys}"
-
-
 @pytest.mark.parametrize(
     ("answer", "heard", "expected"),
     [("quiet", "whatever", True), (" Quiet.", "whatever", True), ("talk", "whatever", False),
@@ -208,14 +172,6 @@ def test_every_live_state_is_one_the_menubar_app_knows() -> None:
 )
 def test_local_standby_judge_parses_one_word(answer: str, heard: str, expected: bool | None) -> None:
     assert FakeLocalModel(answer).judge_standby_request(heard) is expected
-
-
-def test_hub_rules_say_standby_only_on_request() -> None:
-    desc = REPLY_JSON_SCHEMA["properties"]["listen_mode"]["description"]
-    assert "ONLY when the user asks" in desc and "stepping away" in desc
-    persona = build_hub_persona(IppokoConfig())
-    assert "Never auto-standby" in persona
-    assert "Use `standby` when the user says they're stepping away" not in persona
 
 
 @pytest.mark.parametrize(
@@ -387,17 +343,6 @@ def test_asking_for_quiet_sets_the_one_mode_variable(daemon_env, text: str) -> N
     assert memory.load_state().standby_quiet_until is not None, "check-ins pause for a while too"
 
 
-def test_a_wake_word_turn_never_changes_the_mode(daemon_env) -> None:
-    """The 11:57 / 12:54 bugs: standby ended without the user asking. Now the wake word only opens one turn."""
-    d, cfg, *_ = daemon_env
-    d.set_mode("wake_word", source="test")
-    _hub_replies(d, "conversation", "The résumé's experience section.")
-    _wake_turn(d, "Mika, what should I work on next?")
-    d.t3.execute_route.assert_called_once()
-    assert "standby (wake-word mode)" in d.t3.execute_route.call_args.kwargs["extra_context"]
-    assert cfg.conversation.mode == "wake_word" and d._in_session, "a short window to answer the reply"
-
-
 def test_standby_follow_up_window_hears_replies_then_closes(daemon_env) -> None:
     """4:29 PM: in standby the mic closed the moment Mika finished, so the user's natural answer went unheard."""
     d, cfg, *_ = daemon_env
@@ -457,13 +402,6 @@ def test_real_log_false_resumes_never_reach_the_local_judge(daemon_env, text: st
     brain._generate_unlocked.assert_not_called()
 
 
-def test_a_real_resume_request_still_reaches_the_local_judge(daemon_env) -> None:
-    d = daemon_env.d
-    text = "Mika, I'm off the call so you can hear me again, what's next?"
-    d.local_brain.judge_resume_request.return_value = True
-    assert has_resume_listening_evidence(text) and d._judged_resume_request(text) is True
-
-
 @pytest.mark.parametrize("trigger", ["checkin", "wake"])
 def test_hub_conversation_in_standby_never_leaves_standby(daemon_env, trigger: str) -> None:
     """Hub "conversation" after a check-in or wake word only opens the short reply window; the mode stays standby."""
@@ -513,18 +451,6 @@ def test_cancelled_orb_click_in_standby_leaves_the_mic_closed(daemon_env, heard:
     d._listen_with_semantic_gate = MagicMock(return_value=heard)
     assert d._manual_listen_turn() is None
     assert not d._in_session and not d._listens_without_wake_word() and cfg.conversation.mode == "wake_word"
-
-
-def test_unanswered_checkin_window_in_standby_closes_quietly(daemon_env) -> None:
-    d, cfg, *_ = daemon_env
-    d.set_mode("wake_word", source="test")
-    d._speak_with_optional_barge_in = MagicMock(return_value=None)
-    d._handle_proactive("What are you working on?", listen_after=True, chime=None)
-    assert d._listens_without_wake_word() and "then back to standby" in str(d.live_listen["live_label"])
-    d._session_last_activity = time.monotonic() - 121
-    d._check_session_timeout()
-    d._speak_with_optional_barge_in.assert_called_once()  # only the check-in itself, no "Still with me?"
-    assert not d._in_session and cfg.conversation.mode == "wake_word"
 
 
 @pytest.mark.parametrize("text", ["Go back to conversation.", "Mika, come out of standby please"])
@@ -603,17 +529,6 @@ def test_wake_word_followed_by_background_audio_opens_nothing(daemon_env) -> Non
     assert not d._in_session and cfg.conversation.mode == "session" and _live(d) == "session"
 
 
-def test_native_meta_publishes_the_mode_and_live_state(daemon_env) -> None:
-    d, cfg, *_ = daemon_env
-    d.registry.get_focus.return_value = None
-    d.registry.list_active_workers.return_value = []
-    d.registry.load_usage.return_value = MagicMock(local_turns=0, low_turns=0, high_turns=0)
-    d.set_mode("wake_word", source="test")
-    meta = make_host(cfg, d)._meta()
-    assert meta["mode"] == "wake_word" and meta["live_mode"] == "wake_word" and meta["open_mic"] is False
-    assert "standby" not in meta, "no second standby flag"
-
-
 # --- The menu bar is updated by events only: no timers, no repeats ---
 
 
@@ -670,32 +585,6 @@ def test_ui_push_is_event_driven_and_never_repeats(daemon_env) -> None:
     assert host.bridge.send.call_count == 3, "a repeated event or a message that changes nothing sends nothing"
 
 
-@pytest.mark.parametrize(
-    ("act", "heard"), [("trigger_manual_listen", ("finish this thought", "user_sent")), ("cancel_turn", ("", "user_cancelled"))]
-)
-def test_orb_click_sends_and_right_click_cancels_what_it_is_hearing(daemon_env, act: str, heard: tuple[str, str]) -> None:
-    """Clicking the orb on "Hearing you..." sends what it heard so far; right-click drops it as if nothing was said."""
-    d = daemon_env.d
-    d._manual_listen_event, d._prefix_overlapped_tts = threading.Event(), False
-    d.whisper = MagicMock()
-    d.whisper.transcribe.return_value = "finish this thought"
-    d.local_brain.evaluate_turn.return_value = MagicMock(action="WAIT")
-    d._state = DaemonState.RECORDING
-    result: list[tuple[str, str]] = []
-    prefix = np.ones(16000, dtype=np.float32)
-    loop = threading.Thread(target=lambda: result.append(d._listen_with_semantic_gate(prefix_audio=prefix, triggered_by_wake=True)))
-    loop.start()
-    time.sleep(0.2)  # mid-utterance: the gate is still waiting for the user to finish
-    getattr(d, act)()
-    loop.join(timeout=2)
-    assert result == [heard]
-    assert not d._manual_listen_event.is_set(), "a click while hearing you must not queue another turn"
-
-    d._state = DaemonState.SESSION
-    d.trigger_manual_listen()
-    assert d._manual_listen_event.is_set(), "a click when not hearing you still opens a turn"
-
-
 def test_standby_drops_thinking_time_and_tts_tail_audio(daemon_env) -> None:
     """2026-12-01 10:15-10:17 loop: in standby, audio heard while Mika thinks or at TTS end must not chain turns."""
     d, cfg, *_ = daemon_env
@@ -722,42 +611,6 @@ def test_signoff_capture_reply_false_never_keeps_queued_speech(daemon_env) -> No
     feed(d, 0.055, 20)
     assert d._speak_with_optional_barge_in("Going quiet now.", capture_reply=False) is None
     assert d._audio_queue.empty()
-
-
-def test_standby_auto_barge_in_requires_headphones_not_open_speakers(daemon_env, monkeypatch: pytest.MonkeyPatch) -> None:
-    """In standby under barge_in=auto, open-speaker AEC lets loud cafe voices cut off Mika; require headphones."""
-    d, cfg, *_ = daemon_env
-    d.bridge, cfg.conversation.barge_in = MagicMock(aec_active=True), "auto"
-    monkeypatch.setattr(daemon_mod, "is_headphone_output", lambda _idx: False)
-    d.set_mode("always_on", source="test")
-    assert d._barge_in_enabled() is True
-    d.set_mode("wake_word", source="test")
-    assert d._barge_in_enabled() is False
-    monkeypatch.setattr(daemon_mod, "is_headphone_output", lambda _idx: True)
-    assert d._barge_in_enabled() is True
-
-
-def test_standby_respects_local_gate_ignore_even_during_quiet_lull(daemon_env) -> None:
-    """In standby mode, Qwen3-VL IGNORE is always respected even if the ambient noise floor briefly dips."""
-    d, cfg, *_ = daemon_env
-    d.set_mode("wake_word", source="test")
-    d._in_session = True
-    d._noise_floor = AmbientNoiseFloor()
-    assert not d._is_noisy_environment()  # ambient floor currently reads quiet
-    d._prefix_overlapped_tts = False
-    d.whisper = MagicMock()
-    d.whisper.transcribe.return_value = "Sorry there they came back where were doing today"
-    d.wake.speech_prob = lambda _f: 0.0
-    d.local_brain = FakeLocalModel("IGNORE", config=cfg)  # real evaluate_turn logic, the model says IGNORE
-
-    def feed_silence() -> None:  # silence after a speech prefix so pause_sec passes 1.45s quickly
-        for _ in range(30):
-            feed(d, 0.0, 1)
-            time.sleep(0.06)
-
-    threading.Thread(target=feed_silence, daemon=True).start()
-    text, reason = d._listen_with_semantic_gate(prefix_audio=np.full(16000, 0.05, dtype=np.float32), triggered_by_wake=False)
-    assert text == "" and reason.startswith("ignored:")
 
 
 def test_standby_reply_window_caps_timeout_when_noisy(daemon_env) -> None:

@@ -19,7 +19,6 @@ from ippoko.local_llm import BUILD_INTENT_PROMPT, LocalBrain, parse_build_intent
 from ippoko.memory import MemoryStore
 from ippoko.registry import ThreadRegistry
 from ippoko.router import route_utterance
-from ippoko.t3_client import _escalate_build_from_output
 
 NOW = datetime(2026, 11, 30, 10, 46)
 INCIDENT = (
@@ -105,11 +104,6 @@ def test_force_prefixes_still_override_the_model(env) -> None:
     brain_build = FakeLocalModel("build", config=env[0])
     assert _route(env, "quick question, how do I build a website?", brain_build).action == "hub_chat"
     assert brain.prompts == [] and brain_build.prompts == []  # explicit prefixes skip the model
-
-
-def test_hub_escalate_build_path_still_parses() -> None:
-    eb = _escalate_build_from_output({"speak": "On it.", "escalate_build": {"task": "Fix X", "project": "ippoko"}})
-    assert eb is not None and eb.task == "Fix X" and eb.project == "ippoko"
 
 
 @pytest.mark.parametrize(

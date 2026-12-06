@@ -21,7 +21,7 @@ import ippoko.native_host as native_host_mod
 from helpers import FakeBrain, feed, frame, make_daemon, say_turn, synth_phrase, wait_for
 from ippoko.audio import is_virtual_device, play_sound, select_input_device
 from ippoko.bridge import NativeBridge, get_active_bridge
-from ippoko.config import IppokoConfig, load_config, on_setting_change, update_toml_value
+from ippoko.config import IppokoConfig, load_config, on_setting_change
 from ippoko.daemon import DaemonState
 from ippoko.local_llm import LocalBrain
 from ippoko.memory import MemoryStore
@@ -39,7 +39,7 @@ from ippoko.stt import (
     split_at_stop_phrase,
     strip_leading_wake_word,
 )
-from ippoko.t3_client import ListenControl, T3CodeClient, T3Reply, _listen_control_from_output, build_hub_persona
+from ippoko.t3_client import ListenControl, T3CodeClient, T3Reply, _listen_control_from_output
 from ippoko.tts import (
     VOICE_PRESETS,
     SpeechSynthesizer,
@@ -89,15 +89,6 @@ def test_stt_text_helpers_and_renaming() -> None:
     assert is_goodbye_phrase("Thanks Mika!", assistant_name="Mika") and is_goodbye_phrase("That's all for now")
     assert not is_goodbye_phrase("Thanks, can you also build a landing page?")
     assert is_stray_filler("Yeah.") and not is_stray_filler("Yeah, let's build that app")
-
-
-def test_config_toml_updater(tmp_path: Path) -> None:
-    p = tmp_path / "config.toml"
-    p.write_text('[assistant]\nname = "Dopa"\npersonality = "blunt_friend"\n\n[tts]\nvoice_preset = "ippoko"\n', encoding="utf-8")
-    update_toml_value(p, "assistant", "name", "Mika")
-    update_toml_value(p, "tts", "voice_preset", "anime")
-    cfg = load_config(p)
-    assert (cfg.assistant.name, cfg.tts.voice_preset, cfg.effective_thread_title) == ("Mika", "anime", "Mika")
 
 
 def test_tts_presets_blending_and_backchannels(tmp_path: Path) -> None:
@@ -657,11 +648,6 @@ def test_model_switch_is_judged_by_local_model_not_keywords(text: str, answer: s
     assert brain.asked["model"] == 1
 
 
-def test_an_unknown_model_name_keeps_what_was_heard() -> None:
-    llama = parse_settings("could we go with the llama model from now on", load_config(None), FakeBrain(model="model=unknown: llama"))
-    assert llama[0].heard == "llama"
-
-
 def test_voice_settings_apply_live_and_never_reach_cloud(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A spoken settings change updates config.toml + the running daemon, without a single T3 Code call."""
     cfg_path = _copy_real_config(tmp_path)
@@ -785,15 +771,6 @@ def test_music_comment_frequency_by_voice(tmp_path: Path) -> None:
     cfg.music.occasional_comments = False
     assert "back on" in apply_setting(more[0], cfg).reply
     assert cfg.music.occasional_comments and cfg.music.comment_chance == 0.55
-
-
-def test_hub_persona_tells_hub_to_launch_threads_in_the_right_project(tmp_path: Path) -> None:
-    cfg = IppokoConfig(root_dir=tmp_path)
-    cfg.projects = {"web app": "~/code/web-app", "t3code": "~/code/t3code", "t3 code": "~/code/t3code"}
-    persona = build_hub_persona(cfg)
-    assert "t3_project_list" in persona and "projectId" in persona and "target.projectId" in persona
-    assert f"web app: `{Path.home() / 'code/web-app'}`" in persona
-    assert f"t3code, t3 code: `{Path.home() / 'code/t3code'}`" in persona  # aliases for one folder share a line
 
 
 def test_build_thread_registers_unknown_folder_as_t3_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

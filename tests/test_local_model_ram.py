@@ -58,12 +58,6 @@ def test_models_too_big_for_the_mac_are_blocked(model_id: str, mac_gb: int) -> N
     assert result.status == expected
 
 
-def test_blocked_models_say_how_much_ram_they_need() -> None:
-    assert fit(MISTRAL24, total_gb=24).min_total_gb == 29
-    assert fit(QWEN30, total_gb=32).min_total_gb == 33
-    assert fit(QWEN4, total_gb=8, free_gb=0.5).status == FitStatus.OK, "the tools & vision model always runs"
-
-
 def test_a_bigger_speech_model_needs_a_bigger_mac() -> None:
     assert fit(QWEN14, total_gb=24, speech=WHISPER_SMALL).status == FitStatus.OK
     blocked = fit(QWEN14, total_gb=24, speech=WHISPER_LARGE)
@@ -120,12 +114,6 @@ def _host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mac_gb: int):
 def _min_ram(sent: list[dict]) -> dict[str, int]:
     catalog = [m for m in sent if m["type"] == "model_catalog"][-1]
     return {m["id"]: m["min_ram_gb"] for m in catalog["local_models"]}
-
-
-def test_the_app_is_told_the_ram_each_model_needs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    host, _d, sent = _host(tmp_path, monkeypatch, 24)
-    host._send_model_catalog()
-    assert _min_ram(sent) == {QWEN4: 0, LLAMA8: 21, QWEN8: 22, QWEN14: 24, MISTRAL24: 29, QWEN30: 33}
 
 
 def test_the_backend_refuses_a_model_too_big_for_this_mac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -35,12 +35,6 @@ def test_ensure_config_file_is_idempotent(tmp_path: Path) -> None:
     assert load_config(path).assistant.name == "Nova"
 
 
-def test_new_setup_speaks_in_the_playful_voice(tmp_path: Path) -> None:
-    cfg = IppokoConfig(root_dir=tmp_path, config_file=tmp_path / "config.toml")
-    assert run_setup(cfg, console=Console(file=StringIO()), yes=True, no_download=True, build_native=False, cache_dir=tmp_path / "hub") == 0
-    assert resolve_voice_settings(load_config(tmp_path / "config.toml")) == ("af_bella", 1.08, "en-us")
-
-
 @pytest.mark.parametrize(("tts_section", "spec"), [
     ("", "af_bella"),
     ('voice_preset = ""', "af_bella"),

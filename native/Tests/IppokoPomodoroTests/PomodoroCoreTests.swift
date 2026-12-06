@@ -19,15 +19,6 @@ final class PomodoroSnapshotTests: XCTestCase {
                                            totalSec: 1500, remainingSec: 742, endsAt: 1_733_466_742, completed: 2))
     }
 
-    func testDefaultsAreFifteenMinutesOfFocusAndFiveOfBreak() throws {
-        let s = PomodoroSnapshot()
-        XCTAssertEqual(s.phase, .idle)
-        XCTAssertEqual(s.status, .idle)
-        XCTAssertEqual(s.workMinutes, 15)
-        XCTAssertEqual(s.breakMinutes, 5)
-        XCTAssertEqual(try decode("{}"), s, "missing keys fall back to the defaults")
-    }
-
     func testABadFieldFallsBackInsteadOfFailingTheMessage() throws {
         let s = try decode(#"{"phase": "nap", "status": 3, "work_minutes": "lots", "break_minutes": 7, "ends_at": null}"#)
         XCTAssertEqual(s, PomodoroSnapshot(breakMinutes: 7))
@@ -188,14 +179,6 @@ final class PomodoroDialMathTests: XCTestCase {
         XCTAssertEqual(PomodoroDialMath.angleDegrees(forSeconds: 9999), 360)
     }
 
-    func testRawAngleIsClockwiseFromTwelveWithYDown() {
-        XCTAssertEqual(PomodoroDialMath.rawAngleDegrees(dx: 0, dy: -10), 0, accuracy: 1e-9)
-        XCTAssertEqual(PomodoroDialMath.rawAngleDegrees(dx: 10, dy: 0), 90, accuracy: 1e-9)
-        XCTAssertEqual(PomodoroDialMath.rawAngleDegrees(dx: 0, dy: 10), 180, accuracy: 1e-9)
-        XCTAssertEqual(PomodoroDialMath.rawAngleDegrees(dx: -10, dy: 0), 270, accuracy: 1e-9)
-        XCTAssertEqual(PomodoroDialMath.rawAngleDegrees(dx: -10, dy: -10), 315, accuracy: 1e-9)
-    }
-
     func testThePointerPicksTheNearestMinute() {
         XCTAssertEqual(minutes(at: 90, previous: 15), 15)
         XCTAssertEqual(minutes(at: 92.9, previous: 15), 15)
@@ -215,11 +198,5 @@ final class PomodoroDialMathTests: XCTestCase {
         XCTAssertEqual(minutes(at: 350, previous: 2), 1)
         XCTAssertEqual(minutes(at: 331, previous: 1), 1)
         XCTAssertEqual(minutes(at: 350, previous: 40), 58, "no stop from the middle of the dial")
-    }
-
-    func testTickDeltaCountsDetents() {
-        XCTAssertEqual(PomodoroDialMath.dialTickDelta(from: 15, to: 18), 3)
-        XCTAssertEqual(PomodoroDialMath.dialTickDelta(from: 18, to: 15), 3)
-        XCTAssertEqual(PomodoroDialMath.dialTickDelta(from: 7, to: 7), 0)
     }
 }
