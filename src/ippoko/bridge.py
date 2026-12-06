@@ -190,11 +190,17 @@ class NativeBridge:
             except OSError:
                 pass
 
-    def enqueue_pcm(self, samples: np.ndarray, sample_rate: int, *, speech: bool = True) -> str:
+    def enqueue_pcm(self, samples: np.ndarray, sample_rate: int, *, speech: bool = True, text: str = "", reply_id: str = "") -> str:
+        """Queue a clip; `text` is what it says as written, for the orb to show once it is heard, as part of reply `reply_id`."""
         pid = uuid.uuid4().hex
         audio = np.ascontiguousarray(samples, dtype="<f4").reshape(-1)
         b64 = base64.b64encode(audio.tobytes()).decode("ascii")
-        self.send({"type": "play_pcm", "id": pid, "sample_rate": int(sample_rate), "b64_f32": b64, "speech": speech})
+        payload = {"type": "play_pcm", "id": pid, "sample_rate": int(sample_rate), "b64_f32": b64, "speech": speech}
+        if text:
+            payload["text"] = text
+        if reply_id:
+            payload["reply_id"] = reply_id
+        self.send(payload)
         return pid
 
     def wait_done(self, pid: str, timeout: float, stop_event: threading.Event | None = None) -> bool:
@@ -214,13 +220,15 @@ class NativeBridge:
         self.play_clips([(samples, sample_rate)], blocking=blocking, stop_event=stop_event, speech=speech)
 
     def play_clips(
-        self, clips: Iterable[tuple[np.ndarray, int]], *, blocking: bool = True, stop_event: threading.Event | None = None, speech: bool = True
+        self, clips: Iterable[tuple[np.ndarray, int] | tuple[np.ndarray, int, str]], *, blocking: bool = True,
+        stop_event: threading.Event | None = None, speech: bool = True, reply_id: str = "",
     ) -> None:
+        """Play `(samples, rate)` or `(samples, rate, text)` clips in order; see `enqueue_pcm`."""
         last_id, ends_at = None, 0.0
-        for samples, rate in clips:
+        for samples, rate, *text in clips:
             if samples.size == 0:
                 continue
-            last_id = self.enqueue_pcm(samples, rate, speech=speech)
+            last_id = self.enqueue_pcm(samples, rate, speech=speech, text=text[0] if text else "", reply_id=reply_id)
             ends_at = max(ends_at, time.monotonic()) + samples.size / float(rate)  # playback pauses when a clip comes late
         if blocking and last_id is not None:
             self.wait_done(last_id, timeout=max(ends_at - time.monotonic(), 0.0) + 3.0, stop_event=stop_event)

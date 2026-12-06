@@ -93,7 +93,7 @@ def _speaking_daemon(d: IppokoDaemon, *, play_sec: float, mic: list[np.ndarray],
     d._prefix_overlapped_tts, d._on_spoken, d.config.conversation.barge_in = False, None, barge_in
     d.wake.speech_prob = lambda f: 0.9 if np.abs(f).mean() > 100 else 0.0
 
-    def speak(_text: str) -> None:
+    def speak(_text: str, **_kw: object) -> None:
         for chunk in mic:
             d._audio_queue.put(chunk)
             time.sleep(play_sec / max(1, len(mic)))

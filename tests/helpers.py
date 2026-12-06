@@ -142,6 +142,7 @@ def make_daemon(config: IppokoConfig | None = None, **attrs) -> IppokoDaemon:
     d._session_last_activity = time.monotonic()
     d._heard_user_voice = False
     d._turn_cancel = threading.Event()
+    d._text_queue, d._reply_seq, d._current_reply_id = queue.Queue(), 0, ""
     d._state, d._on_state, d._on_reply, d._on_transcript = DaemonState.IDLE, None, None, None
     d.bridge, d._input_name, d._output_idx, d._last_assistant_line = None, "Mic", None, ""
     d._listen_ctrl = ListenControl(listen_mode="conversation")

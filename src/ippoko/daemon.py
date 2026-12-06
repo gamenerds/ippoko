@@ -196,6 +196,8 @@ class IppokoDaemon:
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
         self._turn_end_request: str | None = None
         self._proactive_queue: queue.Queue[tuple[str, bool, str | None]] = queue.Queue()
+        self._text_queue: queue.Queue[str] = queue.Queue()
+        self._reply_seq, self._current_reply_id = 0, ""
         self._in_session = self._session_checkin_sent = False
         self._session_last_activity = 0.0
         self._turn_cancel = threading.Event()
@@ -236,6 +238,11 @@ class IppokoDaemon:
     @property
     def state(self) -> DaemonState:
         return self._state
+
+    @property
+    def current_reply_id(self) -> str:
+        """Names the reply being said, so the app can match what it shows to what it plays."""
+        return self._current_reply_id
 
     @property
     def listening_enabled(self) -> bool:
@@ -301,6 +308,18 @@ class IppokoDaemon:
         elif self._state in (DaemonState.TRANSCRIBING, DaemonState.THINKING) and not self._turn_cancel.is_set():
             self._turn_cancel.set()
             self._play(self.config.audio.cancel_sound)  # now: a model still reading its prompt takes a moment to stop
+
+    def submit_text(self, text: str) -> bool:
+        """A message typed in the app: answered like a spoken one, cutting short whatever is being said or heard."""
+        cleaned = text.strip()
+        if not cleaned:
+            return False
+        self._text_queue.put(cleaned)
+        if self._state == DaemonState.SPEAKING:
+            self.tts.stop()
+        elif self._state == DaemonState.RECORDING:
+            self._turn_end_request = "cancel"
+        return True
 
     def ptt_start(self) -> None:
         if not self._muted:
@@ -712,12 +731,19 @@ class IppokoDaemon:
         _safe_call(self._on_spoken, text)
 
     def _speak_with_optional_barge_in(
-        self, text: str, *, capture_reply: bool = True, stream: ReplyStream | None = None
+        self, text: str, *, capture_reply: bool = True, stream: ReplyStream | None = None, append_reply: bool = False
     ) -> np.ndarray | None:
-        """Say `text`, then the rest of `stream` as it is written. Silencing it also ends the writing."""
+        """
+        Say `text`, then the rest of `stream` as it is written. Silencing it also ends the writing.
+        `append_reply`: `text` is the end of the reply just said, not a new one.
+        """
         if not text:
             return None
-        self._note_spoken(text)
+        if not append_reply or not self._current_reply_id:
+            self._reply_seq += 1
+            self._current_reply_id = str(self._reply_seq)
+        reply_id = self._current_reply_id
+        self._note_spoken(f"{self._last_assistant_line} {text}" if append_reply else text)
         if capture_reply:
             queued = self._take_queued_speech()
         else:
@@ -737,9 +763,9 @@ class IppokoDaemon:
 
         def speak() -> None:
             if stream is None:
-                self.tts.speak(text)
+                self.tts.speak(text, reply_id=reply_id)
             else:
-                self.tts.speak(pieces(stream), on_stop=lambda: stream.stop(self._turn_cancel))
+                self.tts.speak(pieces(stream), on_stop=lambda: stream.stop(self._turn_cancel), reply_id=reply_id)
 
         self._set_state(DaemonState.SPEAKING, text[:80])
         if not capture_reply or not self._barge_in_enabled():
@@ -939,6 +965,8 @@ class IppokoDaemon:
                         pending = self._run_conversational_turn(
                             prefix_audio=prefix, play_ack=True, triggered_by_wake=True, push_to_talk=True
                         )
+                    elif not self._text_queue.empty():
+                        pending = self._run_text_turn(self._text_queue.get_nowait())  # what was heard before it is dropped
                     elif pending is not None:
                         pending = self._run_conversational_turn(prefix_audio=pending, play_ack=False, triggered_by_wake=False)
                     elif not self._proactive_queue.empty():
@@ -1091,6 +1119,29 @@ class IppokoDaemon:
                 self._set_idle_state()
                 return None
 
+    def _run_text_turn(self, text: str) -> np.ndarray | None:
+        """Answer a typed message, muted, with listening off or in standby too, then rest as before."""
+        with self._busy_lock:
+            was_in_session = self._in_session
+            self._turn_cancel.clear()
+            self._set_state(DaemonState.THINKING, "Thinking...")
+            with contextlib.suppress(Exception):
+                self.memory.mark_user_interaction()
+            try:
+                with cancellable(self._turn_cancel):
+                    check_cancelled()
+                    return self._respond(text, "typed", push_to_talk=True)
+            except TurnCancelled:
+                log.info("Thinking cancelled from the orb (typed %r).", text)
+                self._in_session = was_in_session
+                self._session_last_activity = time.monotonic()
+                self._reset_mic()
+                self._set_idle_state()
+                return None
+            finally:
+                if self._muted:
+                    self._in_session = False  # a muted mic opens no reply window
+
     def _heard(self, cleaned: str, reason: str, *, play_done: bool = True) -> None:
         if play_done:
             self._play(self.config.audio.done_sound)
@@ -1209,7 +1260,7 @@ class IppokoDaemon:
         )
         if stream is not None and stream.started:
             if barge is None and (unsaid := reply_text[len(stream.text) :].strip()):
-                barge = self._speak_with_optional_barge_in(unsaid, capture_reply=not standby)
+                barge = self._speak_with_optional_barge_in(unsaid, capture_reply=not standby, append_reply=True)
             self._last_assistant_line = reply_text
         elif reply_text:
             _safe_call(self._on_reply, reply_text, thread_id)

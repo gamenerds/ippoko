@@ -82,7 +82,9 @@ class NativeHost:
                                "assistant_name": cfg.assistant.name.strip() or "Dopa",
                                "personality": cfg.assistant.personality, "custom_persona": cfg.assistant.custom_persona,
                                "mode": cfg.conversation.mode, "voice": cfg.tts.voice_preset, "update": self.updater.status.to_dict(),
-                               "auto_update": cfg.updates.enabled}
+                               "auto_update": cfg.updates.enabled,
+                               "work_hours": {"enabled": bool(cfg.nudges.enabled and cfg.checkin.enabled),
+                                              "start": cfg.nudges.work_start, "end": cfg.nudges.work_end}}
         if d is None:
             return out
         out.update(listening=d.listening_enabled, muted=d.muted, pomodoro=d.pomodoro.snapshot().to_dict())
@@ -129,7 +131,8 @@ class NativeHost:
 
     def _on_spoken(self, text: str) -> None:
         emojis = extract_emojis(text)
-        self.bridge.send({"type": "spoke", "text": text, "emoji": emojis[0] if emojis else ""})
+        self.bridge.send({"type": "spoke", "text": text, "emoji": emojis[0] if emojis else "",
+                          "reply_id": getattr(self.daemon, "current_reply_id", "")})
 
     def _mic_health_check(self) -> None:
         if self._stop.wait(15.0):
@@ -308,6 +311,7 @@ class NativeHost:
         "interrupt": lambda h, d, m: d.interrupt(str(m.get("from") or "the app")),
         "set_listening": lambda h, d, m: d.set_listening(bool(m.get("enabled", True))),
         "ptt_start": lambda h, d, m: d.ptt_start(),
+        "send_text": lambda h, d, m: d.submit_text(str(m.get("text", ""))),
         "ptt_end": lambda h, d, m: d.ptt_end(),
         "cycle_mode": lambda h, d, m: d.set_mode(next_in(MODES, h.config.conversation.mode), source="app hotkey"),
         "set_name": _set_name,

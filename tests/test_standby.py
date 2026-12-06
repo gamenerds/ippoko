@@ -710,7 +710,7 @@ def test_standby_drops_thinking_time_and_tts_tail_audio(daemon_env) -> None:
 
     # Soft speech tail overlapping the end of TTS in standby -> never carried into an automatic next turn
     cfg.conversation.barge_in = "always"
-    d.tts.speak.side_effect = lambda _t: feed(d, 0.015, 6)
+    d.tts.speak.side_effect = lambda _t, **_kw: feed(d, 0.015, 6)
     assert d._speak_with_optional_barge_in("Just say my name if you need me!") is None
     assert d._prefix_overlapped_tts is False
 

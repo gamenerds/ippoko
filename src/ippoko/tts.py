@@ -109,17 +109,44 @@ def sanitize_for_speech(text: str) -> str:
     return s.strip()
 
 
-def split_sentences(text: str, pronounce: Callable[[str], str] | None = None) -> list[str]:
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+_DISPLAY_BREAK = re.compile(r"(?<=[.!?])\s+|\n\s*")
+
+
+def _spoken_sentences(text: str, pronounce: Callable[[str], str] | None) -> list[str]:
     cleaned = sanitize_for_speech(text)
     if cleaned and pronounce is not None:
         cleaned = pronounce(cleaned)
-    merged: list[str] = []
-    for part in filter(None, (p.strip() for p in re.split(r"(?<=[.!?])\s+", cleaned))):
-        if merged and len(merged[-1]) + len(part) < 120:
-            merged[-1] = f"{merged[-1]} {part}"
+    return [p for p in (p.strip() for p in _SENTENCE_BREAK.split(cleaned)) if p]
+
+
+def split_speech_chunks(text: str, pronounce: Callable[[str], str] | None = None) -> list[tuple[str, str]]:
+    """
+    The pieces to synthesize one at a time, as (display, spoken) pairs. `spoken` is what the voice reads; `display` is the
+    stretch of `text` it reads, as written, so the displays joined give back `text`. A sentence is shown together with the
+    next one when the text cannot be cut between them without changing how either is read.
+    """
+    text = text or ""
+    sentences = _spoken_sentences(text, pronounce)
+    ends: dict[int, int] = {}  # sentence index -> where its display ends in `text`
+    for m in _DISPLAY_BREAK.finditer(text):
+        said = _spoken_sentences(text[: m.end()], pronounce)
+        if 0 < len(said) < len(sentences) and said == sentences[: len(said)]:
+            ends[len(said) - 1] = m.end()  # the last such cut: emoji and links after a sentence stay with it
+    chunks: list[tuple[str, str]] = []
+    start = 0
+    for i, spoken in enumerate(sentences):
+        end = len(text) if i == len(sentences) - 1 else ends.get(i, start)
+        display, start = text[start:end], max(start, end)
+        if chunks and len(chunks[-1][1]) + len(spoken) < 120:
+            chunks[-1] = (chunks[-1][0] + display, f"{chunks[-1][1]} {spoken}")
         else:
-            merged.append(part)
-    return merged
+            chunks.append((display, spoken))
+    return chunks
+
+
+def split_sentences(text: str, pronounce: Callable[[str], str] | None = None) -> list[str]:
+    return [spoken for _, spoken in split_speech_chunks(text, pronounce)]
 
 
 def resolve_voice_settings(config: IppokoConfig) -> tuple[str, float, str]:
@@ -301,28 +328,38 @@ class SpeechSynthesizer:
             with suppress(Exception):
                 proc.terminate()
 
-    def speak(self, text: str | Iterable[str], *, on_stop: Callable[[], None] | None = None) -> None:
+    def speak(self, text: str | Iterable[str], *, on_stop: Callable[[], None] | None = None, reply_id: str = "") -> None:
         """
         Say `text`, or the pieces of a text still being written: each piece is said as it comes, "" means "wait".
         `stop()` calls `on_stop` at once, while `speak` may first have to finish the sentence it is synthesizing.
+        With the app attached, each stretch of `text` is sent to it, tagged `reply_id`, as it becomes audible.
         """
-        sentences: Iterable[str] = split_sentences(text, self._pronounce) if isinstance(text, str) else self._sentences(text)
-        if not sentences:
+        chunks: Iterable[tuple[str, str]] = split_speech_chunks(text, self._pronounce) if isinstance(text, str) else self._chunks(text)
+        if not chunks:
             return
         with self._lock:
             self._stop_event.clear()
             self._on_stop = on_stop
             if self.ensure_kokoro_loaded(auto_download=True):
-                self._speak_kokoro(sentences)
+                self._speak_kokoro(chunks, reply_id)
                 return
-            for line in [" ".join(sentences)] if isinstance(text, str) else sentences:
-                self._speak_macos_say(plain_text(line))
+            if isinstance(text, str):
+                displays, spokens = zip(*chunks)
+                chunks = [("".join(displays), " ".join(spokens))]
+            for display, spoken in chunks:
+                bridge = get_active_bridge()
+                if bridge is not None and not self._stop_event.is_set():
+                    bridge.send({"type": "audible_chunk", "reply_id": reply_id, "text": display})
+                self._speak_macos_say(plain_text(spoken))
 
-    def _sentences(self, pieces: Iterable[str]) -> Iterator[str]:
+    def _chunks(self, pieces: Iterable[str]) -> Iterator[tuple[str, str]]:
+        unsaid = ""  # pieces with nothing to say, such as a lone emoji, are shown with the next piece
         for piece in pieces:
             if self._stop_event.is_set():
                 return
-            yield from split_sentences(piece.strip(), self._pronounce)
+            chunks = split_speech_chunks(unsaid + piece, self._pronounce)
+            unsaid = "" if chunks else unsaid + piece
+            yield from chunks
 
     def _pronounce(self, text: str) -> str:
         try:
@@ -352,18 +389,19 @@ class SpeechSynthesizer:
         return self._prepare_audio(samples, int(sr), target_sr=target_sr or int(sr), tail_sec=0.08)
 
     def _clips(
-        self, sentences: Iterable[str], voice: tuple[Any, float, str], target_sr: int | None, on_error: Callable[[Exception, str], None]
-    ) -> Iterator[tuple[np.ndarray, int]]:
-        made: queue.SimpleQueue[tuple[str, tuple[np.ndarray, int] | Exception | None] | None] = queue.SimpleQueue()
+        self, chunks: Iterable[tuple[str, str]], voice: tuple[Any, float, str], target_sr: int | None,
+        on_error: Callable[[Exception, str], None],
+    ) -> Iterator[tuple[np.ndarray, int, str]]:
+        made: queue.SimpleQueue[tuple[str, str, tuple[np.ndarray, int] | Exception | None] | None] = queue.SimpleQueue()
 
         def synth_ahead() -> None:
             try:
-                for sentence in sentences:
+                for display, spoken in chunks:
                     try:
-                        clip = self._synth(sentence, voice, target_sr)
+                        clip = self._synth(spoken, voice, target_sr)
                     except Exception as exc:
                         clip = exc
-                    made.put((sentence, clip))
+                    made.put((display, spoken, clip))
                     if clip is None:
                         return
             finally:
@@ -371,14 +409,14 @@ class SpeechSynthesizer:
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             job = pool.submit(synth_ahead)
-            for sentence, clip in iter(made.get, None):
+            for display, spoken, clip in iter(made.get, None):
                 if isinstance(clip, Exception):
-                    on_error(clip, sentence)
+                    on_error(clip, spoken)
                 elif clip is not None:
-                    yield clip
+                    yield (*clip, display)
             job.result()
 
-    def _speak_kokoro(self, sentences: Iterable[str]) -> None:
+    def _speak_kokoro(self, chunks: Iterable[tuple[str, str]], reply_id: str) -> None:
         spec, speed, lang = resolve_voice_settings(self.config)
         voice = (self._resolve_kokoro_voice_param(spec), speed, lang)
         bridge = get_active_bridge()
@@ -386,7 +424,7 @@ class SpeechSynthesizer:
             def skip(exc: Exception, sentence: str) -> None:
                 log.warning("Kokoro synthesis failed (%s) for %r; skipping sentence.", exc, sentence[:40])
 
-            bridge.play_clips(self._clips(sentences, voice, None, skip), stop_event=self._stop_event)
+            bridge.play_clips(self._clips(chunks, voice, None, skip), stop_event=self._stop_event, reply_id=reply_id)
             return
 
         def say_instead(exc: Exception, sentence: str) -> None:
@@ -395,17 +433,17 @@ class SpeechSynthesizer:
 
         out_sr = self._resolve_output_samplerate(24000)
         taken: list[str] = []
-        noted = (taken.append(s) or s for s in sentences)
+        noted = (taken.append(spoken) or (display, spoken) for display, spoken in chunks)
         try:
             with self._output_stream(out_sr) as stream, closing(self._clips(noted, voice, out_sr, say_instead)) as clips:
-                for audio, _ in clips:
+                for audio, _, _ in clips:
                     self._write(stream, audio)
                 if self._stop_event.is_set():
                     with suppress(Exception):
                         stream.abort()
         except Exception as exc:
             log.warning("Kokoro playback failed (%s); falling back to macOS say.", exc)
-            self._speak_macos_say(plain_text(" ".join([*taken, *noted])))
+            self._speak_macos_say(plain_text(" ".join([*taken, *(spoken for _, spoken in noted)])))
 
     def _speak_macos_say(self, text: str) -> None:
         if self._stop_event.is_set():
