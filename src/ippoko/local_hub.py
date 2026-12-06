@@ -927,6 +927,8 @@ class LocalVoiceHub:
 
     def invalidate_warm_cache(self) -> None:
         self._warm_hash = ""
+        if (clear := getattr(self.brain, "clear_prompt_cache", None)) is not None:  # free the stale prompt's KV cache now
+            clear()
 
     def prewarm(self, *, now: datetime | None = None) -> bool:
         """Load the current system prompt into the hub's KV cache; False when it is already there (or loading)."""

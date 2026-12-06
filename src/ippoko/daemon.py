@@ -39,6 +39,7 @@ from ippoko.file_watch import FileWatcher
 from ippoko.local_llm import LocalBrain, is_local_model_cached
 from ippoko.memory import MemoryStore
 from ippoko.models import (
+    UTILITY_MODEL,
     LocalModelChoice,
     SpeechModelChoice,
     current_local_model,
@@ -148,6 +149,7 @@ class DaemonState(str, Enum):
 
 _BOOTING = frozenset({DaemonState.STARTING, DaemonState.DOWNLOADING})
 _RESTING = frozenset({DaemonState.IDLE, DaemonState.SESSION, DaemonState.LISTENING_OFF, *_BOOTING})
+_LOCAL_MODEL_FALLBACK = "local model failed to load"  # the source of the setting change that puts back the running model
 
 
 class IppokoDaemon:
@@ -438,7 +440,8 @@ class IppokoDaemon:
 
         return report
 
-    def _reload_local_brain(self) -> None:
+    def _reload_local_brain(self, previous: str = "") -> None:
+        """Load the configured chat model; when it fails, Settings go back to the model that really answers."""
         choice = current_local_model(self.config)
         self.t3.reset_thread()
         report_phase = self._local_model_phase(choice)
@@ -450,9 +453,12 @@ class IppokoDaemon:
                 log.info("Local model switched to %s", choice.label)
                 self.t3.prewarm_local_hub(background=True)
             elif self.config.local_llm.enabled:
+                running = UTILITY_MODEL if self.local_brain._loaded else previous
+                if running and running != choice.id:
+                    set_setting(self.config, "local_llm", "model", running, source=_LOCAL_MODEL_FALLBACK)
                 send_macos_notification(
                     f"{self.assistant_name} — Local Model Error",
-                    f"Couldn't load {choice.label}. See logs/llama-server.log or ippoko.log.",
+                    f"Couldn't load {choice.label}. See logs/ippoko.log.",
                 )
             if self._state in _BOOTING:
                 self._set_idle_state()
@@ -496,8 +502,8 @@ class IppokoDaemon:
                 self.wake = self._wake_detector(self.config.assistant.name)
                 if self._state in _RESTING - _BOOTING:
                     self._set_idle_state()
-            elif (section, key) == ("local_llm", "model"):
-                self._reload_local_brain()
+            elif (section, key) == ("local_llm", "model") and source != _LOCAL_MODEL_FALLBACK:
+                self._reload_local_brain(previous=str(old))
             elif (section, key) == ("stt", "model"):
                 threading.Thread(target=self.whisper.warmup, name="whisper-warmup", daemon=True).start()
             elif (section, key) in (("assistant", "personality"), ("assistant", "custom_persona")):
@@ -579,6 +585,12 @@ class IppokoDaemon:
             "ambient_rms": round(tracker.floor, 4) if tracker is not None else 0.0,
         })
         return HybridWakeDetector(self.config.wake, self.whisper, assistant_name=name, wake_log=wake_log, noise_floor=tracker)
+
+    def confirm_awake(self) -> None:
+        """The user says they are up: the wake-up alarm stops talking and gives back their volume."""
+        self.memory.confirm_awake()
+        self.tts.stop()
+        self._restore_wake_volume()
 
     def _restore_wake_volume(self) -> None:
         try:

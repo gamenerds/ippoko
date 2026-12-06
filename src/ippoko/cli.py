@@ -7,7 +7,7 @@ import plistlib
 import signal
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -17,7 +17,7 @@ from rich.table import Table
 
 from ippoko import CODE_ROOT
 from ippoko.audio import list_devices, select_input_device
-from ippoko.config import IppokoConfig, ensure_config_file, ensure_macos, hide_name, load_config, update_toml_value
+from ippoko.config import IppokoConfig, ensure_config_file, ensure_macos, fmt_clock, hide_name, load_config, update_toml_value
 from ippoko.daemon import DaemonState, IppokoDaemon
 from ippoko.local_llm import LocalBrain
 from ippoko.memory import MemoryStore
@@ -288,7 +288,7 @@ def _cmd_route(config: IppokoConfig, args: argparse.Namespace) -> int | None:
         changes = [("Setting", f"{c.setting} = {c.value or f'(unknown: {c.heard})'} (via {c.source})") for c in commands]
         _panel(_kv(("Input", text), *changes), "Local Settings Change Dry-Run (0 tokens)", "cyan")
         return
-    d = route_utterance(text, config, MemoryStore(config), ThreadRegistry(config), local_brain=brain)
+    d = route_utterance(text, config, MemoryStore(config), ThreadRegistry(config), local_brain=brain, dry_run=True)
     rows = [
         ("Input", text), ("Tier", f"{d.tier.upper()} (thought_level={d.thought_level})"), ("Action", f"{d.action} (async={d.async_run})"),
         ("Reason", d.reason), ("Project", f"{d.project.name} ({d.project.path})" if d.project else "(none)"),
@@ -486,7 +486,9 @@ def _cmd_awake(config: IppokoConfig, args: argparse.Namespace) -> int | None:
         console.print("[yellow]Reset today's wake confirmation. Morning pestering re-armed.[/yellow]")
     else:
         memory.confirm_awake()
-        console.print("[green]Confirmed awake for today! Morning pestering paused until tomorrow 7:00 AM.[/green]")
+        pester = config.morning_pester
+        start = fmt_clock(time(pester.start_hour, pester.start_minute))
+        console.print(f"[green]Confirmed awake for today! Morning pestering paused until tomorrow {start}.[/green]")
 
 
 def _scheduler(config: IppokoConfig, title: str, style: str, silent: bool, *, after: Callable[[], None] | None = None) -> ProactiveScheduler:

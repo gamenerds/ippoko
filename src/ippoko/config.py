@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import threading
 import tomllib
 from collections.abc import Callable, Iterable
@@ -158,10 +159,17 @@ def ensure_macos() -> None:
 
 
 def write_atomic(path: Path, text: str) -> None:
+    """Replace `path` with `text` in one step; each writer gets its own temp file, so concurrent writers never mix."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as tmp:
+        tmp.write(text)
+    try:
+        os.replace(tmp.name, path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
 
 
 def write_json_atomic(path: Path, data: Any) -> None:
@@ -225,16 +233,17 @@ def update_toml_value(config_path: Path, section: str, key: str, value: str | bo
     else:
         literal = json.dumps(value, ensure_ascii=False)  # a JSON string is also a TOML one, with newlines escaped
     line = f"{key} = {literal}"
-    m_sec = re.search(rf"(?m)^\[{re.escape(section)}\]\s*$", text)
+    m_sec = re.search(rf"(?m)^\[{re.escape(section)}\][ \t]*(?:#.*)?$", text)
     if not m_sec:
         sep = "\n" if text.endswith("\n") or not text else "\n\n"
         write_atomic(config_path, f"{text}{sep}[{section}]\n{line}\n")
         return
     start = m_sec.end()
-    nxt = re.search(r"(?m)^\[[^\]]+\]\s*$", text[start:])
+    nxt = re.search(r"(?m)^\[[^\]]+\][ \t]*(?:#.*)?$", text[start:])
     end = start + nxt.start() if nxt else len(text)
     block = text[start:end]
-    pat = re.compile(rf"(?m)^{re.escape(key)}\s*=\s*.*$")
+    # A multi-line array (`key = [` ... `]`) is replaced whole, through its closing bracket
+    pat = re.compile(rf"(?m)^{re.escape(key)}[ \t]*=[ \t]*(?:\[[^\]\n]*(?:#[^\n]*)?\n(?:[^\n]*\n)*?[ \t]*\][^\n]*|[^\n]*)$")
     block = pat.sub(lambda _: line, block, count=1) if pat.search(block) else f"\n{line}{block}"
     write_atomic(config_path, text[:start] + block + text[end:])
 

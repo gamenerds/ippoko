@@ -128,12 +128,25 @@ def _back_to_hub_matches(text: str, assistant_name: str) -> bool:
     ))
 
 
-def _local_reply(msg: str, config: IppokoConfig, memory: MemoryStore, registry: ThreadRegistry, now: datetime) -> RouteDecision | None:
+def _goal_items(goals_md: str) -> list[str]:
+    """The open goals: list items that are not ticked off, empty, or the template's "(Why these goals...)" hints."""
+    items = []
+    for line in goals_md.splitlines():
+        m = re.match(r"^\s*-\s+(?:\[(.)\]\s*)?(.*)$", line)
+        if m and m.group(1) not in ("x", "X") and (item := m.group(2).strip()) and not item.startswith("("):
+            items.append(item)
+    return items
+
+
+def _local_reply(
+    msg: str, config: IppokoConfig, memory: MemoryStore, registry: ThreadRegistry, now: datetime, *, dry_run: bool = False,
+) -> RouteDecision | None:
     def local(reason: str, reply: str, target: TrackedThread | None = None) -> RouteDecision:
         return RouteDecision("local", "local_reply", f"{reason} (0 tokens)", msg, target_thread=target, local_reply=reply)
 
-    intent = memory.detect_snooze_intent(msg, now=now)
-    if intent and intent.startswith("snoozed:") and len(msg.split()) <= 10:
+    short = len(msg.split()) <= 10  # a longer message goes to the hub, and the daemon saves its snooze then
+    intent = memory.detect_snooze_intent(msg, now=now, persist=short and not dry_run)
+    if intent and intent.startswith("snoozed:") and short:
         mins = intent.split(":", 1)[1]
         return local(f"snooze {mins}m", f"Alright, {mins} minutes. Don't get too comfy, I'll be right back.")
     if _TIME_RE.match(msg):
@@ -145,22 +158,24 @@ def _local_reply(msg: str, config: IppokoConfig, memory: MemoryStore, registry: 
         return local("local token telemetry", f"Today I've handled {st.local_turns} requests locally for zero tokens, "
                      f"{st.low_turns} on low reasoning for chat, and {st.high_turns} on high reasoning for builds.")
     if _back_to_hub_matches(msg, config.assistant.name.strip() or "Dopa"):
-        registry.set_focus(None, now=now)
+        if not dry_run:
+            registry.set_focus(None, now=now)
         return local("focus returned to voice hub", "Back on the main voice hub. What's up?")
     if m := _SWITCH_FOCUS_RE.match(msg):
         query = m.group(1).strip()
         if found := registry.find_thread_by_query(query):
-            registry.set_focus(found.thread_id, now=now)
+            if not dry_run:
+                registry.set_focus(found.thread_id, now=now)
             return local(f"focused thread {found.thread_id}", f"Switched focus to {found.title} in {found.project_name} "
                          f"({found.thought_level} reasoning). Anything you say next goes straight there.", found)
         return local("focus target not found", f"I couldn't find a tracked thread matching {query}. Say 'thread status' to hear what's active.")
     if _READ_GOALS_RE.match(msg):
-        items = [re.sub(r"^-\s*(?:\[\s*\]\s*)?", "", ln.strip()) for ln in memory.read_goals().splitlines()
-                 if ln.strip().startswith("- ") and "(Tell " not in ln]
+        items = _goal_items(memory.read_goals())
         return local("local goals readout", "Here's what's on your goals list: " + "; ".join(items[:5]) + "." if items
                      else "Your goals list is still empty. Tell me what you want to work toward and I'll save it.")
     if _READ_SCHEDULE_RE.match(msg):
-        blocks = memory.read_schedule().get("blocks") or []
+        schedule = memory.read_schedule()
+        blocks = (schedule.get("blocks") or []) if schedule.get("date") == now.date().isoformat() else []
         return local("local schedule readout", "Today's schedule: " + ", then ".join(f"{b.get('time', '')} {b.get('title', '')}" for b in blocks[:6]) + "."
                      if blocks else "You don't have any blocks scheduled yet today. Want me to help you map one out?")
     return None
@@ -183,7 +198,9 @@ def route_utterance(
     force_project: str | None = None,
     local_brain: LocalBrain | None = None,
     last_assistant_line: str = "",
+    dry_run: bool = False,
 ) -> RouteDecision:
+    """Where `text` goes. With `dry_run`, nothing is saved: no snooze, no focus change."""
     now = now or datetime.now()
     msg = text.strip()
     scratch_pm = ProjectMatch("No project", config.t3.resolved_project, True)
@@ -193,14 +210,15 @@ def route_utterance(
             force_project, force_project, force_project == config.t3.resolved_project)
 
     if config.routing.enable_local_fast_path and not force_tier:
-        if decision := _local_reply(msg, config, memory, registry, now):
+        if decision := _local_reply(msg, config, memory, registry, now, dry_run=dry_run):
             return decision
 
     if m := _REPLY_TO_WORKER_RE.match(msg):
         body = m.group(2).strip()
         target = registry.find_thread_by_query(m.group(1)) or registry.most_recent_worker()
         if target and body:
-            registry.set_focus(target.thread_id, now=now)
+            if not dry_run:
+                registry.set_focus(target.thread_id, now=now)
             return _reply_to(target, body, f"explicit follow-up to {target.title}", config)
 
     override_tier, cleaned = force_tier, msg

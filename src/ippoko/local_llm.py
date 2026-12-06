@@ -21,6 +21,7 @@ from ippoko.stt import has_resume_listening_evidence
 log = logging.getLogger("ippoko.local_llm")
 
 HUB_SLOT, CLASSIFIER_SLOT = 0, 1
+MAX_PROMPT_STATES = 16  # cached system prompts per model; each holds a KV cache in GPU memory
 
 
 @dataclass
@@ -301,6 +302,7 @@ class LocalBrain:
         self._load_failed = False
         self.downloading = ""  # the repo being downloaded right now
         self._prompt_states: dict[str, object] = {}
+        self._hub_cache_key: str | None = None  # the one chat system prompt worth keeping cached
         self._util_model = None
         self._util_processor = None
         self._util_tokenizer = None
@@ -425,6 +427,7 @@ class LocalBrain:
             return
         self._model = self._processor = self._tokenizer = None
         self._prompt_states.clear()
+        self._hub_cache_key = None
         self._free_mlx_memory()
 
     def _close_utility_unlocked(self) -> None:
@@ -440,6 +443,29 @@ class LocalBrain:
 
         gc.collect()
         mx.clear_cache()
+
+    def clear_prompt_cache(self) -> None:
+        """Drop the cached system prompts, e.g. after the assistant's name, persona or projects changed."""
+        with self._lock:
+            if not self._prompt_states:
+                return
+            self._prompt_states.clear()
+            self._hub_cache_key = None
+            self._free_mlx_memory()
+
+    def _prompt_cache_state(self, states: dict[str, object], cache_key: str, slot: int | None) -> object:
+        """The KV cache for `cache_key`, most recently used last; the hub keeps only its newest system prompt."""
+        from mlx_vlm.generate.common import PromptCacheState
+
+        if slot == HUB_SLOT and states is self._prompt_states and cache_key != self._hub_cache_key:
+            if self._hub_cache_key is not None:
+                states.pop(self._hub_cache_key, None)
+            self._hub_cache_key = cache_key
+        state = states.pop(cache_key, None) or PromptCacheState()
+        states[cache_key] = state
+        while len(states) > MAX_PROMPT_STATES:
+            states.pop(next(iter(states)))
+        return state
 
     def close(self) -> None:
         with self._lock:
@@ -500,7 +526,6 @@ class LocalBrain:
                 on_text=on_text,
             )
         from mlx_vlm import generate
-        from mlx_vlm.generate.common import PromptCacheState
 
         if self._util_model is not None and (slot == CLASSIFIER_SLOT or self._model is None):
             model, processor, tokenizer = self._util_model, self._util_processor, self._util_tokenizer
@@ -514,7 +539,7 @@ class LocalBrain:
             prompt += "{"
         kwargs: dict[str, Any] = {}
         if cache_key and not images:
-            kwargs["prompt_cache_state"] = prompt_states.setdefault(cache_key, PromptCacheState())
+            kwargs["prompt_cache_state"] = self._prompt_cache_state(prompt_states, cache_key, slot)
         if images:
             kwargs["image"] = images
         if repetition_penalty is not None:

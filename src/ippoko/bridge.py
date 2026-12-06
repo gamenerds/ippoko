@@ -59,6 +59,7 @@ class NativeBridge:
         self._closed = threading.Event()
         self._link_up = threading.Event()
         self._done_cv = threading.Condition()
+        self._tracked_ids: set[str] = set()  # clips someone will wait for; only their `playback_done` is kept
         self._done_ids: set[str] = set()
         self._route_changes = 0
         self.aec_active, self.mic_name, self.output_name = False, "", ""
@@ -162,9 +163,11 @@ class NativeBridge:
     def _handle(self, msg: dict[str, Any]) -> None:
         kind = msg.get("type")
         if kind == "playback_done":
+            pid = str(msg.get("id", ""))
             with self._done_cv:
-                self._done_ids.add(str(msg.get("id", "")))
-                self._done_cv.notify_all()
+                if pid in self._tracked_ids:
+                    self._done_ids.add(pid)
+                    self._done_cv.notify_all()
             return
         if kind == "aec_status":
             self.aec_active = bool(msg.get("enabled"))
@@ -195,9 +198,17 @@ class NativeBridge:
             except OSError:
                 pass
 
-    def enqueue_pcm(self, samples: np.ndarray, sample_rate: int, *, speech: bool = True, text: str = "", reply_id: str = "") -> str:
-        """Queue a clip; `text` is what it says as written, for the orb to show once it is heard, as part of reply `reply_id`."""
+    def enqueue_pcm(
+        self, samples: np.ndarray, sample_rate: int, *, speech: bool = True, text: str = "", reply_id: str = "", track: bool = True,
+    ) -> str:
+        """
+        Queue a clip; `text` is what it says as written, for the orb to show once it is heard, as part of reply `reply_id`.
+        With `track`, its `playback_done` is kept until `wait_done` collects it, so the caller must wait or `forget` it.
+        """
         pid = uuid.uuid4().hex
+        if track:
+            with self._done_cv:
+                self._tracked_ids.add(pid)
         audio = np.ascontiguousarray(samples, dtype="<f4").reshape(-1)
         b64 = base64.b64encode(audio.tobytes()).decode("ascii")
         payload = {"type": "play_pcm", "id": pid, "sample_rate": int(sample_rate), "b64_f32": b64, "speech": speech}
@@ -213,16 +224,29 @@ class NativeBridge:
     ) -> bool:
         deadline = time.monotonic() + timeout
         with self._done_cv:
-            if route_changes_at_start is None:
-                route_changes_at_start = self._route_changes
-            while pid not in self._done_ids:
-                recovery_slack = min(18.0, 6.0 * (self._route_changes - route_changes_at_start))
-                remaining = deadline + recovery_slack - time.monotonic()
-                if not self.connected or (stop_event is not None and stop_event.is_set()) or remaining <= 0:
-                    return False
-                self._done_cv.wait(timeout=min(remaining, 0.05))
-            self._done_ids.discard(pid)
-            return True
+            self._tracked_ids.add(pid)
+            try:
+                if route_changes_at_start is None:
+                    route_changes_at_start = self._route_changes
+                while pid not in self._done_ids:
+                    recovery_slack = min(18.0, 6.0 * (self._route_changes - route_changes_at_start))
+                    remaining = deadline + recovery_slack - time.monotonic()
+                    if not self.connected or (stop_event is not None and stop_event.is_set()) or remaining <= 0:
+                        return False
+                    self._done_cv.wait(timeout=min(remaining, 0.05))
+                return True
+            finally:
+                self._forget_unlocked(pid)
+
+    def forget(self, pids: Iterable[str]) -> None:
+        """Stop keeping the `playback_done` of tracked clips nobody will wait for."""
+        with self._done_cv:
+            for pid in pids:
+                self._forget_unlocked(pid)
+
+    def _forget_unlocked(self, pid: str) -> None:
+        self._tracked_ids.discard(pid)
+        self._done_ids.discard(pid)
 
     def play(
         self, samples: np.ndarray, sample_rate: int, *, blocking: bool = True, stop_event: threading.Event | None = None, speech: bool = True
@@ -234,23 +258,29 @@ class NativeBridge:
         stop_event: threading.Event | None = None, speech: bool = True, reply_id: str = "",
     ) -> None:
         """Play `(samples, rate)` or `(samples, rate, text)` clips in order; see `enqueue_pcm`."""
-        last_id, ends_at = None, 0.0
+        last_id, ends_at, batch_ids = None, 0.0, []
         with self._done_cv:
             route_changes_at_start = self._route_changes
-        for samples, rate, *text in clips:
-            if samples.size == 0:
-                continue
-            last_id = self.enqueue_pcm(samples, rate, speech=speech, text=text[0] if text else "", reply_id=reply_id)
-            ends_at = max(ends_at, time.monotonic()) + samples.size / float(rate)  # playback pauses when a clip comes late
-        if blocking and last_id is not None:
-            completed = self.wait_done(
-                last_id,
-                timeout=max(ends_at - time.monotonic(), 0.0) + 3.0,
-                stop_event=stop_event,
-                route_changes_at_start=route_changes_at_start,
-            )
-            if not completed and self.connected and (stop_event is None or not stop_event.is_set()):
-                self.stop_playback()
+        try:
+            for samples, rate, *text in clips:
+                if samples.size == 0:
+                    continue
+                last_id = self.enqueue_pcm(
+                    samples, rate, speech=speech, text=text[0] if text else "", reply_id=reply_id, track=blocking
+                )
+                batch_ids.append(last_id)
+                ends_at = max(ends_at, time.monotonic()) + samples.size / float(rate)  # playback pauses when a clip comes late
+            if blocking and last_id is not None:
+                completed = self.wait_done(
+                    last_id,
+                    timeout=max(ends_at - time.monotonic(), 0.0) + 3.0,
+                    stop_event=stop_event,
+                    route_changes_at_start=route_changes_at_start,
+                )
+                if not completed and self.connected and (stop_event is None or not stop_event.is_set()):
+                    self.stop_playback()
+        finally:
+            self.forget(batch_ids)
 
     def stop_playback(self) -> None:
         self.send({"type": "stop_playback"})

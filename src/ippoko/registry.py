@@ -1,11 +1,27 @@
 from __future__ import annotations
 
+import functools
 import re
+import threading
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
-from ippoko.config import IppokoConfig, parse_iso, read_json, stamp, write_json_atomic
+from ippoko.config import IppokoConfig, parse_iso, read_json, stamp, write_atomic, write_json_atomic
+
+T = TypeVar("T")
+# One per process: every registry reads, changes and writes back the same threads.json, usage.json and context.md
+_LOCK = threading.RLock()
+
+
+def _locked(method: Callable[..., T]) -> Callable[..., T]:
+    @functools.wraps(method)
+    def run(*args: Any, **kwargs: Any) -> T:
+        with _LOCK:
+            return method(*args, **kwargs)
+
+    return run
 
 _ACTIVE = ("running", "starting", "queued", "preparing")
 _RECENT_ALIASES = ("last", "latest", "recent", "that", "build", "last build", "that thread", "build thread")
@@ -83,6 +99,7 @@ class ThreadRegistry:
     def _dict_to_thread(raw: dict[str, Any]) -> TrackedThread:
         return TrackedThread(**_known(TrackedThread, raw))
 
+    @_locked
     def register_thread(self, thread: TrackedThread, *, set_hub: bool = False, set_focus: bool = False) -> None:
         now_iso = stamp()
         thread.created_at = thread.created_at or now_iso
@@ -100,6 +117,7 @@ class ThreadRegistry:
         raw = self._load_data().threads.get(thread_id)
         return self._dict_to_thread(raw) if raw else None
 
+    @_locked
     def update_thread(self, thread_id: str, **updates: Any) -> TrackedThread | None:
         data = self._load_data()
         raw = data.threads.get(thread_id)
@@ -109,6 +127,7 @@ class ThreadRegistry:
         self._save_data(data)
         return self._dict_to_thread(raw)
 
+    @_locked
     def increment_turn(self, thread_id: str, *, summary: str | None = None, status: str | None = None) -> TrackedThread | None:
         t = self.get_thread(thread_id)
         if not t:
@@ -124,6 +143,7 @@ class ThreadRegistry:
         hub_id = self._load_data().hub_thread_id
         return self.get_thread(hub_id) if hub_id else None
 
+    @_locked
     def clear_hub_thread(self) -> None:
         data = self._load_data()
         data.hub_thread_id = None
@@ -145,6 +165,7 @@ class ThreadRegistry:
         data.focus_thread_id = data.focus_updated_at = None
         self._save_data(data)
 
+    @_locked
     def get_focus(self, now: datetime | None = None) -> TrackedThread | None:
         data = self._load_data()
         if not data.focus_thread_id or data.focus_thread_id == data.hub_thread_id:
@@ -156,6 +177,7 @@ class ThreadRegistry:
             return None
         return self.get_thread(data.focus_thread_id)
 
+    @_locked
     def set_focus(self, thread_id: str | None, now: datetime | None = None) -> TrackedThread | None:
         data = self._load_data()
         if thread_id in (None, "hub", data.hub_thread_id):
@@ -167,6 +189,7 @@ class ThreadRegistry:
         self._save_data(data)
         return self._dict_to_thread(data.threads[thread_id])
 
+    @_locked
     def touch_focus(self, now: datetime | None = None) -> None:
         data = self._load_data()
         if data.focus_thread_id:
@@ -203,12 +226,13 @@ class ThreadRegistry:
         except Exception:
             return ""
 
+    @_locked
     def append_context_note(self, note: str, now: datetime | None = None) -> None:
         lines = [ln for ln in self.read_rolling_context().splitlines() if ln.strip()]
         header = [ln for ln in lines if not ln.startswith("- [")][:3]
         bullets = [ln for ln in lines if ln.startswith("- [")][-23:]
         bullets.append(f"- [{(now or datetime.now()).strftime('%Y-%m-%d %H:%M')}] {note.strip()}")
-        self.config.context_path.write_text("\n".join(header) + "\n\n" + "\n".join(bullets) + "\n", encoding="utf-8")
+        write_atomic(self.config.context_path, "\n".join(header) + "\n\n" + "\n".join(bullets) + "\n")
 
     def format_threads_brief(self, limit: int = 5) -> str:
         workers = self.list_threads(include_hub=False, limit=limit)
@@ -248,6 +272,7 @@ class ThreadRegistry:
             stats = UsageStats(date=today, **totals)
         return stats
 
+    @_locked
     def record_usage(self, kind: str, now: datetime | None = None) -> UsageStats:
         stats = self.load_usage(now)
         for name in _USAGE_COUNTERS.get(kind, ()):

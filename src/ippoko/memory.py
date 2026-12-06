@@ -62,6 +62,8 @@ SNOOZE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _SNOOZE_CONTEXT = ("not up", "snooze", "more min", "give me")
+# "give me 5 minutes to explain this bug" asks for time to do something, not for more sleep
+_MINUTES_TO_DO_RE = re.compile(r"\bmin(?:ute)?s?\s+to\s+(?!(?:sleep|wake|rest|snooze|get\s+up)\b)\w", re.IGNORECASE)
 
 _DEFAULT_GOALS = (
     "# My Goals\n\n## Long-Term / North Star\n-\n\n"
@@ -141,15 +143,21 @@ class MemoryStore:
                 state.awake_confirmed_date = None
         return was_set
 
-    def detect_snooze_intent(self, transcript: str, now: datetime | None = None) -> str | None:
+    def detect_snooze_intent(self, transcript: str, now: datetime | None = None, *, persist: bool = True) -> str | None:
+        """`snoozed:<minutes>` when the user asks the wake-up alarm for more time; with `persist`, the snooze is saved."""
+        now = now or datetime.now()
         text = transcript.strip()
         m = SNOOZE_PATTERN.search(text)
-        if not m or not any(k in text.lower() for k in _SNOOZE_CONTEXT):
+        if not m or _MINUTES_TO_DO_RE.search(text):
+            return None
+        # Once they are up, only an explicit "snooze" counts: "give me 5 more minutes" is then about something else
+        context = ("snooze",) if self.is_awake_confirmed(now) else _SNOOZE_CONTEXT
+        if not any(k in text.lower() for k in context):
             return None
         mins = int(m.group(1))
-        until = (now or datetime.now()) + timedelta(minutes=max(1, min(90, mins)))
-        with self.edit_state() as state:
-            state.snoozed_until = stamp(until)
+        if persist:
+            with self.edit_state() as state:
+                state.snoozed_until = stamp(now + timedelta(minutes=max(1, min(90, mins))))
         return f"snoozed:{mins}"
 
     def read_goals(self) -> str:

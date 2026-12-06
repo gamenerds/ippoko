@@ -382,7 +382,7 @@ class NativeHost:
         "set_wake_time": _set_wake_time,
         "set_wake_enabled": lambda h, d, m: set_wake_enabled(h.config, bool(m.get("enabled", True))),
         "clear_wake_once": lambda h, d, m: clear_wake_once(d.memory),
-        "confirm_awake": lambda h, d, m: d.memory.confirm_awake(),
+        "confirm_awake": lambda h, d, m: d.confirm_awake(),
         "focus_hub": lambda h, d, m: d.registry.set_focus(None),
         "reset_thread": lambda h, d, m: d.t3.reset_thread(),
         "test_pester": lambda h, d, m: _bg(d.scheduler.trigger_wake_pester),
