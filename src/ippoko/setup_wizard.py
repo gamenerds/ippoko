@@ -26,6 +26,16 @@ from ippoko.models import (
     repo_disk_size,
     resolve_local_model,
 )
+from ippoko.ram import (
+    FitStatus,
+    LocalModelFit,
+    SystemMemory,
+    assess_local_model_fit,
+    effective_ram_gb,
+    read_system_memory,
+    speech_ram_mb_for,
+    utility_model_ram_gb,
+)
 from ippoko.smart_turn import SMART_TURN_EST_GB, download_smart_turn_model, smart_turn_model_path
 from ippoko.tts import KOKORO_MODEL_URL, KOKORO_VOICES_URL
 
@@ -132,6 +142,8 @@ def _model_table(
     base_download_gb: float,
     current_id: str,
     cached_sizes: dict[str, int],
+    fits: dict[str, LocalModelFit],
+    util_ram_gb: int,
 ) -> Table:
     table = Table(title="Conversational Local Models (MLX · Apple Silicon)")
     for col in ("#", "Model", "Vision", "Est. RAM", "Model Size", "Total Disk (incl. Base)", "Status"):
@@ -142,10 +154,13 @@ def _model_table(
         extra_disk = 0.0 if is_base else (round(cached_b / 1e9, 2) if cached_b else choice.disk_gb)
         extra_dl = 0.0 if (is_base or cached_b) else choice.disk_gb
         total_disk = base_total_gb + extra_disk
-        ram_note = f"~{choice.ram_gb} GB" if is_base else f"~{choice.ram_gb + 4} GB (w/ 4B util)" if choice.ram_gb else "unknown"
+        ram_gb = effective_ram_gb(choice, disk_bytes=cached_b)
+        ram_note = f"~{ram_gb} GB" if is_base and ram_gb else f"~{ram_gb + util_ram_gb} GB (w/ util)" if ram_gb else "unknown"
         status_parts = []
         if choice.id == current_id:
             status_parts.append("current")
+        if fits[choice.id].status == FitStatus.BLOCKED_TOTAL_RAM:
+            status_parts.append(f"[red]needs {fits[choice.id].min_total_gb}+ GB RAM[/red]")
         if is_base:
             status_parts.append("included in base")
         elif cached_b:
@@ -156,13 +171,44 @@ def _model_table(
         table.add_row(
             str(idx),
             name,
-            "unknown" if not choice.ram_gb else "yes" if choice.vision else "via 4B util",
+            "unknown" if not ram_gb else "yes" if choice.vision else "via util",
             ram_note,
             "0 GB extra" if is_base else _fmt_gb(extra_disk) if extra_disk else "unknown",
             f"{_fmt_gb(total_disk)} ({_fmt_gb(base_download_gb + extra_dl)} to download)",
             ", ".join(status_parts),
         )
     return table
+
+
+def _fit(
+    config: IppokoConfig,
+    choice: LocalModelChoice,
+    current: LocalModelChoice,
+    memory: SystemMemory,
+    *,
+    util_ram_gb: int,
+    disk_bytes: int = 0,
+) -> LocalModelFit:
+    return assess_local_model_fit(
+        effective_ram_gb(choice, disk_bytes=disk_bytes), candidate_is_utility=choice.id == UTILITY_MODEL,
+        current_ram_gb=effective_ram_gb(current), current_is_utility=current.id == UTILITY_MODEL,
+        memory=memory, utility_ram_gb=util_ram_gb, speech_ram_mb=speech_ram_mb_for(config.stt.model),
+    )
+
+
+def _explain_fit(out: Console, choice: LocalModelChoice, fit: LocalModelFit, *, util_ram_gb: int, disk_bytes: int = 0) -> None:
+    if fit.status == FitStatus.BLOCKED_TOTAL_RAM:
+        ram_gb = effective_ram_gb(choice, disk_bytes=disk_bytes)
+        util_part = f"~{util_ram_gb} GB tools & vision" if util_ram_gb > 0 else "tools & vision"
+        out.print(
+            f"[red]{choice.label} needs a Mac with at least {fit.min_total_gb} GB RAM (~{ram_gb} GB model + {util_part} + "
+            f"speech, macOS and your apps); this Mac has {fit.total_ram_gb:.0f} GB. Pick a smaller model.[/red]"
+        )
+    elif fit.status == FitStatus.WARN_LOW_AVAILABLE:
+        out.print(
+            f"[yellow]{choice.label} needs ~{fit.additional_gb} GB more RAM, and only ~{fit.available_ram_gb or 0:.1f} GB is free "
+            "right now. Close other apps first, or your Mac may slow down or fail to load it.[/yellow]"
+        )
 
 
 def run_setup(
@@ -180,8 +226,10 @@ def run_setup(
     build_native_fn: Callable[[Path], int] | None = None,
     prompt_fn: Callable[..., str] = Prompt.ask,
     confirm_fn: Callable[..., bool] = Confirm.ask,
+    system_memory: SystemMemory | None = None,
 ) -> int:
     out = console or Console()
+    memory = system_memory or read_system_memory()
     cfg_path, created = ensure_config_file(config)
     out.print(
         Panel(
@@ -209,22 +257,32 @@ def run_setup(
     choices = local_catalog(config)
     cached_sizes = {c.id: _hf_cached_bytes(c.repo, cache_dir) for c in choices}
     current = current_local_model(config)
-    out.print(_model_table(choices, base_total_gb, base_dl_gb, current.id, cached_sizes))
+    util_ram_gb = utility_model_ram_gb(UTILITY_MODEL, disk_bytes=cached_sizes.get(UTILITY_MODEL, 0))
+    fits = {c.id: _fit(config, c, current, memory, util_ram_gb=util_ram_gb, disk_bytes=cached_sizes.get(c.id, 0)) for c in choices}
+    out.print(_model_table(choices, base_total_gb, base_dl_gb, current.id, cached_sizes, fits, util_ram_gb))
 
-    if model:
-        chosen = _resolve_model_arg(model.strip())
-    elif yes:
-        chosen = current
+    if model or yes:
+        chosen = _resolve_model_arg(model.strip()) if model else current
+        disk_b = cached_sizes.get(chosen.id, 0)
+        fit = _fit(config, chosen, current, memory, util_ram_gb=util_ram_gb, disk_bytes=disk_b)
+        _explain_fit(out, chosen, fit, util_ram_gb=util_ram_gb, disk_bytes=disk_b)
+        if fit.status == FitStatus.BLOCKED_TOTAL_RAM:
+            return 1
     else:
         default_idx = next((str(i) for i, c in enumerate(choices, 1) if c.id == current.id), "1")
-        raw = prompt_fn(
-            f"Choose conversational model [1-{len(choices)} or Hugging Face MLX repo ID]",
-            default=default_idx,
-        ).strip()
-        if raw.isdigit() and 1 <= int(raw) <= len(choices):
-            chosen = choices[int(raw) - 1]
-        else:
-            chosen = _resolve_model_arg(raw)
+        while True:
+            raw = prompt_fn(
+                f"Choose conversational model [1-{len(choices)} or Hugging Face MLX repo ID]",
+                default=default_idx,
+            ).strip()
+            chosen = choices[int(raw) - 1] if raw.isdigit() and 1 <= int(raw) <= len(choices) else _resolve_model_arg(raw)
+            disk_b = cached_sizes.get(chosen.id, 0)
+            fit = _fit(config, chosen, current, memory, util_ram_gb=util_ram_gb, disk_bytes=disk_b)
+            _explain_fit(out, chosen, fit, util_ram_gb=util_ram_gb, disk_bytes=disk_b)
+            if fit.status == FitStatus.OK or (
+                fit.status == FitStatus.WARN_LOW_AVAILABLE and confirm_fn("Continue with this model anyway?", default=False)
+            ):
+                break
 
     update_toml_value(cfg_path, "local_llm", "model", chosen.id)
     config.local_llm.model = chosen.id

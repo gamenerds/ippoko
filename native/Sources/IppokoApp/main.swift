@@ -878,12 +878,14 @@ func renderUISnapshots(to dir: String) {
         $0.modelKey = "claudeAgent/claude-sonnet-5-5"
         $0.localModels = [
             LocalModelOption(id: "mlx-community/Qwen3-VL-4B-Instruct-4bit", label: "Qwen3-VL 4B", note: "always loaded", quality: "bad", engine: "mlx", sizeBytes: 3_109_732_071, ramGb: 5, downloaded: true, isUtility: true),
-            LocalModelOption(id: "mlx-community/Qwen3-VL-8B-Instruct-4bit", label: "Qwen3-VL 8B", note: "", quality: "less bad", engine: "mlx", sizeBytes: 5_775_002_175, ramGb: 8, downloaded: true, isUtility: false),
-            LocalModelOption(id: "mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit", label: "Mistral Small 3.2 24B", note: "custom note", quality: "good", engine: "mlx", sizeBytes: 4_210_000_000, ramGb: 15, downloaded: false, isUtility: false),
-            LocalModelOption(id: "mlx-community/Qwen3-14B-4bit", label: "Qwen3 14B", note: "", quality: "decent", engine: "mlx", sizeBytes: 0, ramGb: 10, downloaded: false, isUtility: false),
+            LocalModelOption(id: "mlx-community/Qwen3-VL-8B-Instruct-4bit", label: "Qwen3-VL 8B", note: "", quality: "less bad", engine: "mlx", sizeBytes: 5_775_002_175, ramGb: 8, minRamGb: 22, downloaded: true, isUtility: false),
+            LocalModelOption(id: "mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit", label: "Mistral Small 3.2 24B", note: "custom note", quality: "good", engine: "mlx", sizeBytes: 4_210_000_000, ramGb: 15, minRamGb: 29, downloaded: false, isUtility: false),
+            LocalModelOption(id: "mlx-community/Qwen3-14B-4bit", label: "Qwen3 14B", note: "", quality: "decent", engine: "mlx", sizeBytes: 0, ramGb: 10, minRamGb: 24, downloaded: false, isUtility: false),
+            LocalModelOption(id: "mlx-community/Qwen3-30B-A3B-4bit", label: "Qwen3 30B-A3B MoE", note: "", quality: "good", engine: "mlx", sizeBytes: 17_200_000_000, ramGb: 19, minRamGb: 33, downloaded: true, isUtility: false),
         ]
         $0.localModelDownload = LocalModelDownload(id: $0.localModels[2].id, sizeBytes: 4_210_000_000, totalBytes: 13_300_000_000)
         $0.localModelId = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
+        $0.totalRamBytes = 36 * 1_073_741_824
         $0.speechModels = [
             SpeechModelOption(id: "mlx-community/whisper-base.en-mlx", label: "Whisper Base", note: "fastest, for older or 8 GB Macs", ramMb: 146, downloaded: false),
             SpeechModelOption(id: "mlx-community/whisper-small.en-mlx", label: "Whisper Small", note: "fast", ramMb: 484, downloaded: true),
@@ -939,6 +941,8 @@ func renderUISnapshots(to dir: String) {
     let hk = app.hotkeySettings
     render("settings", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2800))
     render("menu", MenuBarView(state: main, hotkeys: hk, app: app))
+    main.totalRamBytes = 24 * 1_073_741_824  // a smaller Mac: the 30B model can't be used, only deleted
+    render("settings_24gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2800))
     render("orb", FloatingOrbView(state: speaking(), onTap: {}))
     render("orb_tooltip", OrbTooltipView(state: speaking()))
     render("orb_tooltip_expanded", OrbTooltipView(state: speaking(showAll: true)))

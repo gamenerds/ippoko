@@ -22,6 +22,7 @@ from ippoko.native_host import NativeHost
 from ippoko.nudges import NudgeContext
 from ippoko.pomodoro import PomodoroTimer
 from ippoko.promises import HOLD_PROMISE_PROMPT
+from ippoko.ram import BYTES_PER_GIB, SystemMemory
 from ippoko.scheduler import ProactiveScheduler
 from ippoko.t3_client import ListenControl
 from ippoko.updater import Updater
@@ -169,6 +170,7 @@ def make_host(config: IppokoConfig, daemon, **attrs) -> NativeHost:
     host._pending_lock, host._pending, host._push_lock, host._last_payload = threading.Lock(), [], threading.Lock(), None
     host._last_state, host._last_detail = DaemonState.IDLE, ""
     host.updater = Updater()
+    host._system_memory = SystemMemory(64 * BYTES_PER_GIB)  # every model fits, whatever Mac or CI runner runs the tests
     for name, value in attrs.items():
         setattr(host, name, value)
     return host

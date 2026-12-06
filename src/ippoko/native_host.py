@@ -33,6 +33,17 @@ from ippoko.models import current as current_model
 from ippoko.models import find as find_model
 from ippoko.music import NowPlaying
 from ippoko.pomodoro import PomodoroPhase
+from ippoko.ram import (
+    FitStatus,
+    LocalModelFit,
+    SystemMemory,
+    assess_local_model_fit,
+    effective_ram_gb,
+    min_machine_ram_gb,
+    read_system_memory,
+    speech_ram_mb_for,
+    utility_model_ram_gb,
+)
 from ippoko.t3_client import PERSONALITY_PROMPTS
 from ippoko.trace import TraceLog
 from ippoko.tts import VOICE_PRESETS, extract_emojis
@@ -60,9 +71,12 @@ def _minutes(msg: dict[str, Any], key: str) -> int | None:
 
 class NativeHost:
     _speech_models_cache: tuple[tuple[str, int], list[dict[str, Any]]] | None = None
+    _catalog_speech_model: str | None = None  # the speech model the last catalog's `min_ram_gb` counted
+    _system_memory: SystemMemory | None = None  # None = read this Mac's
 
-    def __init__(self, config: IppokoConfig, audio_sock: str, ctrl_sock: str) -> None:
+    def __init__(self, config: IppokoConfig, audio_sock: str, ctrl_sock: str, system_memory: SystemMemory | None = None) -> None:
         self.config = config
+        self._system_memory = system_memory
         self.bridge = NativeBridge(audio_sock, ctrl_sock)
         self.daemon: IppokoDaemon | None = None
         self._stop = threading.Event()
@@ -113,6 +127,8 @@ class NativeHost:
             models = [{"id": c.id, "label": c.label, "note": c.note, "ram_mb": c.ram_mb, "downloaded": is_speech_model_downloaded(c.id)}
                       for c in speech_catalog(self.config)]
             self._speech_models_cache = (key, models)
+            if self._catalog_speech_model not in (None, self.config.stt.model):
+                _bg(self._send_model_catalog)  # `min_ram_gb` counts the speech model's RAM
             return models
         return cached[1]
 
@@ -149,13 +165,18 @@ class NativeHost:
         models = [{"provider": c.provider, "model": c.model, "label": c.label, "group": c.provider_label} for c in CATALOG]
         choices = local_catalog(self.config)
         sizes = local_model_disk_sizes(choices)
+        speech_model = self.config.stt.model
+        speech_ram_mb = speech_ram_mb_for(speech_model)
+        entries = [(c, sizes.get(c.id, 0), is_downloaded(c)) for c in choices]
+        rams = {c.id: effective_ram_gb(c, disk_bytes=size if downloaded else 0) for c, size, downloaded in entries}
+        util_ram = rams.get(UTILITY_MODEL) or utility_model_ram_gb(UTILITY_MODEL)
         local_models = []
-        for c in choices:
-            size, downloaded = sizes.get(c.id, 0), is_downloaded(c)
-            weights = known_download_size(c.repo) or (size if downloaded else 0)
-            ram = c.ram_gb or (round(weights / 1e9 + 2) if weights else 0)  # weights plus context and buffers; 0 = unknown
+        for c, size, downloaded in entries:
+            ram = rams[c.id]
+            min_ram = min_machine_ram_gb(ram, is_utility=c.id == UTILITY_MODEL, utility_ram_gb=util_ram, speech_ram_mb=speech_ram_mb)
             local_models.append({"id": c.id, "label": c.label, "note": c.note, "quality": chat_quality(c), "engine": c.engine, "size_bytes": size, "ram_gb": ram,
-                                 "downloaded": downloaded, "is_utility": c.id == UTILITY_MODEL})
+                                 "min_ram_gb": min_ram, "downloaded": downloaded, "is_utility": c.id == UTILITY_MODEL})
+        self._catalog_speech_model = speech_model
         local_models.sort(key=lambda m: m["ram_gb"] or float("inf"))  # unknown last
         self.bridge.send({"type": "model_catalog", "models": models, "local_models": local_models})
 
@@ -224,8 +245,35 @@ class NativeHost:
             self._push_state()
         self.bridge.send({"type": "model_downloaded", "kind": kind, "id": choice.id, "label": choice.label})
 
+    def _local_model_fit(self, choice: LocalModelChoice) -> LocalModelFit:
+        current = current_local_model(self.config)
+        disk = repo_disk_size(choice.repo) if is_downloaded(choice) else 0
+        util_choice = next((c for c in local_catalog(self.config) if c.id == UTILITY_MODEL), None)
+        util_disk = repo_disk_size(UTILITY_MODEL) if util_choice and is_downloaded(util_choice) else 0
+        util_ram = utility_model_ram_gb(UTILITY_MODEL, disk_bytes=util_disk)
+        return assess_local_model_fit(
+            effective_ram_gb(choice, disk_bytes=disk), candidate_is_utility=choice.id == UTILITY_MODEL,
+            current_ram_gb=effective_ram_gb(current), current_is_utility=current.id == UTILITY_MODEL,
+            memory=self._system_memory or read_system_memory(), utility_ram_gb=util_ram,
+            speech_ram_mb=speech_ram_mb_for(self.config.stt.model),
+        )
+
+    def _fits_this_mac(self, choice: LocalModelChoice) -> bool:
+        """Refuses a model this Mac's total RAM can't hold, and puts the app's selection back; low free RAM is the user's call."""
+        fit = self._local_model_fit(choice)
+        if fit.status != FitStatus.BLOCKED_TOTAL_RAM:
+            return True
+        log.warning("Not using %s: it needs a Mac with at least %d GB RAM, and this one has %.0f GB.", choice.label, fit.min_total_gb, fit.total_ram_gb)
+        self._push_state(force=True)
+        _bg(self._send_model_catalog)
+        return False
+
+    def _set_local_model(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
+        if (choice := self._find_local_model(msg)) and self._fits_this_mac(choice):
+            d.switch_local_model(choice)
+
     def _download_local_model(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
-        if choice := self._find_local_model(msg):
+        if (choice := self._find_local_model(msg)) and self._fits_this_mac(choice):
             d.download_local_model(choice, on_done=lambda c: self._on_model_downloaded("local", c))
 
     def _download_speech_model(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
@@ -318,7 +366,7 @@ class NativeHost:
         "preview_voice": lambda h, d, m: _bg(
             d.tts.speak, f"Hey, it's {h.config.assistant.name.strip() or 'Dopa'}. This is how I sound now. Ready when you are."),
         "set_model": lambda h, d, m: (c := find_model(str(m.get("provider", "")), str(m.get("model", "")))) and d.switch_model(c),
-        "set_local_model": lambda h, d, m: (c := h._find_local_model(m)) and d.switch_local_model(c),
+        "set_local_model": _set_local_model,
         "download_local_model": _download_local_model,
         "set_speech_model": lambda h, d, m: (c := h._find_speech_model(m)) and d.switch_speech_model(c),
         "download_speech_model": _download_speech_model,

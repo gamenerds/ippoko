@@ -27,9 +27,33 @@ struct LocalModelOption: Identifiable, Equatable, Decodable {
     let sizeBytes: Int64
     /// Estimated RAM with this model loaded; 0 = unknown.
     let ramGb: Int
+    /// The smallest Mac (total GB of RAM) this model runs on beside everything else; 0 = any, or not sized yet.
+    let minRamGb: Int
     let downloaded: Bool, isUtility: Bool
 
     var title: String { note.isEmpty ? label : "\(label) (\(note))" }
+
+    private enum CodingKeys: String, CodingKey { case id, label, note, quality, engine, sizeBytes, ramGb, minRamGb, downloaded, isUtility }
+
+    init(id: String, label: String, note: String, quality: String, engine: String, sizeBytes: Int64, ramGb: Int, minRamGb: Int = 0,
+         downloaded: Bool, isUtility: Bool) {
+        (self.id, self.label, self.note, self.quality, self.engine) = (id, label, note, quality, engine)
+        (self.sizeBytes, self.ramGb, self.minRamGb, self.downloaded, self.isUtility) = (sizeBytes, ramGb, minRamGb, downloaded, isUtility)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        note = try c.decode(String.self, forKey: .note)
+        quality = try c.decode(String.self, forKey: .quality)
+        engine = try c.decode(String.self, forKey: .engine)
+        sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
+        ramGb = try c.decode(Int.self, forKey: .ramGb)
+        minRamGb = try c.decodeIfPresent(Int.self, forKey: .minRamGb) ?? 0  // a backend from before the RAM guard
+        downloaded = try c.decode(Bool.self, forKey: .downloaded)
+        isUtility = try c.decode(Bool.self, forKey: .isUtility)
+    }
 
     static func formatBytes(_ bytes: Int64) -> String {
         let f = ByteCountFormatter()
@@ -53,6 +77,14 @@ struct SpeechModelOption: Identifiable, Equatable, Decodable {
 
 struct DownloadedModelPrompt: Identifiable, Equatable {
     let kind: String, id: String, label: String
+}
+
+/// Asks before a switch that needs more RAM than is free right now.
+struct LowRamSwitchPrompt: Identifiable, Equatable {
+    let model: LocalModelOption
+    let additionalGb: Int
+    let availableGb: Double
+    var id: String { model.id }
 }
 
 struct LocalModelDownload: Equatable {
@@ -117,6 +149,8 @@ final class AppState: ObservableObject {
     @Published var localModels: [LocalModelOption] = []
     @Published var localModelId = ""
     @Published var localModelDownload: LocalModelDownload?
+    /// This Mac's RAM; `--render-ui` sets it to draw other Macs.
+    var totalRamBytes: Int64 = AppMemory.totalRAMBytes()
     @Published var speechModels: [SpeechModelOption] = []
     @Published var speechModelId = ""
     @Published var speechDownloadingIds: Set<String> = []

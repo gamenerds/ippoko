@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import IppokoOrbCore
 import SwiftUI
 
 struct SettingsView: View, AppControls {
@@ -11,6 +12,7 @@ struct SettingsView: View, AppControls {
     @State private var recording: HotkeyAction?
     @State private var modelToDelete: LocalModelOption?
     @State private var confirmingDelete = false
+    @State private var lowRamPrompt: LowRamSwitchPrompt?
 
     private static let personaLimit = 600
 
@@ -140,10 +142,25 @@ struct SettingsView: View, AppControls {
         .alert(state.pendingModelSwitch.map { "\($0.label) finished downloading" } ?? "",
                isPresented: Binding(state.pendingModelSwitch != nil) { if !$0 { state.pendingModelSwitch = nil } },
                presenting: state.pendingModelSwitch) { ready in
-            Button("Switch Now") { app.switchToDownloadedModel(ready) }
+            Button("Switch Now") {
+                if ready.kind == "local", let m = state.localModels.first(where: { $0.id == ready.id }) {
+                    state.pendingModelSwitch = nil
+                    DispatchQueue.main.async { requestLocalModelSwitch(m) }  // a second alert shows only once this one is gone
+                } else {
+                    app.switchToDownloadedModel(ready)
+                }
+            }
             Button("Not Now", role: .cancel) { state.pendingModelSwitch = nil }
         } message: { ready in
             Text("Switch to \(ready.label) now?")
+        }
+        .alert(lowRamPrompt.map { "Low available RAM for \($0.model.label)" } ?? "",
+               isPresented: Binding(lowRamPrompt != nil) { if !$0 { lowRamPrompt = nil } },
+               presenting: lowRamPrompt) { prompt in
+            Button("Switch Anyway") { app.selectLocalModel(prompt.model.id) }
+            Button("Cancel", role: .cancel) {}
+        } message: { prompt in
+            Text("Switching to \(prompt.model.label) needs ~\(prompt.additionalGb) GB more RAM, and only ~\(String(format: "%.1f", prompt.availableGb)) GB is available right now. Close other apps first, or switch anyway (your Mac may slow down or fail to load the model).")
         }
     }
 
@@ -178,10 +195,11 @@ struct SettingsView: View, AppControls {
                 Text("Local Voice Model").font(.callout.weight(.medium))
                 Spacer()
                 TimelineView(.periodic(from: .now, by: 2)) { _ in
-                    Text("\(LocalModelOption.formatBytes(AppMemory.footprint())) RAM in use")
+                    let free = AppMemory.availableRAMBytes().map { "\(LocalModelMemoryFit.formatMemoryGB($0)) free of " } ?? ""
+                    Text("\(LocalModelOption.formatBytes(AppMemory.footprint())) app · \(free)\(LocalModelMemoryFit.formatMemoryGB(state.totalRamBytes))")
                 }
                 .font(.caption).foregroundStyle(.secondary)
-                .help("This app plus its Python backend and audio worker, GPU memory included")
+                .help("App: this app plus its Python backend and audio worker, GPU memory included. Free: RAM on this Mac not used by apps, the system or compressed memory, out of its total.")
             }
             localModelColumns(ram: "RAM est.", disk: "On disk") { Text("Model") } action: { Text("") } trailing: { Text("") }
                 .font(.caption).foregroundStyle(.secondary)
@@ -210,14 +228,41 @@ struct SettingsView: View, AppControls {
         .monospacedDigit()
     }
 
+    /// `available` nil judges total RAM only, as rows do; a click checks free RAM live.
+    private func memoryFit(_ m: LocalModelOption, available: Int64?) -> LocalModelMemoryFit {
+        let current = state.localModels.first { $0.id == state.localModelId }
+        return LocalModelMemoryFit.assess(candidateRamGb: m.ramGb, candidateIsUtility: m.isUtility, candidateMinRamGb: m.minRamGb,
+                                          currentRamGb: current?.ramGb ?? 0, currentIsUtility: current?.isUtility ?? true,
+                                          totalRamBytes: state.totalRamBytes, availableRamBytes: available)
+    }
+
+    private func requestLocalModelSwitch(_ m: LocalModelOption) {
+        switch memoryFit(m, available: AppMemory.availableRAMBytes()) {
+        case .fits:
+            app.selectLocalModel(m.id)
+        case let .warnLowAvailable(additionalGb, availableGb):
+            lowRamPrompt = LowRamSwitchPrompt(model: m, additionalGb: additionalGb, availableGb: availableGb)
+        case let .blockedTotalRAM(minTotalGb, _):
+            state.flash("Needs at least \(minTotalGb) GB RAM")
+        }
+    }
+
     private func localModelRow(_ m: LocalModelOption) -> some View {
         let active = m.id == state.localModelId, deleting = state.deletingLocalModelIds.contains(m.id)
+        var tooBig: (minTotalGb: Int, machineTotalGb: Int)?
+        if case let .blockedTotalRAM(minTotalGb, machineTotalGb) = memoryFit(m, available: nil) { tooBig = (minTotalGb, machineTotalGb) }
+        let utilityRam = state.localModels.first(where: \.isUtility)?.ramGb ?? 0
+        let utilityPart = utilityRam > 0 ? "\(utilityRam) GB tools & vision" : "tools & vision"
+        let tooBigHelp = tooBig.map {
+            "Needs at least \($0.minTotalGb) GB total RAM (~\(m.ramGb) GB model + \(utilityPart) + speech, macOS & apps). This Mac has \($0.machineTotalGb) GB."
+        }
         let download = state.localModelDownload.flatMap { $0.id == m.id ? $0 : nil }
         let disk = deleting ? "Deleting…" : m.downloaded ? LocalModelOption.formatBytes(m.sizeBytes) : m.sizeBytes > 0 || download != nil ? "Partial" : "—"
         return VStack(alignment: .leading, spacing: 2) {
             localModelColumns(ram: m.ramGb > 0 ? "~\(m.ramGb) GB" : "—", disk: disk) {
-                Text(m.title).lineLimit(1).foregroundStyle(m.downloaded ? .primary : .secondary).help(m.id)
+                Text(m.title).lineLimit(1).foregroundStyle((m.downloaded && tooBig == nil) || active ? .primary : .secondary).help(m.id)
                 if active { badge("Active", .green) }
+                if active, let tooBigHelp { badge("Exceeds RAM", .orange).help(tooBigHelp) }
                 if m.isUtility { badge("Tools & Vision", .indigo) }
             } action: {
                 if active {
@@ -227,8 +272,10 @@ struct SettingsView: View, AppControls {
                         ProgressView().controlSize(.mini)
                         Text("Loading").font(.caption).foregroundStyle(.secondary)
                     }
+                } else if let tooBig, let tooBigHelp {
+                    Text("Needs \(tooBig.minTotalGb)+ GB").font(.caption).foregroundStyle(.secondary).help(tooBigHelp)
                 } else if m.downloaded {
-                    Button("Use") { app.selectLocalModel(m.id) }.controlSize(.small).disabled(!state.backendConnected || deleting)
+                    Button("Use") { requestLocalModelSwitch(m) }.controlSize(.small).disabled(!state.backendConnected || deleting)
                 } else {
                     Button("Download") { app.downloadLocalModel(m) }.controlSize(.small)
                         .disabled(!state.backendConnected || state.localModelDownload != nil || deleting)

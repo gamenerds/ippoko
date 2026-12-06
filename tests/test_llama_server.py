@@ -410,7 +410,7 @@ def test_native_host_lists_reports_and_switches_local_models(tmp_path: Path, mon
     assert payload["type"] == "model_catalog"
     assert [m["id"] for m in payload["local_models"]] == [QWEN4, LLAMA8, QWEN8, QWEN14, MISTRAL24, QWEN30]
     assert payload["local_models"][4] == {"id": MISTRAL24, "label": "Mistral Small 3.2 24B", "note": "", "quality": "good", "engine": "mlx",
-                                          "size_bytes": 0, "ram_gb": 15, "downloaded": False, "is_utility": False}
+                                          "size_bytes": 0, "ram_gb": 15, "min_ram_gb": 29, "downloaded": False, "is_utility": False}
     assert host._meta()["local_model"] == QWEN4
 
     host._on_message({"type": "set_local_model", "id": MISTRAL24})

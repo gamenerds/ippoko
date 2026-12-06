@@ -11,6 +11,7 @@ from rich.console import Console
 from ippoko import CODE_ROOT
 from ippoko.config import IppokoConfig, ensure_config_file, load_config
 from ippoko.models import LOCAL_CATALOG, UTILITY_MODEL
+from ippoko.ram import BYTES_PER_GIB, SystemMemory
 from ippoko.setup_wizard import run_setup
 from ippoko.smart_turn import SMART_TURN_FILENAME
 from ippoko.tts import resolve_voice_settings
@@ -69,6 +70,7 @@ def test_setup_downloads_missing_base_and_selected_model(tmp_path: Path) -> None
         yes=True,
         build_native=False,
         cache_dir=cache,
+        system_memory=SystemMemory(32 * BYTES_PER_GIB),  # CI runners have 7 GB, too little for the 8B model
         download_kokoro_fn=lambda c: kokoro_calls.append(c.models_dir),
         download_smart_turn_fn=lambda c: smart_turn_calls.append(c.models_dir),
         download_hf_fn=hf_calls.append,
