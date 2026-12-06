@@ -821,3 +821,81 @@ def test_the_settings_toggle_saves_the_choice_and_checks_when_turned_on(install:
     host._on_message({"type": "set_auto_update", "enabled": True})
     assert load_config(None).updates.enabled is True and host._meta()["auto_update"] is True
     assert wait_for(lambda: calls == ["allow False", "allow True", "check"])
+
+
+def test_a_version_on_trial_does_not_stage_an_update(install: Install) -> None:
+    make_version(install.home, "v0.3.0")
+    (install.home.version("v0.3.0") / ".good").touch()
+    install.home.switch_to("v0.3.0")
+    (install.home.version("v0.4.0") / ".good").unlink()
+    install.home.switch_to("v0.4.0")
+
+    status = install.updater.check(download=True)
+    assert status.phase == Phase.AVAILABLE
+    assert install.tools.builds == [], "never holds the lock for a build while the running version is still on trial"
+    assert not install.home.is_ready("v0.5.0")
+
+    updater_mod.mark_good(install.updater.code_root, install.home)
+    status = install.updater.check(download=True)
+    assert status.phase == Phase.READY and install.tools.builds == ["v0.5.0"]
+
+
+def test_stop_ends_a_running_download_and_its_child_process_group(install: Install, tmp_path: Path) -> None:
+    child_pid_file = tmp_path / "child.pid"
+    started = threading.Event()
+
+    def spawn_group(args: list[str], cwd: Path, env: dict[str, str], cancel: threading.Event | None = None) -> str:
+        if args[1:] == ["sync", "--frozen"]:
+            started.set()
+            cmd = [sys.executable, "-c", (
+                f"import subprocess, sys, time; "
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"open({str(child_pid_file)!r}, 'w').write(str(p.pid)); "
+                f"time.sleep(60)"
+            )]
+            return run_command(cmd, cwd, env, cancel)
+        return install.tools(args, cwd, env, cancel)
+
+    updater = Updater(install.updater.code_root, install.home, run=spawn_group)
+    worker = threading.Thread(target=updater.check, daemon=True)
+    worker.start()
+    assert wait_for(lambda: started.is_set() and child_pid_file.exists() and child_pid_file.read_text().strip())
+    child_pid = int(child_pid_file.read_text().strip())
+
+    updater.stop(wait=True, timeout=5.0)
+    worker.join(timeout=5.0)
+    assert not worker.is_alive() and updater.status.phase == Phase.AVAILABLE
+
+    def child_gone() -> bool:
+        try:
+            os.kill(child_pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+
+    assert wait_for(child_gone, 2.0), "child processes inside the session group exit on shutdown"
+
+
+def test_cleanup_error_during_cancel_still_leaves_available_and_keeps_loop_alive(
+    install: Install, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install.tools.before["uv sync"] = lambda: install.updater.stop(wait=False)
+    monkeypatch.setattr(AppHome, "remove_unfinished", MagicMock(side_effect=OSError("dir busy")))
+
+    status = install.updater.check(download=True)
+    assert status.phase == Phase.AVAILABLE
+
+    monkeypatch.setattr(updater_mod, "FIRST_CHECK_DELAY_SEC", 0.0)
+    monkeypatch.setattr(updater_mod, "CHECK_INTERVAL_SEC", 0.0)
+    stop, attempts = threading.Event(), 0
+
+    def flaky_check() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient")
+        stop.set()
+
+    monkeypatch.setattr(install.updater, "check", flaky_check)
+    install.updater.run_forever(stop, lambda: True)
+    assert attempts == 2

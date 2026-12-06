@@ -114,17 +114,26 @@ def run_command(args: list[str], cwd: Path, env: dict[str, str], cancel: threadi
     """Runs a command with extra `env`. A failure names the step ("uv sync failed") and keeps the output as detail.
     Setting `cancel` stops the command and everything it started (a Swift build runs many processes) and raises
     Cancelled."""
+    if cancel is not None and cancel.is_set():
+        raise Cancelled
     full_env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"} | env
     with subprocess.Popen(args, cwd=cwd, env=full_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                           start_new_session=True) as proc:
-        while True:
-            try:
-                out, err = proc.communicate(timeout=0.25)
-                break
-            except subprocess.TimeoutExpired:
-                if cancel is not None and cancel.is_set():
-                    _stop_group(proc)
-                    raise Cancelled from None
+        try:
+            while True:
+                try:
+                    out, err = proc.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    if cancel is not None and cancel.is_set():
+                        _stop_group(proc)
+                        raise Cancelled from None
+        except BaseException:
+            if proc.poll() is None:
+                _stop_group(proc)
+            raise
+    if cancel is not None and cancel.is_set():
+        raise Cancelled
     if proc.returncode != 0:
         step = " ".join(Path(a).name for a in args[:2] if Path(a).name != "zsh")
         tail = (err or out).strip()[-2000:]
@@ -187,6 +196,8 @@ def _extract(archive: Path, dest: Path) -> None:
 
 def release_tarball(url: str, cancel: threading.Event | None = None) -> Source:
     def write(dest: Path) -> None:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled
         archive = dest / ".source.tar.gz"
         try:
             with _open(url, 60) as resp, archive.open("wb") as f:
@@ -237,6 +248,10 @@ class AppHome:
 
     def is_good(self, tag: str) -> bool:
         return (self.version(tag) / GOOD).exists()
+
+    def on_trial(self, tag: str) -> bool:
+        """True while `tag` has not yet proved good and has a `previous` version the app could roll back to."""
+        return not self.is_good(tag) and self.linked(PREVIOUS) is not None
 
     def has_failed(self, tag: str) -> bool:
         return tag in self.failed()
@@ -357,6 +372,8 @@ class Updater:
         self._notify = notify
         self._stopped = threading.Event()
         """Set while automatic downloads are off: a download in progress stops, and only a click starts another."""
+        self._idle = threading.Event()
+        self._idle.set()
         self.status = (UpdateStatus(Phase.IDLE, self.current) if self.managed
                        else UpdateStatus(Phase.UNSUPPORTED, self.current, message=DEV_CHECKOUT))
 
@@ -410,26 +427,43 @@ class Updater:
         with self.home.lock(wait=by_user) as mine:
             if not mine:
                 return self.status
-            if by_user:
-                self._stopped.clear()
-            self._set(Phase.CHECKING)
+            self._idle.clear()
             try:
-                found = self._assess()
-                self._set(found.phase, latest=found.latest, message=found.message)
-                if not (download and found.phase == Phase.AVAILABLE and found.latest):
-                    return self.status
-                self._set(Phase.DOWNLOADING)
-                tag = found.latest.version
-                self._stage(tag, release_tarball(found.latest.tarball_url, self._stopped))
-                self.home.clean(tag, self.current)
-            except Cancelled:
-                self.home.remove_unfinished()
-                log.info("Stopped downloading %s and deleted what it had written", tag)
-                return self._set(Phase.AVAILABLE)
-            except Exception as exc:
-                return self._fail(exc, by_user=by_user)
-            log.info("Update %s is ready to install", tag)
-            return self._set(Phase.READY)
+                if by_user:
+                    self._stopped.clear()
+                self._set(Phase.CHECKING)
+                tag = ""
+                try:
+                    found = self._assess()
+                    self._set(found.phase, latest=found.latest, message=found.message)
+                    if not (download and found.phase == Phase.AVAILABLE and found.latest):
+                        return self.status
+                    if self.managed and self.home.on_trial(self.current):
+                        log.info("Skipping download of %s while %s is still on trial", found.latest.version, self.current)
+                        return self.status
+                    self._set(Phase.DOWNLOADING)
+                    tag = found.latest.version
+                    self._stage(tag, release_tarball(found.latest.tarball_url, self._stopped))
+                    self.home.clean(tag, self.current)
+                except Cancelled:
+                    try:
+                        self.home.remove_unfinished()
+                    except OSError as exc:
+                        log.warning("Couldn't clean up cancelled download %s: %s", tag, exc)
+                    log.info("Stopped downloading %s and deleted what it had written", tag)
+                    return self._set(Phase.AVAILABLE)
+                except Exception as exc:
+                    return self._fail(exc, by_user=by_user)
+                log.info("Update %s is ready to install", tag)
+                return self._set(Phase.READY)
+            finally:
+                self._idle.set()
+
+    def stop(self, *, wait: bool = True, timeout: float = 10.0) -> None:
+        """Stop any in-progress download; with `wait`, let its child process group exit first."""
+        self._stopped.set()
+        if wait:
+            self._idle.wait(timeout)
 
     def allow_downloads(self, allowed: bool) -> None:
         """Follows the automatic-updates setting. Turning it off stops a download in progress and deletes every
@@ -551,6 +585,9 @@ class Updater:
             return
         while True:
             if enabled():
-                self.check()
+                try:
+                    self.check()
+                except Exception:
+                    log.exception("Automatic update check failed unexpectedly")
             if stop.wait(CHECK_INTERVAL_SEC):
                 return

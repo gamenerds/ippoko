@@ -253,7 +253,10 @@ final class BridgeServer {
             let children = childPids(of: pid)
             NSLog("[IppokoBridge] Python backend (pid=%d) ignored SIGTERM; killing", pid)
             kill(pid, SIGKILL)
-            for child in children { kill(child, SIGTERM) }
+            for child in children {
+                kill(-child, SIGTERM)
+                kill(child, SIGTERM)
+            }
         }
     }
 }
