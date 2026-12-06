@@ -64,7 +64,11 @@ ensure_signing_identity() {
     if [[ ! -f "$SIGN_KC" ]]; then
         echo "Creating local code-signing identity ($SIGN_NAME)..."
         local tmp; tmp="$(mktemp -d)"
-        cat > "$tmp/cert.cnf" <<CNF
+        chmod 700 "$tmp"
+        # The unencrypted private key must never outlive this block. A failure leaves no half-made keychain behind,
+        # or every later build would find it and fall back to ad-hoc signing.
+        {
+            cat > "$tmp/cert.cnf" <<CNF
 [req]
 distinguished_name = dn
 x509_extensions = ext
@@ -76,21 +80,27 @@ basicConstraints = critical,CA:false
 keyUsage = critical,digitalSignature
 extendedKeyUsage = critical,codeSigning
 CNF
-        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$tmp/cert.cnf" \
-            -keyout "$tmp/key.pem" -out "$tmp/cert.pem" >/dev/null 2>&1
-        openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$SIGN_NAME" \
-            -passout pass:"$kcpass" -out "$tmp/id.p12" >/dev/null 2>&1
-        security create-keychain -p "$kcpass" "$SIGN_KC"
-        security set-keychain-settings "$SIGN_KC"
-        security import "$tmp/id.p12" -k "$SIGN_KC" -P "$kcpass" -T /usr/bin/codesign >/dev/null
-        security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$SIGN_KC" >/dev/null
-        rm -rf "$tmp"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$tmp/cert.cnf" \
+                -keyout "$tmp/key.pem" -out "$tmp/cert.pem" >/dev/null 2>&1 &&
+            openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$SIGN_NAME" \
+                -passout pass:"$kcpass" -out "$tmp/id.p12" >/dev/null 2>&1 &&
+            security create-keychain -p "$kcpass" "$SIGN_KC" &&
+            security set-keychain-settings "$SIGN_KC" &&
+            security import "$tmp/id.p12" -k "$SIGN_KC" -P "$kcpass" -T /usr/bin/codesign >/dev/null &&
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$SIGN_KC" >/dev/null
+        } always {
+            rm -rf "$tmp"
+        } || {
+            echo "Could not create the code-signing identity" >&2
+            security delete-keychain "$SIGN_KC" 2>/dev/null || rm -f "$SIGN_KC"
+            return 1
+        }
     fi
     security unlock-keychain -p "$kcpass" "$SIGN_KC"
 }
 
 if ensure_signing_identity && codesign --force --deep --keychain "$SIGN_KC" --sign "$SIGN_NAME" \
-        --identifier com.ippoko.assistant.app "$APP_BUNDLE" 2>/dev/null; then
+        --identifier com.ippoko.assistant.app "$APP_BUNDLE"; then
     echo "Signed with stable identity: $SIGN_NAME"
 else
     echo "WARNING: stable signing failed; falling back to ad-hoc (macOS will re-ask for mic after each rebuild)"
