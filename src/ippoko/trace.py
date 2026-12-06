@@ -27,6 +27,7 @@ _DAEMON_PREFIXES = (
     ("Listening", "listen"), ("No reply in", "listen"), ("Barge-in", "listen"), ("Sent from the orb", "listen"),
     ("Speech started as the reply ended", "listen"), ("Wake word, but", "listen"), ("Session quiet for", "listen"),
     ("No response after check-in", "listen"), ("Reached max utterance", "listen"), ("Push-to-talk hit", "listen"),
+    ("Switched to battery power", "listen"),
     ("User said", "turn"), ("Ignored", "turn"), ("Turn ended", "turn"), ("Kept", "turn"), ("Cancelled utterance", "turn"),
     ("Thinking cancelled", "turn"), ("Dropped our own echo", "turn"), ("Nudge reply", "turn"),
     ("User asked for standby", "turn"), ("User wrapped up", "turn"),

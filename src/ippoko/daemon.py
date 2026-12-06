@@ -49,6 +49,7 @@ from ippoko.models import (
 from ippoko.models import current as current_model
 from ippoko.music import MusicMonitor, get_now_playing, looks_like_music_noise
 from ippoko.pomodoro import PomodoroPhase, PomodoroSnapshot, PomodoroTimer, execute_pomodoro_command, parse_pomodoro_command
+from ippoko.power import PowerMonitor
 from ippoko.promises import asks_about_schedule, describe_proactive_schedule, honor_reply_promises
 from ippoko.registry import ThreadRegistry
 from ippoko.reply_stream import ReplyStream
@@ -205,6 +206,7 @@ class IppokoDaemon:
         self._listen_ctrl = self._default_ctrl()
         self._last_assistant_line = ""
         self._file_watch: FileWatcher | None = None
+        self._power_monitor: PowerMonitor | None = None
         self._prefix_overlapped_tts = False
         self._caffeinate_proc: subprocess.Popen[bytes] | None = None
 
@@ -465,6 +467,9 @@ class IppokoDaemon:
         if self._file_watch is not None:
             self._file_watch.stop()
             self._file_watch = None
+        monitor, self._power_monitor = getattr(self, "_power_monitor", None), None
+        if monitor is not None:
+            monitor.stop()
         self.tts.stop()
         self.pomodoro.stop_watcher()
         self.scheduler.stop()
@@ -553,6 +558,18 @@ class IppokoDaemon:
             self._file_watch = FileWatcher(files, changed).start()
         except Exception as exc:
             log.warning("File watching unavailable (%s); outside edits apply after a restart", exc)
+
+    def _start_power_monitor(self) -> None:
+        try:
+            self._power_monitor = PowerMonitor(self._on_battery_power).start()
+        except Exception as exc:
+            log.warning("Power source watching unavailable (%s); always-on stays on when unplugged", exc)
+
+    def _on_battery_power(self) -> None:
+        if self.config.conversation.mode != "always_on":
+            return
+        log.info("Switched to battery power — changing listening mode from always-on to standby.")
+        self.set_mode("wake_word", source="battery power")
 
     def _wake_detector(self, name: str) -> HybridWakeDetector:
         tracker = getattr(self, "_noise_floor", None)
@@ -936,6 +953,7 @@ class IppokoDaemon:
         mic, stream_sr = self._open_mic()
         sync_from_disk(self.config)
         self._set_idle_state()
+        self._start_power_monitor()
         cfg = self.config
         hub_desc = (
             f"local ({cfg.local_llm.model})"
