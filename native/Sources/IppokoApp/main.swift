@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import IppokoAudioCore
 import IppokoAvatarCore
+import IppokoOrbCore
 import IppokoPomodoroCore
 import SwiftUI
 
@@ -10,6 +11,10 @@ private struct BackendMessage: Decodable {
     struct Wake: Decodable {
         var enabled: Bool?
         var time, onceTime, onceLabel, earliest, latest: String?
+    }
+    struct WorkHours: Decodable {
+        var enabled: Bool?
+        var start, end: String?
     }
     var type: String
     var id: String?, sampleRate: Double?, b64F32: String?
@@ -23,9 +28,10 @@ private struct BackendMessage: Decodable {
     var personality, customPersona: String?
     var muted, listening, musicComments, speech, autoUpdate: Bool?
     var wake: Wake?
+    var workHours: WorkHours?
     var usage: UsageCounts?
     var pomodoro: PomodoroSnapshot?
-    var text, emoji: String?
+    var text, emoji, replyId: String?
     var event: TraceEvent?
     var events: [TraceEvent]?
     var update: UpdateInfo?
@@ -85,7 +91,8 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         observeNowPlaying()
         if let catalog = AvatarAssets.catalog { appState.avatarLook = catalog.startupLook(saved: appState.avatarLook) }
         orbController = FloatingOrbController(state: appState, onTap: { [weak self] in self?.talkOrInterrupt(from: "the orb") },
-                                              onRightClick: { [weak self] in self?.send("cancel_listening") })
+                                              onRightClick: { [weak self] in self?.send("cancel_listening") },
+                                              onSendText: { [weak self] in self?.sendTextReply($0) })
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = "IppokoStatusItem"
         statusItem.behavior = []  // never let it be removed by a cmd-drag (that hides it with no way back)
@@ -101,6 +108,10 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         popover.behavior = .transient
         popover.animates = true
         popover.contentViewController = NSHostingController(rootView: MenuBarView(state: appState, hotkeys: hotkeySettings, app: self))
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.window === self?.popover.contentViewController?.view.window, EditShortcut.perform(event, in: event.window) else { return event }
+            return nil
+        }
 
         // Redraw the menu bar item on anything it shows (toast = hotkey confirmations, shown there for ~2s; standby <->
         // always-on keeps daemonState "listening", so the live mode counts too). @Published emits before the property
@@ -130,7 +141,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         }
         audioEngine.onPlaybackDone = { [weak self] id in
             self?.send("playback_done", ["id": id])
-            DispatchQueue.main.async { self?.avatarFinishedClip(id) }
+            DispatchQueue.main.async { self?.clipFinished(id) }
         }
         audioEngine.onInputDead = { [weak self] in
             guard let self else { return }
@@ -456,10 +467,25 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         appState.flash(on ? "Listening on" : "Listening off")
     }
 
+    /// Stops the voice, and the tooltip's text where the voice stopped.
+    private func stopSpeaking() {
+        audioEngine.stopPlayback()
+        let now = AppState.uptime
+        appState.updateTranscript(at: now) { $0.stopAll(at: now) }
+    }
+
+    func sendTextReply(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if appState.daemonState == "speaking" { stopSpeaking() }
+        appState.lastTranscript = trimmed
+        send("send_text", ["text": trimmed])
+    }
+
     func talkOrInterrupt(from source: String) {
         switch appState.daemonState {
         case "speaking":
-            audioEngine.stopPlayback()
+            stopSpeaking()
             send("interrupt", ["from": source])
         case "hearing_you":
             // Show the click landed right away; the backend's own state follows within a frame or two
@@ -474,7 +500,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     @discardableResult
     func toggleMute() -> Bool {
         let next = !appState.muted
-        if next { audioEngine.stopPlayback() }
+        if next { stopSpeaking() }
         send("set_muted", ["muted": next])
         return next
     }
@@ -491,7 +517,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         case .holdToTalk:
             guard !appState.pttHeld, !appState.muted else { return }
             appState.pttHeld = true
-            audioEngine.stopPlayback()
+            stopSpeaking()
             send("ptt_start")
         }
     }
@@ -527,23 +553,42 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             let rate = msg.sampleRate ?? 24000
             audioEngine.playPCM(id: id, sampleRate: rate, samples: samples)
             guard rate.isFinite, rate > 0 else { return }
-            let frames = msg.speech == false ? nil : LipFrames(samples: samples, sampleRate: rate)
-            DispatchQueue.main.async { [weak self] in self?.avatarStartsClip(id, frames, duration: Double(samples.count) / rate) }
+            let speech = msg.speech != false, caption = msg.text?.nonEmpty
+            let frames = speech ? LipFrames(samples: samples, sampleRate: rate) : nil
+            let spoken = caption.map { SpokenClip(text: $0, replyId: msg.replyId ?? "",
+                                                  activeWindow: AudibleTranscript.activeSpeechWindow(samples: samples, sampleRate: rate)) }
+            DispatchQueue.main.async { [weak self] in self?.clipQueued(id, frames, spoken, duration: Double(samples.count) / rate) }
         case "stop_playback":
             audioEngine.stopPlayback()
+            let now = AppState.uptime
+            DispatchQueue.main.async { [weak self] in self?.appState.updateTranscript(at: now) { $0.stopAll(at: now) } }
         default:
             DispatchQueue.main.async { [weak self] in self?.apply(msg) }
         }
     }
 
-    /// `frames` is nil for a chime, which takes its turn in the queue without moving the mouth.
-    private func avatarStartsClip(_ id: String, _ frames: LipFrames?, duration: TimeInterval) {
-        let delay = speechTimeline.enqueue(id: id, duration: duration, now: ProcessInfo.processInfo.systemUptime)
-        if let frames { appState.avatarSpeech.send(.clip(frames, delay: delay)) }
+    private struct SpokenClip {
+        let text, replyId: String
+        let activeWindow: (start: TimeInterval, end: TimeInterval)
     }
 
-    private func avatarFinishedClip(_ id: String) {
-        if speechTimeline.finished(id: id, now: ProcessInfo.processInfo.systemUptime) { appState.avatarSpeech.send(.stopped) }
+    /// `frames` is nil for a chime, which takes its turn in the queue without moving the mouth; `spoken` is nil for any
+    /// clip without words to show.
+    private func clipQueued(_ id: String, _ frames: LipFrames?, _ spoken: SpokenClip?, duration: TimeInterval) {
+        let now = AppState.uptime, delay = speechTimeline.enqueue(id: id, duration: duration, now: now)
+        if let frames { appState.avatarSpeech.send(.clip(frames, delay: delay)) }
+        if let spoken {
+            appState.updateTranscript(at: now) {
+                $0.enqueueClip(id: id, replyId: spoken.replyId, text: spoken.text, startTime: now + delay, duration: duration,
+                               activeWindow: spoken.activeWindow)
+            }
+        }
+    }
+
+    private func clipFinished(_ id: String) {
+        let now = AppState.uptime
+        if speechTimeline.finished(id: id, now: now) { appState.avatarSpeech.send(.stopped) }
+        appState.updateTranscript(at: now) { $0.clipFinished(id: id, now: now) }
     }
 
     private func apply(_ msg: BackendMessage) {
@@ -566,8 +611,10 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         case "trace_history": if let all = msg.events { s.trace.replace(all) }
         case "spoke":
             guard let text = msg.text, !text.isEmpty else { return }
-            s.lastSpoken = text
+            s.updateTranscript { $0.receiveFullText(replyId: msg.replyId ?? "", text: text) }
             s.showEmoji(msg.emoji ?? "")
+        case "audible_chunk":
+            if let text = msg.text { s.updateTranscript { $0.receiveAudibleChunk(replyId: msg.replyId ?? "", text: text) } }
         case "state":
             if let m = msg.mode {
                 if m != s.mode && s.backendConnected && modeSeen { s.flash("Mode: \(AppState.modeLabel(m))", seconds: 2.2) }
@@ -576,16 +623,17 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             func assign<T>(_ updates: [(T?, ReferenceWritableKeyPath<AppState, T>)]) {
                 for (value, field) in updates { if let value { s[keyPath: field] = value } }
             }
-            let w = msg.wake
+            let w = msg.wake, hours = msg.workHours
             assign([(msg.mode, \.mode), (msg.state, \.daemonState), (s.restarting ? nil : msg.detail, \.stateDetail), (msg.liveMode, \.liveMode),
                     (msg.liveLabel, \.liveLabel), (msg.voice, \.voicePreset), (msg.focus, \.focusLabel), (msg.music, \.nowPlaying),
                     (msg.personality, \.personality), (msg.customPersona, \.customPersona),
                     (msg.model, \.modelKey), (msg.localModel, \.localModelId), (msg.speechModel, \.speechModelId),
                     (w?.onceTime, \.wakeOnceTime), (w?.onceLabel, \.wakeOnceLabel),
                     (msg.assistantName?.nonEmpty, \.assistantName), (w?.time?.nonEmpty, \.wakeTime),
-                    (w?.earliest?.nonEmpty, \.wakeEarliest), (w?.latest?.nonEmpty, \.wakeLatest)])
+                    (w?.earliest?.nonEmpty, \.wakeEarliest), (w?.latest?.nonEmpty, \.wakeLatest),
+                    (hours?.start?.nonEmpty, \.workStart), (hours?.end?.nonEmpty, \.workEnd)])
             assign([(msg.muted, \.muted), (msg.musicComments, \.musicComments), (msg.autoUpdate, \.autoUpdate), (w?.enabled, \.wakeEnabled),
-                    (s.pttHeld ? nil : msg.listening, \.listeningEnabled)])
+                    (hours?.enabled, \.workHoursEnabled), (s.pttHeld ? nil : msg.listening, \.listeningEnabled)])
             if let usage = msg.usage { s.usage = usage }
             if let pomodoro = msg.pomodoro { s.pomodoro = pomodoro }
             if let speechModels = msg.speechModels { s.speechModels = speechModels }
@@ -848,9 +896,18 @@ func renderUISnapshots(to dir: String) {
         $0.lastReply = "Oh! Testing out the UI elements? Cute. Let me give you something worth watching scroll by..."
         $0.update = UpdateInfo(phase: "ready", current: "v0.4.0", latest: "v0.5.0")
     }
-    let speaking = state(name: "Dopa", daemon: "speaking") {
-        $0.emoji = "😏"
-        $0.lastSpoken = "Oh, hilarious, very clever — and absolutely not what counts as being awake. Swing both legs over the edge of the bed right now and go splash some cold water on your face."
+    let heard = "Oh, hilarious, very clever — and absolutely not what counts as being awake."
+    let reply = heard + " Swing both legs over the edge of the bed right now and go splash some cold water on your face."
+    func speaking(showAll: Bool = false) -> AppState {
+        state(name: "Dopa", daemon: "speaking") {
+            $0.emoji = "😏"
+            $0.backendConnected = true
+            $0.updateTranscript(at: 0) {
+                $0.receiveFullText(replyId: "sample", text: reply)
+                $0.receiveAudibleChunk(replyId: "sample", text: heard)
+                if showAll { $0.toggleMode() }
+            }
+        }
     }
     let standby = state(name: "Dopa", mode: "wake_word", daemon: "listening", live: "wake_word") {
         $0.stateDetail = "Standby — say 'Dopa' to talk"
@@ -882,10 +939,16 @@ func renderUISnapshots(to dir: String) {
     let hk = app.hotkeySettings
     render("settings", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2800))
     render("menu", MenuBarView(state: main, hotkeys: hk, app: app))
-    render("orb", FloatingOrbView(state: speaking, onTap: {}))
-    render("orb_tooltip", OrbTooltipView(state: speaking))
+    render("orb", FloatingOrbView(state: speaking(), onTap: {}))
+    render("orb_tooltip", OrbTooltipView(state: speaking()))
+    render("orb_tooltip_expanded", OrbTooltipView(state: speaking(showAll: true)))
     render("orb_tooltip_long", OrbTooltipView(state: state(name: "Dopa", daemon: "speaking") {
-        $0.lastSpoken = String(repeating: "A long reply keeps going past the bubble's height, so it scrolls instead of being cut off. ", count: 8) + "The end."
+        let long = String(repeating: "A long reply keeps going past the bubble's height, so it scrolls instead of being cut off. ", count: 8) + "The end."
+        $0.backendConnected = true
+        $0.updateTranscript(at: 0) {
+            $0.receiveFullText(replyId: "sample", text: long)
+            $0.receiveAudibleChunk(replyId: "sample", text: long)
+        }
     }))
     render("orb_standby", FloatingOrbView(state: standby, onTap: {}))
     render("orb_always_on", FloatingOrbView(state: alwaysOn, onTap: {}))

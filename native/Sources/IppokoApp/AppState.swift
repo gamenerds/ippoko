@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import IppokoAudioCore
 import IppokoAvatarCore
+import IppokoOrbCore
 import IppokoPomodoroCore
 import SwiftUI
 
@@ -102,6 +103,9 @@ final class AppState: ObservableObject {
     @Published var wakeOnceLabel = ""
     @Published var wakeEarliest = "03:00"
     @Published var wakeLatest = "14:00"
+    @Published var workHoursEnabled = true
+    @Published var workStart = "09:00"
+    @Published var workEnd = "20:00"
     @Published var emoji = ""
     @Published var toast = ""
     @Published var aecEnabled = AppState.stored("aecEnabled", true) { didSet { Self.persist(aecEnabled, "aecEnabled") } }
@@ -134,7 +138,15 @@ final class AppState: ObservableObject {
     @Published var lastTranscript = ""
     let trace = TraceStore()
     @Published var lastReply = ""
-    @Published var lastSpoken = AppState.stored("lastSpoken", "") { didSet { Self.persist(lastSpoken, "lastSpoken") } }
+    /// What was last heard of a reply, kept across restarts.
+    private var lastSpoken = AppState.stored("lastSpoken", "") { didSet { Self.persist(lastSpoken, "lastSpoken") } }
+    private var transcript = AudibleTranscript.seeded(AppState.stored("lastSpoken", ""))
+    private var transcriptTimer: Timer?
+    /// The reply as the orb's tooltip shows it, from `transcript`.
+    @Published private(set) var orbTooltipText = ""
+    @Published private(set) var orbTooltipMode: TranscriptDisplayMode = .audibleOnly
+    @Published private(set) var orbTooltipHasUnheard = false
+    @Published private(set) var orbTooltipHasReply = false
 
     let voicePresets: [(key: String, label: String)] = [
         ("ippoko", "Ippoko (British)"), ("anime", "Anime (Bright & Playful)"), ("anime_warm", "Anime Warm (Bestie)"),
@@ -149,6 +161,38 @@ final class AppState: ObservableObject {
     ]
 
     var personalityDetail: String { personalityPresets.first { $0.key == personality }?.detail ?? "" }
+
+    init() { syncTranscript(at: Self.uptime) }
+
+    /// The clock clip times are on.
+    static var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Applies a change to the reply being spoken and shows it. While a clip plays, the tooltip keeps up with the voice.
+    func updateTranscript(at now: TimeInterval = AppState.uptime, _ change: (inout AudibleTranscript) -> Void) {
+        change(&transcript)
+        syncTranscript(at: now)
+    }
+
+    private func syncTranscript(at now: TimeInterval) {
+        func set<T: Equatable>(_ field: ReferenceWritableKeyPath<AppState, T>, _ value: T) {
+            if self[keyPath: field] != value { self[keyPath: field] = value }
+        }
+        set(\.orbTooltipText, transcript.displayedText(at: now))
+        set(\.orbTooltipMode, transcript.mode)
+        set(\.orbTooltipHasUnheard, transcript.hasUnheardText(at: now))
+        set(\.orbTooltipHasReply, transcript.hasReply)
+        let heard = transcript.audibleText(at: now)
+        if !heard.isEmpty && heard != lastSpoken { lastSpoken = heard }
+        guard transcript.hasActivePlayback(at: now) else {
+            transcriptTimer?.invalidate()
+            transcriptTimer = nil
+            return
+        }
+        guard transcriptTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in self?.syncTranscript(at: Self.uptime) }
+        RunLoop.main.add(timer, forMode: .common)
+        transcriptTimer = timer
+    }
 
     private var emojiClearWork: DispatchWorkItem?
     private var toastWork: DispatchWorkItem?
@@ -203,11 +247,7 @@ final class AppState: ObservableObject {
             .map { g in (g, models.filter { $0.group == g }) }
     }
 
-    var orbTooltip: String {
-        let said = lastSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !said.isEmpty else { return "\(assistantName) · click to talk, drag to move" }
-        return "\(assistantName): \(said)"
-    }
+    var workHoursLabels: (start: String, end: String)? { WorkHoursDisplay.labels(enabled: workHoursEnabled, start: workStart, end: workEnd) }
 
     var initial: String { assistantName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1).uppercased().nonEmpty ?? "J" }
 

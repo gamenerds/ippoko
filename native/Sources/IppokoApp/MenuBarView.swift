@@ -10,6 +10,8 @@ struct MenuBarView: View, AppControls {
     @ObservedObject var state: AppState
     @ObservedObject var hotkeys: HotkeySettings
     let app: IppokoAppDelegate
+    @State private var replyDraft = ""
+    @FocusState private var replyFocused: Bool
 
     var body: some View {
         let speaking = state.daemonState == "speaking", holdKey = hotkeys.label(.holdToTalk)
@@ -80,6 +82,7 @@ struct MenuBarView: View, AppControls {
                 .onTapGesture { app.openActivity() }
                 .help("Open activity history")
             }
+            replyRow
             Divider()
             switchRow("Floating Status Orb", isOn: orb)
             Divider()
@@ -105,6 +108,31 @@ struct MenuBarView: View, AppControls {
         }
         .padding(14)
         .frame(width: 360)
+    }
+
+    private var canSendReply: Bool { state.backendConnected && !replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private var replyRow: some View {
+        HStack(spacing: 6) {
+            TextField("Type a reply…", text: $replyDraft)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .focused($replyFocused)
+                .onSubmit(sendReply)
+            Button(action: sendReply) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 16)) }
+                .buttonStyle(.plain)
+                .foregroundStyle(canSendReply ? Color.accentColor : Color.secondary.opacity(0.5))
+                .disabled(!canSendReply)
+                .help("Send")
+        }
+        // A menu bar app is never in front on its own, and the keys go to whatever is.
+        .onChange(of: replyFocused) { if replyFocused { NSApp.activate(ignoringOtherApps: true) } }
+    }
+
+    private func sendReply() {
+        guard canSendReply else { return }
+        app.sendTextReply(replyDraft)
+        replyDraft = ""
     }
 
     private func infoRow<Trailing: View>(_ symbol: String, _ tint: Color, _ label: String, text: Color = .primary,

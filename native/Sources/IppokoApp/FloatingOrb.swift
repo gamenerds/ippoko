@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import IppokoAvatarCore
+import IppokoOrbCore
 import SwiftUI
 
 struct FloatingOrbView: View {
@@ -63,12 +64,24 @@ struct FloatingOrbView: View {
                 }
             }
             VStack(alignment: .leading, spacing: 0) {
-                Text(state.assistantName).font(.system(size: 11, weight: .semibold))
+                Text(state.assistantName).font(.system(size: 11, weight: .semibold)).lineLimit(1).fixedSize()
                 Text(statusText)
                     .font(.system(size: 10))
                     .foregroundStyle(state.toast.isEmpty ? .secondary : .primary)
                     .lineLimit(1)
                     .fixedSize()
+            }
+            if let hours = state.workHoursLabels {
+                Rectangle().fill(Color.primary.opacity(0.14)).frame(width: 1, height: 20)
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(hours.start)
+                    Text(hours.end)
+                }
+                .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .fixedSize()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Work hours \(hours.start) to \(hours.end)")
             }
         }
         .padding(.horizontal, 12)
@@ -97,10 +110,17 @@ struct FloatingOrbView: View {
     static let margin: CGFloat = 6
 }
 
-/// Lives in its own panel so hovering never resizes (and so never shifts) the orb's.
+/// Lives in its own panel so hovering never resizes (and so never shifts) the orb's. The reply shows as it is heard;
+/// clicking it shows all of it. The field below takes a typed reply.
 struct OrbTooltipView: View {
     @ObservedObject var state: AppState
+    var onToggleShowAll: () -> Void = {}
+    var onSendText: (String) -> Void = { _ in }
+    var onReplyFocused: () -> Void = {}
+    var onEscape: () -> Void = {}
     @State private var atBottom = true
+    @State private var replyDraft = ""
+    @FocusState private var replyFocused: Bool
 
     /// Transparent room around the bubble for its shadow.
     static let margin: CGFloat = 16
@@ -116,17 +136,45 @@ struct OrbTooltipView: View {
             .height)
     }
 
+    private var speech: String {
+        if !state.orbTooltipText.isEmpty { return "\(state.assistantName): \(state.orbTooltipText)" }
+        return state.orbTooltipHasReply ? "\(state.assistantName): …" : "\(state.assistantName) · click to talk, drag to move"
+    }
+
+    private var modeCue: String? {
+        switch state.orbTooltipMode {
+        case .showAll: return "Showing all · click for audible"
+        case .audibleOnly: return state.orbTooltipHasUnheard ? "Click to show all" : nil
+        }
+    }
+
+    private var trimmedDraft: String { replyDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canSend: Bool { !trimmedDraft.isEmpty && state.backendConnected }
+
     var body: some View {
-        let text = state.orbTooltip, long = text.count > 44
-        let scrolls = long && Self.textHeight(text) > Self.maxTextHeight
-        let textWidth: CGFloat? = scrolls ? Self.width - Self.scrollbarGutter : (long ? Self.width : nil)
+        VStack(alignment: .leading, spacing: 8) {
+            speechArea
+            Divider()
+            replyBar
+        }
+            .frame(width: Self.width)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+            .padding(Self.margin)
+    }
+
+    private var speechArea: some View {
+        let text = speech, scrolls = Self.textHeight(text) > Self.maxTextHeight
         let label = Text(text)
             .font(Font(Self.font))
             .multilineTextAlignment(.leading)
             .lineLimit(nil)
-            .fixedSize(horizontal: !long, vertical: true)
-            .frame(width: textWidth, alignment: .leading)
-        Group {
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: scrolls ? Self.width - Self.scrollbarGutter : Self.width, alignment: .leading)
+        return VStack(alignment: .leading, spacing: 4) {
             if scrolls {
                 // Past the cap it scrolls, and follows the reply to its end while the user stays at the bottom.
                 ScrollViewReader { proxy in
@@ -151,13 +199,63 @@ struct OrbTooltipView: View {
             } else {
                 label
             }
+            if let modeCue {
+                Text(modeCue).font(.system(size: 10, weight: .medium)).foregroundStyle(.tint)
+            }
         }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
-            .padding(Self.margin)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onToggleShowAll)
+    }
+
+    private var replyBar: some View {
+        HStack(spacing: 6) {
+            TextField("Reply to \(state.assistantName)…", text: $replyDraft)
+                .textFieldStyle(.plain)
+                .font(Font(Self.font))
+                .focused($replyFocused)
+                .onSubmit(send)
+                .onExitCommand(perform: onEscape)
+            Button(action: send) {
+                Image(systemName: "arrow.up.circle.fill").font(.system(size: 16))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(canSend ? Color.accentColor : Color.secondary.opacity(0.5))
+            .disabled(!canSend)
+            .help("Send")
+        }
+        .onChange(of: replyFocused) { if replyFocused { onReplyFocused() } }
+    }
+
+    private func send() {
+        guard canSend else { return }
+        onSendText(trimmedDraft)
+        replyDraft = ""
+    }
+}
+
+/// The tooltip's panel takes key focus for its reply field only, so hovering never takes the keyboard from the user's
+/// app. It stays non-activating: typing a reply leaves that app in front.
+final class KeyablePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        EditShortcut.perform(event, in: self) || super.performKeyEquivalent(with: event)
+    }
+}
+
+/// Ippoko has no main menu, so nothing else maps ⌘X, ⌘C, ⌘V, ⌘A and ⌘Z onto a text field.
+enum EditShortcut {
+    private static let actions: [String: Selector] = [
+        "x": #selector(NSText.cut(_:)), "c": #selector(NSText.copy(_:)), "v": #selector(NSText.paste(_:)),
+        "a": #selector(NSText.selectAll(_:)), "z": Selector(("undo:")),
+    ]
+
+    static func perform(_ event: NSEvent, in window: NSWindow? = nil) -> Bool {
+        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+              let action = actions[event.charactersIgnoringModifiers?.lowercased() ?? ""] else { return false }
+        if let responder = window?.firstResponder, responder.tryToPerform(action, with: nil) { return true }
+        return NSApp.sendAction(action, to: nil, from: nil)
     }
 }
 
@@ -210,24 +308,27 @@ final class HoverTrackingView: NSView {
 final class FloatingOrbController {
     private var panel: NSPanel?
     private var hosting: NSHostingView<FloatingOrbView>?
-    private var tooltipPanel: NSPanel?
+    private var tooltipPanel: KeyablePanel?
     private var tooltipHosting: NSHostingView<OrbTooltipView>?
     private var observers: [Any?] = []
     private var resizeSub: AnyCancellable?
     private var dragGrabOffset: NSPoint?
     private var hoveringOrb = false
     private var hoveringTooltip = false
+    /// The reply field has the keyboard, which keeps the tooltip open wherever the mouse goes.
+    private var composingReply = false
     private var hoverWork: DispatchWorkItem?
     private var hideWork: DispatchWorkItem?
     private var savedPlacement = UserDefaults.standard.data(forKey: OrbPlacement.key)
         .flatMap { try? JSONDecoder().decode(OrbPlacement.self, from: $0) }
     private let state: AppState
-    private let onTap: () -> Void, onRightClick: () -> Void
+    private let onTap: () -> Void, onRightClick: () -> Void, onSendText: (String) -> Void
 
-    init(state: AppState, onTap: @escaping () -> Void, onRightClick: @escaping () -> Void) {
+    init(state: AppState, onTap: @escaping () -> Void, onRightClick: @escaping () -> Void, onSendText: @escaping (String) -> Void = { _ in }) {
         self.state = state
         self.onTap = onTap
         self.onRightClick = onRightClick
+        self.onSendText = onSendText
     }
 
     func setVisible(_ visible: Bool) {
@@ -252,14 +353,17 @@ final class FloatingOrbController {
         container.autoresizesSubviews = false
         container.onHoverChange = { [weak self] inside in self?.hoverChanged(inside) }
         container.addSubview(hosting)
-        let p = Self.floatingPanel(container)
+        let p = Self.floatingPanel(container, NSPanel.self)
         p.allowsToolTipsWhenApplicationIsInactive = true
         self.hosting = hosting
         panel = p
         applyPlacement()
 
         resizeSub = Publishers.MergeMany(state.$toast.changed, state.$daemonState.changed, state.$pttHeld.changed,
-                                         state.$assistantName.changed, state.$lastSpoken.changed, state.$showAvatar.changed)
+                                         state.$assistantName.changed, state.$showAvatar.changed,
+                                         state.$workHoursEnabled.changed, state.$workStart.changed, state.$workEnd.changed,
+                                         state.$orbTooltipText.changed, state.$orbTooltipMode.changed, state.$orbTooltipHasUnheard.changed,
+                                         state.$orbTooltipHasReply.changed)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.fitToContent()
@@ -275,8 +379,8 @@ final class FloatingOrbController {
         })
     }
 
-    private static func floatingPanel(_ content: NSView) -> NSPanel {
-        let p = NSPanel(contentRect: content.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    private static func floatingPanel<Panel: NSPanel>(_ content: NSView, _ type: Panel.Type) -> Panel {
+        let p = Panel(contentRect: content.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.contentView = content
         p.isOpaque = false
         p.backgroundColor = .clear
@@ -358,9 +462,9 @@ final class FloatingOrbController {
 
     private func scheduleHideTooltip() {
         hideWork?.cancel()
-        guard !hoveringOrb && !hoveringTooltip else { return }
+        guard !hoveringOrb && !hoveringTooltip && !composingReply else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.hoveringOrb, !self.hoveringTooltip else { return }
+            guard let self, !self.hoveringOrb, !self.hoveringTooltip, !self.composingReply else { return }
             self.hideTooltip()
         }
         hideWork = work
@@ -369,25 +473,48 @@ final class FloatingOrbController {
 
     private func showTooltip() {
         guard panel?.isVisible == true, dragGrabOffset == nil else { return }
-        if tooltipPanel == nil {
-            let hosting = NSHostingView(rootView: OrbTooltipView(state: state))
-            // A plain container, as for the orb: the hosting view must not resize the window on its own
-            let container = HoverTrackingView(frame: NSRect(origin: .zero, size: hosting.fittingSize))
-            container.inset = OrbTooltipView.margin
-            container.autoresizesSubviews = false
-            container.onHoverChange = { [weak self] inside in self?.tooltipHoverChanged(inside) }
-            container.addSubview(hosting)
-            tooltipHosting = hosting
-            tooltipPanel = Self.floatingPanel(container)
-        }
+        if tooltipPanel == nil { makeTooltipPanel() }
         placeTooltip()
         tooltipPanel?.orderFrontRegardless()
     }
 
+    private func makeTooltipPanel() {
+        let state = state
+        let hosting = NSHostingView(rootView: OrbTooltipView(
+            state: state,
+            onToggleShowAll: { state.updateTranscript { $0.toggleMode() } },
+            onSendText: { [weak self] in self?.onSendText($0) },
+            onReplyFocused: { [weak self] in self?.beginComposing() },
+            onEscape: { [weak self] in self?.hideTooltip() }))
+        // A plain container, as for the orb: the hosting view must not resize the window on its own
+        let container = HoverTrackingView(frame: NSRect(origin: .zero, size: hosting.fittingSize))
+        container.inset = OrbTooltipView.margin
+        container.autoresizesSubviews = false
+        container.onHoverChange = { [weak self] inside in self?.tooltipHoverChanged(inside) }
+        container.addSubview(hosting)
+        let p = Self.floatingPanel(container, KeyablePanel.self)
+        // Only a click in the reply field takes the keyboard; a click on the reply text just toggles what it shows.
+        p.becomesKeyOnlyIfNeeded = true
+        observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: p, queue: .main) { [weak self] _ in
+            self?.composingReply = false
+            self?.scheduleHideTooltip()
+        })
+        tooltipHosting = hosting
+        tooltipPanel = p
+    }
+
+    private func beginComposing() {
+        composingReply = true
+        hideWork?.cancel()
+        tooltipPanel?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Ordering the panel out also hands the keyboard back to the user's app.
     private func hideTooltip() {
         hoverWork?.cancel()
         hideWork?.cancel()
         hoveringTooltip = false
+        composingReply = false
         tooltipPanel?.orderOut(nil)
     }
 
