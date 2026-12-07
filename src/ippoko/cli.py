@@ -233,7 +233,7 @@ def _cmd_voice(config: IppokoConfig, args: argparse.Namespace) -> int | None:
 def _cmd_music(_config: IppokoConfig, _args: argparse.Namespace) -> int | None:
     np_info = get_now_playing()
     if not np_info.playing:
-        console.print("[yellow]No music currently detected (checks nowplaying-cli, Spotify, Apple Music).[/yellow]")
+        console.print("[yellow]No music currently detected (checks Spotify, Apple Music).[/yellow]")
         return
     _panel(_kv(("Track", np_info.track or "(unknown)"), ("Artist", np_info.artist or "(unknown)"), ("Source", np_info.app)),
            "Now Playing (Detected Locally)", "magenta")

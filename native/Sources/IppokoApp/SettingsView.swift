@@ -75,7 +75,7 @@ struct SettingsView: View, AppControls {
                 liveListenRow
                 toggle("Listening", "When off, \(name) ignores the mic until you hold \(holdKey.isEmpty ? "the hold-to-talk key" : holdKey). Replies and reminders still play.", listening)
                 toggle("Hardware echo cancellation", "Lets you interrupt \(name) out loud on speakers. Automatically skipped on headphones and Bluetooth; changing it restarts \(name).", aec)
-                toggle("Comment on music sometimes", "Now and then \(name) remarks on what you're playing (read from Spotify / Music / browser, not the mic).",
+                toggle("Comment on music sometimes", "Now and then \(name) remarks on what you're playing (read from Spotify / Music, not the mic).",
                        Binding(state.musicComments) { update(\.musicComments, $0, "set_music_comments", ["enabled": $0]) })
                 Toggle("Floating status orb", isOn: orb)
             }

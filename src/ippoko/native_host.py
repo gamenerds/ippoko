@@ -107,7 +107,7 @@ class NativeHost:
         except Exception as exc:
             log.debug("Live listen state failed: %s", exc)
         try:
-            focus, usage, playing = d.registry.get_focus(), d.registry.load_usage(), d.music.current(poll=False)
+            focus, usage, playing = d.registry.get_focus(), d.registry.load_usage(), d.music.current()
             out.update(
                 focus=focus_label(focus, cfg),
                 music=playing.label[:60] if playing.playing and playing.label else "",

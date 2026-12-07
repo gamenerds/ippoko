@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -16,139 +16,16 @@ import numpy as np
 import pytest
 
 import ippoko.memory_tidy as tidy_mod
-import ippoko.music as music_mod
 import ippoko.scheduler as scheduler_mod
 import ippoko.tts as tts_mod
-from helpers import DAY, at, make_daemon, make_host, wait_for, wake_detector
+from helpers import DAY, at, wake_detector
 from ippoko.config import DEFAULT_VOICE_PRESET, IppokoConfig, parse_iso
 from ippoko.file_watch import FileWatcher
 from ippoko.memory import MemoryStore
 from ippoko.memory_tidy import TidyResult, plan_tidy, read_review_items, tidy_memory
-from ippoko.music import MusicMonitor, NowPlaying
 from ippoko.nudges import is_work_time, should_nudge
 from ippoko.promises import hold_proactive
-from ippoko.registry import ThreadRegistry
 from ippoko.tts import VOICE_PRESETS, SpeechSynthesizer
-
-BROWSER = NowPlaying(playing=True, artist="Khruangbin", track="Maria También", app="MediaRemote")
-SPOTIFY = NowPlaying(playing=True, artist="Travis Scott", track="Burn", app="Spotify")
-
-
-@pytest.fixture()
-def media_remote(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    fake = SimpleNamespace(now=None, calls=0)
-
-    def query() -> NowPlaying | None:
-        fake.calls += 1
-        return fake.now
-
-    def no_applescript(*_a: object) -> None:
-        raise AssertionError("Spotify / Music must not be polled over AppleScript once the app pushes events")
-
-    monkeypatch.setattr(music_mod, "_query_nowplaying_cli", query)
-    monkeypatch.setattr(music_mod, "_query_scriptable_player", no_applescript)
-    return fake
-
-
-def test_browser_track_found_at_launch_updates_when_it_stops_and_changes(media_remote: SimpleNamespace) -> None:
-    mon = MusicMonitor(enabled=True)
-    heard: list[NowPlaying] = []
-    mon.on_change(heard.append)
-    mon.update(BROWSER)
-    t0 = datetime(2026, 12, 6, 10, 0)
-
-    media_remote.now = None
-    assert not mon.current(now=t0).playing
-    assert heard[-1] == NowPlaying(playing=False)
-
-    next_track = NowPlaying(playing=True, artist="Bonobo", track="Kerala", app="MediaRemote")
-    media_remote.now = next_track
-    assert mon.current(now=t0 + timedelta(seconds=10)) == next_track
-    assert heard[-1] == next_track
-
-
-def test_browser_track_shows_while_spotify_is_paused(media_remote: SimpleNamespace) -> None:
-    mon = MusicMonitor(enabled=True)
-    mon.update(NowPlaying(playing=False, app="Spotify"))
-    media_remote.now = BROWSER
-    assert mon.current(now=datetime(2026, 12, 6, 10, 0)) == BROWSER
-
-
-def test_pushed_spotify_track_is_served_without_polling(media_remote: SimpleNamespace) -> None:
-    mon = MusicMonitor(enabled=True)
-    mon.update(SPOTIFY)
-    media_remote.now = BROWSER
-    t0 = datetime(2026, 12, 6, 10, 0)
-    assert mon.current(now=t0) == SPOTIFY and mon.current(now=t0 + timedelta(minutes=5)) == SPOTIFY
-    assert media_remote.calls == 0
-
-
-def test_evented_media_remote_poll_is_throttled(media_remote: SimpleNamespace) -> None:
-    mon = MusicMonitor(enabled=True)
-    mon.update(NowPlaying(playing=False, app="Spotify"))
-    t0 = datetime(2026, 12, 6, 10, 0)
-    for sec in (0, 1, 2, 3):
-        mon.current(max_age_sec=8.0, now=t0 + timedelta(seconds=sec))
-    assert media_remote.calls == 1
-    mon.current(max_age_sec=8.0, now=t0 + timedelta(seconds=9))
-    assert media_remote.calls == 2
-
-
-def test_app_state_push_reads_music_without_deadlocking_on_a_browser_track(tmp_path: Path, media_remote: SimpleNamespace) -> None:
-    cfg = IppokoConfig(root_dir=tmp_path)
-    music = MusicMonitor(enabled=True)
-    music.update(NowPlaying(playing=False))
-    d = make_daemon(cfg, music=music, memory=MemoryStore(cfg), registry=ThreadRegistry(cfg), _music_changed=threading.Event())
-    host = make_host(cfg, d)
-    d._on_changed = host._push_state
-    music.on_change(d._on_music_changed)
-    media_remote.now = BROWSER
-
-    push = threading.Thread(target=host._push_state, daemon=True)
-    push.start()
-    push.join(2)
-    assert not push.is_alive(), "pushing state must not wait on the Now Playing poll it starts"
-    assert wait_for(lambda: any(c.args[0].get("music") == BROWSER.label for c in host.bridge.send.call_args_list))
-
-
-def test_a_stale_browser_poll_cannot_overwrite_a_newer_spotify_event(monkeypatch: pytest.MonkeyPatch) -> None:
-    mon = MusicMonitor(enabled=True)
-    heard: list[NowPlaying] = []
-    mon.on_change(heard.append)
-    mon.update(NowPlaying(playing=False, app="Spotify"))
-    started, release = threading.Event(), threading.Event()
-
-    def slow_query() -> NowPlaying:
-        started.set()
-        release.wait(5)
-        return BROWSER
-
-    monkeypatch.setattr(music_mod, "_query_nowplaying_cli", slow_query)
-    mon.current(now=datetime(2026, 12, 6, 10, 0), poll=False)
-    assert started.wait(2)
-    mon.update(SPOTIFY)
-    release.set()
-    assert wait_for(lambda: not mon._polling)
-    assert mon.current(now=datetime(2026, 12, 6, 10, 1), poll=False) == SPOTIFY
-    assert heard[-1] == SPOTIFY and BROWSER not in heard
-
-
-def test_a_delayed_scheduled_poll_cannot_erase_a_newer_spotify_event(media_remote: SimpleNamespace) -> None:
-    mon = MusicMonitor(enabled=True)
-    heard: list[NowPlaying] = []
-    mon.on_change(heard.append)
-    mon.update(NowPlaying(playing=False, app="Spotify"))
-    scheduled: list[tuple[int, bool]] = []
-    mon._start_poll = lambda gen, evented: scheduled.append((gen, evented))
-
-    mon.current(now=datetime(2026, 12, 6, 10, 0), poll=False)
-    assert len(scheduled) == 1
-    mon.update(SPOTIFY)
-    media_remote.now = None
-    mon._poll(*scheduled[0])
-    assert media_remote.calls == 0
-    assert mon.current(now=datetime(2026, 12, 6, 10, 1), poll=False) == SPOTIFY
-    assert heard[-1] == SPOTIFY
 
 
 @pytest.mark.parametrize(

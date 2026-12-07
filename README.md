@@ -74,7 +74,7 @@ Any compatible Hugging Face MLX repo ID can also be set directly in `config.toml
   - Local-hub replies are spoken from their first finished sentence, while the model still writes the rest. Interrupting the speech also stops the model. Replies that start a build are spoken once they are complete.
   - Barge-in interrupts playback the moment you speak (automatically enabled on headphones/AirPods and whenever hardware AEC is active).
 - **Music awareness (`src/ippoko/music.py`):**
-  - Reads live macOS Now Playing from Spotify, Apple Music, `nowplaying-cli`, and browser tabs so song lyrics are ignored and Ippoko can drop an occasional 1-sentence comment on a new track.
+  - Reads live macOS Now Playing from Spotify and Apple Music so song lyrics are ignored and Ippoko can drop an occasional 1-sentence comment on a new track.
 - **Renameable + expressive voices (`src/ippoko/tts.py`):**
   - Ships with **Dopa** as the default assistant and wake word (chosen for reliable Whisper wake detection), and can be renamed to anything (`uv run ippoko rename Nova --personality cozy_pal --voice cozy`).
   - Built-in Kokoro voice presets and blends (`ippoko`, `anime`, `anime_warm`, `anime_soft`, `cozy`, `playful`, `bro`). `playful` is the default.
