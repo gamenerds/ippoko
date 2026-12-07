@@ -726,3 +726,95 @@ def test_malformed_hub_session_is_ignored_cleanly(tmp_path: Path, bad_session: d
     hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
     assert hub.send("hello", now=NOW).reply == "Okay."
     assert len(brain.calls[-1]["messages"]) == 2, "corrupt prior history was discarded"
+
+
+DESCRIPTION = "A red fox on a green hill at sunset, flat vector art, 1024 square."
+
+
+class PlanningBrain(FakeChatBrain):
+    """A chat model plus a tools model that answers every turn with `plan`."""
+
+    def __init__(self, replies: list[str | None], plan: str = "{}", judge: str = "send") -> None:
+        super().__init__(replies)
+        self.plan, self.judge, self.planner_prompts = plan, judge, []
+
+    def plan_actions(self, _system: str, user: str) -> str:
+        self.planner_prompts.append(user)
+        return self.plan
+
+    def classify_setting(self, _system: str, _text: str, **_kw: object) -> str:
+        return self.judge
+
+
+def _client_with_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, brain: FakeChatBrain, *, cloud: bool = False):
+    cfg = IppokoConfig(root_dir=tmp_path)
+    if cloud:
+        cfg.routing.hub_backend = "cloud"
+    mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
+    reg.register_thread(TrackedThread("thread:img-7", "Build: Create Image From Description", role="build",
+                                      project_name="image-marks-eval", thought_level="high", status="completed"))
+    client = T3CodeClient(cfg, mem, reg, local_brain=brain)
+    sent: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(client, "_run_t3_cli", lambda cmd, stdin, *, wait=True: sent.append((cmd, stdin)) or
+                        T3Reply("thread:img-7", "", "running"))
+    return client, reg, sent
+
+
+def test_the_tools_model_picks_the_thread_and_the_voice_model_writes_what_it_gets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reply = json.dumps({"speak": "Sent it over!", "listen_mode": "conversation", "thread_message": f"Make this image: {DESCRIPTION}"})
+    brain = PlanningBrain([reply], plan='{"send_to_thread":"Build: Create Image From Description"}')
+    client, reg, sent = _client_with_worker(tmp_path, monkeypatch, brain)
+
+    r = client.send_hub_message("send that to the build thread, not to me", now=NOW)
+
+    assert '"Build: Create Image From Description" (image-marks-eval, completed)' in brain.planner_prompts[-1]
+    assert 'build thread "Build: Create Image From Description"' in _last_prompt(brain)
+    assert len(sent) == 1
+    cmd, stdin = sent[0]
+    assert cmd[1:3] == ["thread", "send"] and "thread:img-7" in cmd
+    assert DESCRIPTION in stdin
+    assert r.reply == "Sent it over!" and r.launched_async is True
+    assert reg.get_thread("thread:img-7").status == "running", "the watcher reports back when the worker answers"
+
+
+@pytest.mark.parametrize(
+    ("plan", "judge"),
+    [("{}", "send"), ('{"send_to_thread":"Build: Create Image From Description"}', "chat")],
+    ids=["the tools model picks no thread", "the judge says it's chat"],
+)
+def test_nothing_is_sent_unless_both_models_agree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plan: str, judge: str
+) -> None:
+    reply = '{"speak":"Got it! Sending to the build thread.","listen_mode":"conversation","thread_message":"hi"}'
+    client, _, sent = _client_with_worker(tmp_path, monkeypatch, PlanningBrain([reply], plan=plan, judge=judge))
+    client.send_hub_message("how is the image coming along?", now=NOW)
+    assert sent == [], "the voice model alone can't send"
+    assert "build thread" not in _last_prompt(client._get_local_hub().brain), "the voice model isn't told to write one"
+
+
+def test_the_cloud_hub_can_message_a_worker_by_title(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ippoko.t3_client import ThreadMessage
+
+    client, _, sent = _client_with_worker(tmp_path, monkeypatch, FakeChatBrain([]), cloud=True)
+    hub_reply = T3Reply("thread:hub", "Sent!", "completed", send_to_thread=ThreadMessage("image description", DESCRIPTION))
+    monkeypatch.setattr(client, "_start_new_hub_thread", lambda *_a, **_k: hub_reply)
+    assert client.send_hub_message("send the description to the image build", now=NOW).reply == "Sent!"
+    assert len(sent) == 1 and "thread:img-7" in sent[0][0] and DESCRIPTION in sent[0][1]
+
+
+def test_a_mid_conversation_rollover_keeps_the_latest_exchange(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.routing.hub_max_turns = 5
+    turns = [json.dumps({"speak": f"Reply {i}", "listen_mode": "conversation"}) for i in range(5)]
+    brain = PlanningBrain([*turns, "Summary.", '{"speak":"Sending.","listen_mode":"conversation"}'])
+    hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
+    for i in range(5):
+        hub.send(f"Turn {i}", now=NOW)
+    hub.send("send that to the build thread", now=NOW)
+
+    assert "Local hub summary: Summary." in hub.registry.read_rolling_context()
+    seen = [m["content"] for m in brain.calls[-1]["messages"][1:-1]]
+    assert seen == ["User (spoken): Turn 4", '{"speak":"Reply 4","listen_mode":"conversation"}']
+    assert "Reply 4" in brain.planner_prompts[-1]

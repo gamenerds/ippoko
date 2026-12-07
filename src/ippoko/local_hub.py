@@ -26,6 +26,7 @@ from ippoko.router import discover_projects
 from ippoko.screens import asks_about_screen, capture_screens
 from ippoko.t3_client import (
     T3Reply,
+    ThreadMessage,
     _awake_from_output,
     _escalate_build_from_output,
     _field,
@@ -506,7 +507,7 @@ def _extract_balanced_object(text: str) -> str | None:
 
 _REPLY_KEYS = (
     "speak", "listen_mode", "session_timeout_sec", "pause_tolerance_sec", "checkin_phrase", "volume", "awake_confirmed",
-    "quiet_until", "screen_activity", "escalate_build", "file_updates",
+    "quiet_until", "screen_activity", "escalate_build", "file_updates", "thread_message",
 )
 _REPLY_KEY = f"(?:{'|'.join(_REPLY_KEYS)})"
 _CONTROL_TOKEN = re.compile(r"</?s>|\[/?(?:INST|TOOL_CALLS|AVAILABLE_TOOLS|SYSTEM_PROMPT)\]|<\|[a-z_]+\|>")
@@ -654,6 +655,7 @@ Return ONE JSON object with only the actions that line orders. Questions, chat, 
 
 volume: ONLY when told to change loudness: "up" (a bit louder)|"down" (a bit quieter)|"max"|"*2" (double)|"*0.5" (half)|"+50%"|"-30%"|"+10"|"-10" (points)|"40" (exact level)
 escalate_build: {{"task","project"}} ONLY when told to write, fix or build code, or when they accept the assistant's offer to. "I'm coding" or "I'm building X" is their own work: {{}}. Projects: {_known_project_aliases(config)}
+send_to_thread: "<title from [Build threads]>" when told to send, pass on, forward or tell something to a build thread, worker or agent that already exists, finished ones too. New work is escalate_build
 awake_confirmed: true ONLY for "I'm up", "out of bed" or "at my desk"; false for "still in bed" or "not up". "good morning" is neither: {{}}
 file_updates: list, ONLY when told to add, save, change, complete or remember something, never to log a chat, request or mood:
 "file":"goals" add(section today|week|north_star|why, text) ONLY when told to add a goal or answering the assistant's question about goals; a goal is a task still to do ("Apply to Sony"), never a past or passing action. complete(match) when they say they did one of the [Open goals]. Their news ("I applied to 3 jobs", "grabbing coffee") is no goal: {{}}
@@ -690,6 +692,16 @@ User: Speak up and fix the Ippoko menu.
 {{"volume":"up","escalate_build":{{"task":"Fix the Ippoko menu","project":"ippoko"}}}}
 User: Fix the login bug in Ippoko.
 {{"escalate_build":{{"task":"Fix the login bug in Ippoko","project":"ippoko"}}}}
+[Build threads: "Build: Fix the Ippoko menu" (ippoko, running)]
+User: Tell the menu build to add a test too.
+{{"send_to_thread":"Build: Fix the Ippoko menu"}}
+[Build threads: "Build: Draw a logo" (scratch, completed)]
+[Previous turn, already handled | User: describe it | Assistant: A red fox on a green hill, flat vector, 512 square.]
+User: Send that to the build thread, not to me.
+{{"send_to_thread":"Build: Draw a logo"}}
+[Build threads: "Build: Draw a logo" (scratch, completed)]
+User: How's the logo coming along?
+{{}}
 User: 20 percent quieter.
 {{"volume":"-20%"}}
 User: Tell me a story.
@@ -747,6 +759,23 @@ User: I'm worried about my goals -> chat
 User: pretend you're a knight -> chat"""
 
 
+SEND_JUDGE_PROMPT = """A voice assistant can pass messages to its background build threads (coding or art agents). Read the assistant's previous line and what the user just said (speech recognition, may be garbled). Did the user order something sent to a build thread?
+
+Reply with exactly one word:
+send   they tell it to send, pass on, forward or tell something to a build thread, worker or agent, or complain it wasn't sent
+chat   anything else: asking how a build is going, chat, praise, roleplay, feelings, new work for a new build
+
+Examples:
+User: send that to the build thread -> send
+User: tell the orb build to add a test too -> send
+User: you didn't send anything to the build thread -> send
+Assistant: Want me to pass that to the logo build? / User: yes -> send
+User: how's the image coming along? -> chat
+User: is the build done yet? -> chat
+User: I love that description -> chat
+User: fix the login bug in Ippoko -> chat"""
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -769,6 +798,10 @@ _PACING_NOTE = (
 _EXECUTED_NOTE = (
     "[Already executed before your reply:\n{results}\nReply naturally in character knowing these are ALREADY done. "
     "Report the real result; never say 'let me do that' or 'increasing volume'.]"
+)
+_SEND_TO_THREAD_NOTE = (
+    "[You are sending a message to the build thread \"{title}\". It can't see this chat: put the complete message for "
+    "it in `thread_message`, with every detail it needs from this conversation. In `speak`, tell the user you sent it.]"
 )
 _BUILD_STARTED_NOTE = (
     "[The build has only just started and will take a while: nothing is fixed or built yet. Say you started it and will "
@@ -1014,7 +1047,10 @@ class LocalVoiceHub:
         if self._history:
             last_turn = f"[Previous turn, already handled | {self._history[-2]['content'][:200]} | Assistant: {self._last_reply()[:300]}]"
         open_goals = f"[Open goals: {'; '.join(unchecked_priorities(self.memory.read_goals(), limit=20)) or 'none'}]"
-        user_prompt = "\n".join(b for b in (time_header, open_goals, last_turn, f"User: {spoken_text}") if b)
+        workers = self.registry.list_threads(include_hub=False, limit=5)
+        listed = "; ".join(f'"{t.title}" ({t.project_name}, {t.status})' for t in workers)
+        threads = f"[Build threads: {listed}]" if workers else ""
+        user_prompt = "\n".join(b for b in (time_header, open_goals, threads, last_turn, f"User: {spoken_text}") if b)
         try:
             raw = self.brain.plan_actions(build_tool_planner_prompt(self.config), user_prompt)
             plan = parse_hub_json(raw or "")
@@ -1027,10 +1063,10 @@ class LocalVoiceHub:
             return None
 
     def _confirm_plan(self, plan: dict[str, Any], spoken_text: str) -> dict[str, Any]:
-        """Drop builds, file updates and wake-up signals the one-question judges disagree with: the planner over-reports them."""
+        """Drop builds, file updates, messages and wake-up signals the one-question judges disagree with: the planner over-reports them."""
         last_line = self._last_reply()
+        heard = f"Assistant: {last_line[-240:]} / User: {spoken_text}" if last_line else f"User: {spoken_text}"
         if plan.get("file_updates"):
-            heard = f"Assistant: {last_line[-240:]} / User: {spoken_text}" if last_line else f"User: {spoken_text}"
             if not self.brain.classify_setting(SAVE_JUDGE_PROMPT, heard, max_tokens=3).lower().startswith("save"):
                 del plan["file_updates"]
             elif any(_is_goal_add(u) for u in plan["file_updates"]) and not self.brain.classify_setting(
@@ -1045,6 +1081,11 @@ class LocalVoiceHub:
                 plan["escalate_build"] = {"task": build.task, "project": project or build.project}
             else:
                 del plan["escalate_build"]
+        if named := str(plan.pop("send_to_thread", None) or "").strip():
+            if not self.brain.classify_setting(SEND_JUDGE_PROMPT, heard, max_tokens=3).lower().startswith("send"):
+                log.info("Dropped a planned message to %r: they didn't ask to send one", named)
+            elif worker := self.registry.find_thread_by_query(named) or self.registry.most_recent_worker():
+                plan["send_to_thread"] = worker
         awake = _awake_from_output(plan)
         if awake is not None and self.brain.judge_awake(spoken_text) is not awake:
             del plan["awake_confirmed"]
@@ -1187,9 +1228,10 @@ class LocalVoiceHub:
         today = now.date().isoformat()
         with self._lock:
             if force_new_thread or self._needs_rollover(now):
+                same_day = not force_new_thread and self._date == today
                 if not force_new_thread:
                     self._compact_history(now)
-                self._history.clear()
+                self._history = self._history[-2:] if same_day else []
                 self._compacting.clear()
                 self._turn_count = 0
                 self._turns_since_nudge = 0
@@ -1220,8 +1262,10 @@ class LocalVoiceHub:
             day_note = _DAY_NOTE.format(timeline=timeline) if timeline else ""
             screen_note = self._look_at_screens(now) if not proactive and asks_about_screen(spoken_text) else ""
             build_note = _BUILD_STARTED_NOTE if _escalate_build_from_output(plan) else ""
+            worker = (plan or {}).get("send_to_thread")
+            send_note = _SEND_TO_THREAD_NOTE.format(title=worker.title) if worker else ""
             # `system_content` stays as it was before any file update, so its KV cache is reused; `done_note` has the news.
-            user_blocks = [b for b in (time_header, extra_context, vision_note, screen_note, day_note, goals_note, pacing_note, done_note, build_note, said) if b]
+            user_blocks = [b for b in (time_header, extra_context, vision_note, screen_note, day_note, goals_note, pacing_note, done_note, build_note, send_note, said) if b]
             user_content = "\n\n".join(user_blocks)
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_content},
@@ -1229,8 +1273,8 @@ class LocalVoiceHub:
                 {"role": "user", "content": user_content},
             ]
 
-            # Without a plan the reply may claim actions that have not run, and a build can still fail to launch: say those whole.
-            if plan is None or _escalate_build_from_output(plan):
+            # Without a plan the reply may claim actions that have not run, and a build or message can still fail: say those whole.
+            if plan is None or _escalate_build_from_output(plan) or worker:
                 stream = None
             cut_short = False
             try:
@@ -1287,6 +1331,8 @@ class LocalVoiceHub:
                 thought_level="local",
                 listen_control=listen,
                 escalate_build=escalate,
+                send_to_thread=ThreadMessage(worker.thread_id, str(_field(out, "thread_message") or "").strip() or spoken_text)
+                if worker else None,
                 awake_confirmed=_awake_from_output(actions),
                 quiet_until=str(_field(out, "quiet_until") or "").strip(),
                 screen_activity=_screen_activity_from_output(out),

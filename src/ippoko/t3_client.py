@@ -96,6 +96,20 @@ REPLY_JSON_SCHEMA: dict[str, Any] = {
             "required": ["task"],
             "additionalProperties": False,
         },
+        "send_to_thread": {
+            "type": "object",
+            "description": (
+                "ONLY when the user wants something sent, passed on or said to a worker thread that already exists "
+                "(see Tracked Worker Threads), finished ones included. The daemon delivers `message` to that thread. "
+                "New code work is `escalate_build` instead."
+            ),
+            "properties": {
+                "thread": _str("The worker thread's id, or words from its title."),
+                "message": _str("The complete message for it, with every detail it needs: it can't see this chat."),
+            },
+            "required": ["thread", "message"],
+            "additionalProperties": False,
+        },
     },
     "required": ["speak", "listen_mode"],
     "additionalProperties": False,
@@ -127,6 +141,12 @@ class EscalateBuild:
 
 
 @dataclass
+class ThreadMessage:
+    thread: str  # a worker's thread id, or words from its title
+    message: str
+
+
+@dataclass
 class ListenControl:
     listen_mode: str = "conversation"
     session_timeout_sec: int = 150
@@ -147,6 +167,7 @@ class T3Reply:
     error: str | None = None
     listen_control: ListenControl = field(default_factory=ListenControl)
     escalate_build: EscalateBuild | None = None
+    send_to_thread: ThreadMessage | None = None
     awake_confirmed: bool | None = None
     quiet_until: str = ""
     screen_activity: str = ""
@@ -303,6 +324,12 @@ def _escalate_build_from_output(output: Any) -> EscalateBuild | None:
     eb = _field(output, "escalate_build")
     task = str(eb.get("task") or "").strip() if isinstance(eb, dict) else ""
     return EscalateBuild(task=task, project=str(eb.get("project") or "").strip()) if task else None
+
+
+def _thread_message_from_output(output: Any) -> ThreadMessage | None:
+    sent = _field(output, "send_to_thread")
+    thread, message = (str(sent.get(k) or "").strip() for k in ("thread", "message")) if isinstance(sent, dict) else ("", "")
+    return ThreadMessage(thread, message) if thread and message else None
 
 
 def _run_fields(reply: T3Reply, async_run: bool) -> dict[str, Any]:
@@ -508,6 +535,30 @@ class T3CodeClient:
         return "\n\n".join([*parts, *([extra_context] if extra_context else []), said])
 
     def _maybe_escalate_from_hub(self, reply: T3Reply, *, now: datetime) -> T3Reply:
+        return self._maybe_build_from_hub(self._maybe_send_from_hub(reply, now=now), now=now)
+
+    def _maybe_send_from_hub(self, reply: T3Reply, *, now: datetime) -> T3Reply:
+        sent = reply.send_to_thread
+        if sent is None:
+            return reply
+        check_cancelled()
+        worker = self.registry.get_thread(sent.thread) or self.registry.find_thread_by_query(sent.thread)
+        if worker is None:
+            log.warning("Hub asked to message thread %r, but no tracked worker matches it.", sent.thread)
+            reply.reply = "I couldn't find that build thread, so nothing was sent."
+            return reply
+        log.info("Hub sent a message to %s: %s", worker.title, sent.message[:90])
+        try:
+            self.registry.record_usage("high" if worker.thought_level == "high" else "low", now=now)
+            sent_reply = self._reply_to_worker_thread(worker, sent.message, async_run=True, now=now)
+        except Exception as exc:
+            log.warning("Failed to message %s: %s", worker.title, exc)
+            reply.reply = f"I couldn't reach T3 Code, so nothing was sent to {worker.title}. Want me to try again?"
+            return reply
+        reply.launched_async = sent_reply.launched_async
+        return reply
+
+    def _maybe_build_from_hub(self, reply: T3Reply, *, now: datetime) -> T3Reply:
         eb = reply.escalate_build
         if eb is None or not eb.task.strip():
             return reply
@@ -681,7 +732,8 @@ class T3CodeClient:
         return T3Reply(
             thread_id=str(parsed.get("threadId") or ""), reply=raw_reply if speak is None else speak,
             status=str(parsed.get("status") or ("completed" if wait else "running")), error=parsed.get("error"),
-            listen_control=listen, escalate_build=_escalate_build_from_output(out), awake_confirmed=_awake_from_output(out),
+            listen_control=listen, escalate_build=_escalate_build_from_output(out),
+            send_to_thread=_thread_message_from_output(out), awake_confirmed=_awake_from_output(out),
             quiet_until=str(_field(out, "quiet_until") or "").strip(), screen_activity=_screen_activity_from_output(out),
             volume=_volume_from_output(out),
         )

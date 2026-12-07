@@ -104,9 +104,6 @@ _THREAD_STATUS_RE = _rx(
 )
 _TOKEN_STATS_RE = _rx(r"^\s*(?:how\s+are\s+we\s+doing\s+on\s+tokens|token\s+(?:stats|usage|summary)|how\s+many\s+tokens)" + _END)
 _SWITCH_FOCUS_RE = _rx(r"^\s*(?:switch\s+(?:context\s+)?to|focus\s+on|jump\s+to)\s+(?:the\s+)?(.+?)(?:\s+thread)?\s*[.!?]*\s*$")
-_REPLY_TO_WORKER_RE = _rx(
-    r"^\s*(?:tell|ask|reply\s+to|message)\s+(?:the\s+)?(last\s+build|build\s+thread|that\s+thread|that\s+agent|latest\s+thread|worker)\b[\s,.:;-]*(.+)$"
-)
 _READ_GOALS_RE = _rx(r"^\s*(?:read|what\s+are)\s+my\s+goals" + _END)
 _READ_SCHEDULE_RE = _rx(r"^\s*(?:read\s+my\s+schedule|what(?:'s|\s+is)\s+on\s+my\s+schedule(?:\s+today)?)" + _END)
 _LIFE_CHAT_RE = _rx(
@@ -214,14 +211,6 @@ def route_utterance(
     if config.routing.enable_local_fast_path and not force_tier:
         if decision := _local_reply(msg, config, memory, registry, now, dry_run=dry_run):
             return decision
-
-    if m := _REPLY_TO_WORKER_RE.match(msg):
-        body = m.group(2).strip()
-        target = registry.find_thread_by_query(m.group(1)) or registry.most_recent_worker()
-        if target and body:
-            if not dry_run:
-                registry.set_focus(target.thread_id, now=now)
-            return _reply_to(target, body, f"explicit follow-up to {target.title}", config)
 
     override_tier, cleaned = force_tier, msg
     if not override_tier:
