@@ -10,11 +10,14 @@ import queue
 import subprocess
 import threading
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
 import ippoko.screens as screens_mod
-from helpers import wait_for
+from helpers import make_scheduler, wait_for
+from ippoko.config import IppokoConfig
+from ippoko.memory import MemoryStore
 from ippoko.screens import CapturePromptWatcher
 
 REAL_CAPTURE = screens_mod.capture_screens  # conftest stubs it per test; these tests exercise the real one
@@ -196,3 +199,12 @@ def test_no_watch_without_permission(capture_env, monkeypatch) -> None:
     monkeypatch.setattr(screens_mod, "request_screen_capture_access_once", lambda: None)
     assert REAL_CAPTURE(out, on_prompt=lambda: None) == []
     assert started == []
+
+
+def test_mika_explains_the_prompt_without_opening_the_mic(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    spoken: list[tuple] = []
+    make_scheduler(cfg, MemoryStore(cfg), MagicMock(), spoken)._explain_capture_prompt()
+    assert len(spoken) == 1
+    text, listen_after, chime = spoken[0]
+    assert text and listen_after is False and chime is None

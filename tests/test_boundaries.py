@@ -12,7 +12,7 @@ from helpers import DAY, at
 from ippoko.nudges import current_and_next_block
 from ippoko.nudges import parse_hhmm as nudge_hhmm
 from ippoko.promises import hold_proactive, interpret_hold_answer, resolve_hold_time
-from ippoko.scheduler import find_due_schedule_block, user_replied_since_last_pester
+from ippoko.scheduler import find_due_schedule_block, should_pester_morning, user_replied_since_last_pester
 from ippoko.wake_schedule import set_wake_time, wake_window
 
 # --- promises -----------------------------------------------------------------------------------
@@ -72,6 +72,13 @@ def test_hold_past_the_window_moves_it_only_up_to_the_latest_wake_time(morning_e
     assert state.wake_override_time == moves_to
     if moves_to is None:
         assert wake_window(cfg, state, DAY.date()).start == time(6, 30)
+
+
+def test_alarm_resumes_after_a_hold_that_ends_with_the_window(morning_env) -> None:
+    cfg, memory, _ = morning_env
+    hold_proactive(cfg, memory, at(11, 30), now=at(6, 40))
+    assert should_pester_morning(cfg, memory, at(11, 29, 50))[0] is False, "still held"
+    assert should_pester_morning(cfg, memory, at(11, 30, 15))[0] is True, "the next scheduler tick keeps the promise"
 
 
 # --- scheduler ----------------------------------------------------------------------------------

@@ -249,6 +249,14 @@ def test_applying_volume_is_brief_and_honest(daemon_env, speaker) -> None:
     assert apply_setting(SettingCommand("volume", "40"), cfg).reply == "Volume's at 40%.", "works without a daemon (CLI)"
 
 
+def test_spoken_volume_command_runs_on_device_without_the_hub(daemon_env, speaker) -> None:
+    d = daemon_env.d
+    say_turn(d, "Also, can you increase your volume just a little bit?")
+    assert speaker.volume == 35
+    assert d._speak_with_optional_barge_in.call_count == 1
+    d.t3.execute_route.assert_not_called()
+
+
 LONG_REQUEST = (
     "Stop talking when I'm trying to reply to you and increase your volume. I don't care what you want or what you think. "
     "When I'm asking you to do something, you have to do it."

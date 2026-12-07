@@ -275,6 +275,15 @@ def test_a_failed_release_stays_failed_after_cleanup_deletes_it(install: Install
     assert install.tools.builds == [], "never downloaded again"
 
 
+def test_install_refuses_a_release_that_failed_since_it_was_downloaded(install: Install) -> None:
+    install.updater.check()
+    fail(install.home, "v0.5.0")
+
+    assert install.updater.install("v0.5.0") is None
+    assert install.current() == "v0.4.0"
+    assert install.banners == ["v0.5.0 didn't start here before. Still on v0.4.0."]
+
+
 def test_code_outside_the_app_home_is_a_development_checkout(install: Install, tmp_path: Path) -> None:
     clone = tmp_path / "code" / "ippoko"
     clone.mkdir(parents=True)
