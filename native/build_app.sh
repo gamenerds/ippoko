@@ -13,15 +13,19 @@ SIGN_NAME="Ippoko Local Code Signing"
 prepare_signing_identity() {
     mkdir -p "$SIGN_DIR"
     chmod 700 "$SIGN_DIR"
-    local stale=("$SIGN_DIR"/.ippoko-signing.staging.*.keychain-db(N) "$SIGN_DIR"/.keychain.pass.*(N))
-    if (( $#stale )); then
-        rm -f -- "${stale[@]}"
-    fi
+    local f pid
+    for f in "$SIGN_DIR"/.ippoko-signing.staging.*.keychain-db(N) "$SIGN_DIR"/.keychain.pass.*(N); do
+        pid="${${f%.keychain-db}##*.}"
+        if [[ -n "$pid" && "$pid" != *[!0-9]* ]] && (( pid > 0 )) && ! kill -0 "$pid" 2>/dev/null; then
+            rm -f -- "$f"
+        fi
+    done
     if [[ ! -f "$SIGN_DIR/keychain.pass" ]]; then
         local tmp_pass="$SIGN_DIR/.keychain.pass.$$"
         dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\n' > "$tmp_pass"
         chmod 600 "$tmp_pass"
-        mv -f "$tmp_pass" "$SIGN_DIR/keychain.pass"
+        ln "$tmp_pass" "$SIGN_DIR/keychain.pass" 2>/dev/null || true
+        rm -f "$tmp_pass"
     fi
     local kcpass; kcpass="$(cat "$SIGN_DIR/keychain.pass")"
     if [[ ! -f "$SIGN_KC" ]]; then
@@ -50,7 +54,8 @@ CNF
             security set-keychain-settings "$staging_kc" &&
             security import "$tmp/id.p12" -k "$staging_kc" -P "$kcpass" -T /usr/bin/codesign >/dev/null &&
             security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$staging_kc" >/dev/null &&
-            mv -f "$staging_kc" "$SIGN_KC"
+            { ln "$staging_kc" "$SIGN_KC" 2>/dev/null || [[ -f "$SIGN_KC" ]]; } &&
+            rm -f "$staging_kc"
         } always {
             rm -rf "$tmp"
         } || {

@@ -341,6 +341,32 @@ def test_a_header_inside_a_multiline_string_is_not_a_section(tmp_path: Path) -> 
     assert data == {"assistant": {"custom_persona": persona}, "conversation": {"mode": "wake_word"}}
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        f'[local_llm]\n"model" = "{QWEN8}"\n',
+        f"['local_llm']\n'model' = \"{QWEN8}\"\n",
+        f'local_llm.model = "{QWEN8}"\n',
+    ],
+)
+def test_quoted_and_dotted_toml_keys_are_updated_without_corrupting_config(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(content, encoding="utf-8")
+    cfg = load_config(str(path))
+    assert set_setting(cfg, "local_llm", "model", UTILITY_MODEL, expected=QWEN8) is True
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["local_llm"]["model"] == UTILITY_MODEL
+
+
+def test_guarded_write_refuses_to_corrupt_an_inline_table(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    raw = f'local_llm = {{ model = "{QWEN8}" }}\n'
+    path.write_text(raw, encoding="utf-8")
+    cfg = load_config(str(path))
+    assert set_setting(cfg, "local_llm", "model", UTILITY_MODEL, expected=QWEN8) is False
+    assert path.read_text(encoding="utf-8") == raw
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["local_llm"]["model"] == QWEN8
+
+
 def test_concurrent_registry_updates_are_never_lost(tmp_path: Path) -> None:
     cfg = IppokoConfig(root_dir=tmp_path)
     ThreadRegistry(cfg)
@@ -477,6 +503,32 @@ def test_a_failed_reload_revert_does_not_overwrite_a_newer_config_toml_edit(
     assert load_config(str(model_daemon.path)).local_llm.model == newer
     assert cfg.local_llm.model == slow
     assert [p.name for p in model_daemon.path.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_an_edit_immediately_after_fallback_replace_is_seen_by_sync_from_disk(
+    model_daemon: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, d = model_daemon.cfg, model_daemon.d
+    slow, newer = QWEN8, LOCAL_CATALOG[2].id
+    d.local_brain._loaded = True
+    set_setting(cfg, "local_llm", "model", slow, source="test")
+    _join_local_reloads()
+    real_replace = os.replace
+    injected = False
+
+    def replace_then_external_edit(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        nonlocal injected
+        real_replace(src, dst)
+        if not injected and Path(dst) == model_daemon.path:
+            injected = True
+            model_daemon.path.write_text(f'[local_llm]\nmodel = "{newer}"\n', encoding="utf-8")
+
+    monkeypatch.setattr(os, "replace", replace_then_external_edit)
+    d._revert_failed_local_model(slow)
+    assert injected and cfg.local_llm.model == UTILITY_MODEL
+    assert sync_from_disk(cfg) is True
+    assert cfg.local_llm.model == newer
+    _join_local_reloads()
 
 
 def test_switching_the_build_model_keeps_the_local_hub_conversation(tmp_path: Path) -> None:
@@ -726,6 +778,25 @@ def test_im_awake_still_closes_alarm_window_after_ignored_noise_turn(tmp_path: P
     assert d._in_session and d._wake_alarm_session
     d.confirm_awake()
     assert d.memory.is_awake_confirmed() and not d._in_session and not d._wake_alarm_session
+
+
+def test_im_awake_drops_buffered_alarm_barge_in_audio_before_starting_a_turn(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.conversation.mode = "wake_word"
+    barge_audio = np.ones(1600, dtype=np.float32)
+    listen = MagicMock(side_effect=AssertionError("dismissed alarm audio must not start a turn"))
+    d = _alarm_daemon(
+        cfg,
+        _muted=False,
+        _speak_with_optional_barge_in=lambda _text: barge_audio,
+        _listen_with_semantic_gate=listen,
+    )
+    pending = d._handle_proactive("Time to get up!", listen_after=True, chime="wake_alarm")
+    assert pending is barge_audio and d._in_session
+    d.confirm_awake()
+    assert not d._in_session
+    assert d._run_conversational_turn(prefix_audio=pending, play_ack=False, triggered_by_wake=False) is None
+    listen.assert_not_called()
 
 
 def test_test_morning_pester_still_plays_after_im_awake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

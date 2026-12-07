@@ -267,6 +267,11 @@ def _toml_statements(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _toml_key_pattern(name: str) -> str:
+    esc = re.escape(name)
+    return rf"(?:{esc}|\"{esc}\"|'{esc}')"
+
+
 def _patch_toml_text(text: str, section: str, key: str, value: str | bool | int | float | list[str]) -> str:
     if isinstance(value, bool):
         literal = "true" if value else "false"
@@ -275,25 +280,49 @@ def _patch_toml_text(text: str, section: str, key: str, value: str | bool | int 
     else:
         literal = json.dumps(value, ensure_ascii=False)  # a JSON string is also a TOML one, with newlines escaped
     line = f"{key} = {literal}"
-    header = re.compile(rf"[ \t]*\[{re.escape(section)}\][ \t\r]*(?:#[^\r\n]*)?\r?")
-    assignment = re.compile(rf"[ \t]*{re.escape(key)}[ \t]*=")
+    sec_pat, key_pat = _toml_key_pattern(section), _toml_key_pattern(key)
+    header = re.compile(rf"[ \t]*\[[ \t]*{sec_pat}[ \t]*\][ \t\r]*(?:#[^\r\n]*)?\r?")
+    assignment = re.compile(rf"[ \t]*{key_pat}[ \t]*=")
+    dotted = re.compile(rf"[ \t]*{sec_pat}[ \t]*\.[ \t]*{key_pat}[ \t]*=")
     spans = _toml_statements(text)
     at = next((n for n, (s, e) in enumerate(spans) if header.fullmatch(text, s, e)), None)
-    if at is None:
-        sep = "\n" if text.endswith("\n") or not text else "\n\n"
-        return f"{text}{sep}[{section}]\n{line}\n"
-    for s, e in spans[at + 1:]:
-        if text[s:e].lstrip().startswith("["):
-            break
-        if assignment.match(text, s, e):
-            return text[:s] + line + text[e:]
-    header_end = spans[at][1]
-    return text[:header_end] + f"\n{line}" + text[header_end:]
+    patched: str | None = None
+    if at is not None:
+        for s, e in spans[at + 1:]:
+            if text[s:e].lstrip().startswith("["):
+                break
+            if assignment.match(text, s, e):
+                patched = text[:s] + line + text[e:]
+                break
+    if patched is None:
+        for s, e in spans:
+            if text[s:e].lstrip().startswith("["):
+                break
+            if dotted.match(text, s, e):
+                patched = text[:s] + f"{section}.{key} = {literal}" + text[e:]
+                break
+    if patched is None:
+        if at is None:
+            sep = "\n" if text.endswith("\n") or not text else "\n\n"
+            patched = f"{text}{sep}[{section}]\n{line}\n"
+        else:
+            header_end = spans[at][1]
+            patched = text[:header_end] + f"\n{line}" + text[header_end:]
+    try:
+        tomllib.loads(patched)
+    except tomllib.TOMLDecodeError as exc:
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return patched
+        raise ValueError(f"Updating {section}.{key} would produce invalid TOML") from exc
+    return patched
 
 
 def update_toml_value(config_path: Path, section: str, key: str, value: str | bool | int | float | list[str]) -> None:
-    text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    write_atomic(config_path, _patch_toml_text(text, section, key, value))
+    with _lock:
+        text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        write_atomic(config_path, _patch_toml_text(text, section, key, value))
 
 
 def ensure_config_file(config: IppokoConfig) -> tuple[Path, bool]:
@@ -345,30 +374,41 @@ def _notify(config: IppokoConfig, changes: list[Change], source: str) -> None:
             log.warning("Setting listener failed: %s", exc)
 
 
-def _file_mtime(config: IppokoConfig) -> float | None:
+_FileSig = tuple[int, int, int]
+
+
+def _file_sig(config: IppokoConfig) -> _FileSig | None:
     try:
-        return config.config_file.stat().st_mtime if config.config_file else None
+        if not config.config_file:
+            return None
+        st = config.config_file.stat()
+        return (st.st_mtime_ns, st.st_ino, st.st_size)
     except OSError:
         return None
 
 
-def _disk_values(config: IppokoConfig) -> dict[tuple[str, str], Any]:
-    on_disk = load_config(config.config_file)
-    return {
-        (name, f.name): getattr(sec, f.name)
-        for name, sec in _sections(on_disk).items()
-        for f in dataclasses.fields(sec)
-    }
+def _read_disk_state(path: Path) -> tuple[dict[tuple[str, str], Any], _FileSig] | None:
+    try:
+        with path.open("rb") as f:
+            st = os.fstat(f.fileno())
+            text = f.read().decode("utf-8")
+        return _values_from_toml(text), (st.st_mtime_ns, st.st_ino, st.st_size)
+    except Exception as exc:
+        log.debug("Could not read config.toml: %s", exc)
+        return None
 
 
-def _remember_disk(config: IppokoConfig) -> None:
+def _remember_disk(
+    config: IppokoConfig, *, snapshot: dict[tuple[str, str], Any] | None = None, sig: _FileSig | None = None
+) -> None:
+    if snapshot is not None and sig is not None:
+        config.__dict__["_disk_snapshot"] = snapshot
+        config.__dict__["_disk_sig"] = sig
+        return
     if not config.config_file or not config.config_file.exists():
         return
-    try:
-        config.__dict__["_disk_snapshot"] = _disk_values(config)
-        config.__dict__["_disk_mtime"] = _file_mtime(config)
-    except Exception as exc:
-        log.debug("Could not snapshot config.toml: %s", exc)
+    if state := _read_disk_state(config.config_file):
+        config.__dict__["_disk_snapshot"], config.__dict__["_disk_sig"] = state
 
 
 def _values_from_toml(text: str) -> dict[tuple[str, str], Any]:
@@ -385,24 +425,27 @@ def _values_from_toml(text: str) -> dict[tuple[str, str], Any]:
     }
 
 
-def _write_atomic_if_unchanged(path: Path, expected_text: str, new_text: str) -> bool:
+def _write_atomic_with_sig(path: Path, new_text: str, *, expected_text: str | None = None) -> _FileSig | None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
     ) as tmp:
         tmp.write(new_text)
+        tmp.flush()
+        st = os.fstat(tmp.fileno())
     tmp_path = Path(tmp.name)
     try:
-        try:
-            current_text = path.read_text(encoding="utf-8")
-        except OSError:
-            tmp_path.unlink(missing_ok=True)
-            return False
-        if current_text != expected_text:
-            tmp_path.unlink(missing_ok=True)
-            return False
+        if expected_text is not None:
+            try:
+                current_text = path.read_text(encoding="utf-8")
+            except OSError:
+                tmp_path.unlink(missing_ok=True)
+                return None
+            if current_text != expected_text:
+                tmp_path.unlink(missing_ok=True)
+                return None
         os.replace(tmp_path, path)
-        return True
+        return (st.st_mtime_ns, st.st_ino, st.st_size)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -444,21 +487,34 @@ def set_settings(
         updates = [(s, k, getattr(sections[s], k), v) for s, k, v in pending if getattr(sections[s], k) != v]
         if not updates:
             return False
+        written_sig: _FileSig | None = None
+        written_snapshot: dict[tuple[str, str], Any] | None = None
         if path is not None:
-            if expected and raw_text is not None:
-                patched = raw_text
+            base_text = raw_text if raw_text is not None else path.read_text(encoding="utf-8")
+            patched = base_text
+            try:
                 for section, key, _old, value in updates:
                     patched = _patch_toml_text(patched, section, key, value)
-                if not _write_atomic_if_unchanged(path, raw_text, patched):
+            except ValueError as exc:
+                log.warning("Skipped updating config.toml (%s)", exc)
+                if expected:
                     return False
-            else:
-                for section, key, _old, value in updates:
-                    update_toml_value(path, section, key, value)
+                raise
+            written_sig = _write_atomic_with_sig(path, patched, expected_text=raw_text if expected else None)
+            if written_sig is None:
+                return False
+            try:
+                written_snapshot = _values_from_toml(patched)
+            except Exception as exc:
+                log.debug("Could not snapshot patched config.toml: %s", exc)
         for section, key, old, value in updates:
             setattr(sections[section], key, value)
             applied.append((section, key, old, value))
         if applied:
-            _remember_disk(config)
+            if written_snapshot is not None and written_sig is not None:
+                _remember_disk(config, snapshot=written_snapshot, sig=written_sig)
+            else:
+                _remember_disk(config)
     if applied:
         _notify(config, applied, source)
     return bool(applied)
@@ -474,21 +530,20 @@ def set_setting(
 def sync_from_disk(config: IppokoConfig, *, source: str = "config.toml edited") -> bool:
     applied: list[Change] = []
     with _lock:
-        mtime = _file_mtime(config)
-        if mtime is None:
+        sig = _file_sig(config)
+        if sig is None or not config.config_file:
             return False
         if "_disk_snapshot" not in config.__dict__:
             _remember_disk(config)
             return False
-        if mtime == config.__dict__.get("_disk_mtime"):
+        if sig == config.__dict__.get("_disk_sig"):
             return False
         before = config.__dict__["_disk_snapshot"]
-        try:
-            after = _disk_values(config)
-        except Exception as exc:
-            log.debug("config.toml unreadable right now: %s", exc)
+        state = _read_disk_state(config.config_file)
+        if state is None:
             return False
-        config.__dict__["_disk_snapshot"], config.__dict__["_disk_mtime"] = after, mtime
+        after, read_sig = state
+        config.__dict__["_disk_snapshot"], config.__dict__["_disk_sig"] = after, read_sig
         sections = _sections(config)
         for (section, key), value in after.items():
             old = getattr(sections[section], key)

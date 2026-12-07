@@ -204,3 +204,28 @@ def test_legacy_lock_and_reclaim_directories_do_not_bypass_or_block_signing(tmp_
     assert (signing / "ippoko-signing.keychain-db").read_text() == (signing / "keychain.pass").read_text()
     signatures = (tmp_path / "codesign.log").read_text().splitlines()
     assert len(signatures) == 2 and all("--keychain" in s for s in signatures), signatures
+
+
+def test_staging_cleanup_removes_only_dead_pids_and_preserves_live_siblings(tmp_path: Path) -> None:
+    native, env = _project(tmp_path, {"security": _SECURITY, "openssl": "", "codesign": 'echo "$*" >> "$CODESIGN_LOG"'})
+    signing = _signing_dir(tmp_path)
+    signing.mkdir(parents=True)
+    dead = subprocess.Popen(["/usr/bin/true"])
+    dead.wait()
+    live = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        dead_stage = signing / f".ippoko-signing.staging.{dead.pid}.keychain-db"
+        live_stage = signing / f".ippoko-signing.staging.{live.pid}.keychain-db"
+        dead_stage.write_text("stale")
+        live_stage.write_text("in-progress")
+
+        proc = subprocess.run(["/bin/zsh", str(native / "build_app.sh")], env=env, capture_output=True, text=True, timeout=15)
+
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert not dead_stage.exists()
+        assert live_stage.exists(), "a live build's staging keychain must never be deleted"
+        [signature] = (tmp_path / "codesign.log").read_text().splitlines()
+        assert "--keychain" in signature
+    finally:
+        live.kill()
+        live.wait(timeout=5)

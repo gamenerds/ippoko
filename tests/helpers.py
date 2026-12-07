@@ -140,7 +140,9 @@ def make_daemon(config: IppokoConfig | None = None, **attrs) -> IppokoDaemon:
     d._speech_lock, d._speech_wanted, d._speech_downloading, d._speech_download_gen = threading.Lock(), "", set(), 0
     d._local_downloading = set()
     d._local_reload_gen = 0
-    d._wake_lock, d._wake_confirm_seq, d._wake_alarm_session, d._active_wake_cancel = threading.Lock(), 0, False, None
+    d._wake_lock, d._wake_confirm_seq, d._wake_alarm_session, d._wake_alarm_pending_seq, d._active_wake_cancel = (
+        threading.Lock(), 0, False, None, None
+    )
     d._muted, d._listening_enabled, d._in_session, d._session_checkin_sent = False, True, False, False
     d._session_last_activity = time.monotonic()
     d._heard_user_voice = False

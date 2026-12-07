@@ -157,6 +157,7 @@ class IppokoDaemon:
     _local_reload_gen = 0
     _wake_confirm_seq = 0
     _wake_alarm_session = False
+    _wake_alarm_pending_seq: int | None = None
     _active_wake_cancel: threading.Event | None = None
 
     def __init__(
@@ -204,6 +205,7 @@ class IppokoDaemon:
         self._wake_lock = threading.Lock()
         self._wake_confirm_seq = 0
         self._wake_alarm_session = False
+        self._wake_alarm_pending_seq: int | None = None
         self._active_wake_cancel: threading.Event | None = None
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
         self._turn_end_request: str | None = None
@@ -1158,6 +1160,7 @@ class IppokoDaemon:
                     if not dismissed:
                         self._open_session(ctrl)
                         self._wake_alarm_session = True
+                        self._wake_alarm_pending_seq = confirm_seq
                 if dismissed:
                     self._set_idle_state()
                     return None
@@ -1179,9 +1182,8 @@ class IppokoDaemon:
                     return None
                 log.info("Listening: for an answer to the check-in, up to 120s without the wake word")
                 with self._wake_lock:
-                    still_active = self._wake_confirm_seq == confirm_seq
-                if still_active:
-                    self._play(self.config.audio.ack_sound)
+                    if self._wake_confirm_seq == confirm_seq and self._wake_alarm_session:
+                        self._play(self.config.audio.ack_sound)
             else:
                 log.info("Listening: for an answer to the check-in, up to 120s without the wake word")
                 self._open_session(ctrl)
@@ -1194,8 +1196,14 @@ class IppokoDaemon:
         self, *, prefix_audio: np.ndarray, play_ack: bool, triggered_by_wake: bool, push_to_talk: bool = False
     ) -> np.ndarray | None:
         with self._busy_lock:
-            was_in_session = self._in_session
-            self._turn_cancel.clear()
+            with self._wake_lock:
+                pending_seq = self._wake_alarm_pending_seq
+                self._wake_alarm_pending_seq = None
+                if pending_seq is not None and not triggered_by_wake and not push_to_talk and self._wake_confirm_seq != pending_seq:
+                    return None
+                was_in_session = self._in_session
+                self._turn_cancel.clear()
+                self._state = DaemonState.RECORDING
             self._set_state(DaemonState.RECORDING, "Push-to-talk — release to send" if push_to_talk else "Listening...")
             if play_ack:
                 self._play(self.config.audio.ack_sound)
@@ -1251,6 +1259,7 @@ class IppokoDaemon:
         """Answer a typed message, muted, with listening off or in standby too, then rest as before."""
         with self._busy_lock:
             self._wake_alarm_session = False
+            self._wake_alarm_pending_seq = None
             was_in_session = self._in_session
             self._turn_cancel.clear()
             self._set_state(DaemonState.THINKING, "Thinking...")
