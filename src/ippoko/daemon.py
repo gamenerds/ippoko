@@ -1194,7 +1194,6 @@ class IppokoDaemon:
         self, *, prefix_audio: np.ndarray, play_ack: bool, triggered_by_wake: bool, push_to_talk: bool = False
     ) -> np.ndarray | None:
         with self._busy_lock:
-            self._wake_alarm_session = False
             was_in_session = self._in_session
             self._turn_cancel.clear()
             self._set_state(DaemonState.RECORDING, "Push-to-talk — release to send" if push_to_talk else "Listening...")
@@ -1215,7 +1214,7 @@ class IppokoDaemon:
                     self._session_last_activity = time.monotonic()  # they were talking: the silence timer starts over
                 if triggered_by_wake and reason.startswith("ignored"):
                     log.info("Wake word, but what followed was background audio (%s): no conversation opened.", reason)
-                    self._in_session = self._session_checkin_sent = False
+                    self._in_session = self._session_checkin_sent = self._wake_alarm_session = False
                 if triggered_by_wake and self.config.conversation.mode == "wake_word":
                     self._play(self.config.audio.cancel_sound)
                 if not self._listens_without_wake_word():
@@ -1232,6 +1231,7 @@ class IppokoDaemon:
                 self._reset_mic()
                 self._set_idle_state()
                 return None
+            self._wake_alarm_session = False
             with contextlib.suppress(Exception):
                 self.memory.mark_user_interaction()
             try:

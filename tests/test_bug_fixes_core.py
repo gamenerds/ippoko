@@ -712,6 +712,22 @@ def test_im_awake_mid_recording_does_not_push_idle_or_drop_the_turn(tmp_path: Pa
     assert states == [] and d._state == DaemonState.RECORDING and d._in_session and not d._wake_alarm_session
 
 
+def test_im_awake_still_closes_alarm_window_after_ignored_noise_turn(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    d = make_daemon(
+        cfg,
+        memory=MemoryStore(cfg),
+        _state=DaemonState.SESSION,
+        _in_session=True,
+        _wake_alarm_session=True,
+        _on_changed=None,
+    )
+    say_turn(d, "", reason="ignored_noise")
+    assert d._in_session and d._wake_alarm_session
+    d.confirm_awake()
+    assert d.memory.is_awake_confirmed() and not d._in_session and not d._wake_alarm_session
+
+
 def test_test_morning_pester_still_plays_after_im_awake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = IppokoConfig(root_dir=tmp_path)
     cfg.morning_pester.use_llm = False
