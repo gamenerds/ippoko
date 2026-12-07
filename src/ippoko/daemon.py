@@ -282,7 +282,7 @@ class IppokoDaemon:
         self._muted = muted
         if muted:
             self.tts.stop()
-            self._in_session = False
+            self._in_session = self._wake_alarm_session = False
             self._set_state(DaemonState.MUTED, "Microphone muted")
         else:
             self._reset_mic()
@@ -291,7 +291,7 @@ class IppokoDaemon:
     def set_listening(self, enabled: bool) -> None:
         self._listening_enabled = bool(enabled)
         if not enabled:
-            self._in_session = self._session_checkin_sent = False
+            self._in_session = self._session_checkin_sent = self._wake_alarm_session = False
         self._reset_mic()
         if self._state in _RESTING:
             self._set_idle_state()
@@ -508,7 +508,7 @@ class IppokoDaemon:
         for section, key, old, new in changes:
             if (section, key) == ("conversation", "mode"):
                 if new == "wake_word":
-                    self._in_session = self._session_checkin_sent = False
+                    self._in_session = self._session_checkin_sent = self._wake_alarm_session = False
                 elif old == "wake_word" and getattr(self, "scheduler", None) is not None:
                     with contextlib.suppress(Exception):
                         self.scheduler.clear_standby_quiet()
@@ -613,11 +613,12 @@ class IppokoDaemon:
                 cancel.set()
             if self._wake_alarm_session:
                 self._wake_alarm_session = False
-                self._in_session = self._session_checkin_sent = False
-                close_session = True
+                if self._state in _RESTING:
+                    self._in_session = self._session_checkin_sent = False
+                    close_session = True
         if cancel is not None:
             self.tts.stop()
-        if close_session:
+        if close_session and self._state in _RESTING:
             self._set_idle_state()
         self._restore_wake_volume()
 
@@ -953,7 +954,7 @@ class IppokoDaemon:
         return self._in_session or self.config.conversation.mode == "always_on"
 
     def _go_quiet(self, reason: str, *, quiet_checkins: bool = False) -> None:
-        self._in_session = self._session_checkin_sent = False
+        self._in_session = self._session_checkin_sent = self._wake_alarm_session = False
         self._drain_audio()
         with contextlib.suppress(Exception):
             self.wake.reset()
@@ -1193,6 +1194,7 @@ class IppokoDaemon:
         self, *, prefix_audio: np.ndarray, play_ack: bool, triggered_by_wake: bool, push_to_talk: bool = False
     ) -> np.ndarray | None:
         with self._busy_lock:
+            self._wake_alarm_session = False
             was_in_session = self._in_session
             self._turn_cancel.clear()
             self._set_state(DaemonState.RECORDING, "Push-to-talk — release to send" if push_to_talk else "Listening...")
@@ -1248,6 +1250,7 @@ class IppokoDaemon:
     def _run_text_turn(self, text: str) -> np.ndarray | None:
         """Answer a typed message, muted, with listening off or in standby too, then rest as before."""
         with self._busy_lock:
+            self._wake_alarm_session = False
             was_in_session = self._in_session
             self._turn_cancel.clear()
             self._set_state(DaemonState.THINKING, "Thinking...")

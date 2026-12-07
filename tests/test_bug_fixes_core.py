@@ -32,7 +32,7 @@ from ippoko.config import (
     update_toml_value,
     write_atomic,
 )
-from ippoko.daemon import IppokoDaemon
+from ippoko.daemon import DaemonState, IppokoDaemon
 from ippoko.local_hub import LocalVoiceHub
 from ippoko.local_llm import CLASSIFIER_SLOT, HUB_SLOT, MAX_PROMPT_STATES, LocalBrain
 from ippoko.memory import MemoryStore
@@ -694,6 +694,22 @@ def test_im_awake_right_as_the_alarm_opens_listening_closes_the_session(
     assert d.memory.is_awake_confirmed()
     assert not d._in_session
     assert [c.args[0] for c in d._play.call_args_list] == ["wake_alarm"]
+
+
+def test_im_awake_mid_recording_does_not_push_idle_or_drop_the_turn(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    states: list[DaemonState] = []
+    d = make_daemon(
+        cfg,
+        memory=MemoryStore(cfg),
+        _state=DaemonState.RECORDING,
+        _in_session=True,
+        _wake_alarm_session=True,
+        _on_state=lambda st, _detail: states.append(st),
+    )
+    d.confirm_awake()
+    assert d.memory.is_awake_confirmed()
+    assert states == [] and d._state == DaemonState.RECORDING and d._in_session and not d._wake_alarm_session
 
 
 def test_test_morning_pester_still_plays_after_im_awake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
