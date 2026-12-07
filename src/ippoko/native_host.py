@@ -83,7 +83,7 @@ class NativeHost:
         self._last_state, self._last_detail = DaemonState.STARTING, "Warming up..."
         self._pending: list[dict[str, Any]] = []
         self._pending_lock = threading.Lock()
-        self._push_lock = threading.Lock()
+        self._push_lock = threading.RLock()
         self._last_payload: dict[str, Any] | None = None
         self.trace = TraceLog(config, on_event=lambda ev: self.bridge.send({"type": "trace", "event": ev}))
         self.updater = Updater(on_change=lambda _status: self._push_state(), notify=self._update_failed)
@@ -107,7 +107,7 @@ class NativeHost:
         except Exception as exc:
             log.debug("Live listen state failed: %s", exc)
         try:
-            focus, usage, playing = d.registry.get_focus(), d.registry.load_usage(), d.music.current()
+            focus, usage, playing = d.registry.get_focus(), d.registry.load_usage(), d.music.current(poll=False)
             out.update(
                 focus=focus_label(focus, cfg),
                 music=playing.label[:60] if playing.playing and playing.label else "",

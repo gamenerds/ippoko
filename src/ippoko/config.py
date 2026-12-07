@@ -223,7 +223,48 @@ def fmt_clock(t: time | datetime, *, meridiem: bool = True) -> str:
     return t.strftime("%I:%M %p" if meridiem else "%I:%M").lstrip("0")
 
 
-_TOML_MULTILINE_ARRAY = r"\[[^\]\n]*(?:#[^\n]*)?\n(?:[^\n]*\n)*?[ \t]*\][^\n]*"
+def _toml_string_end(text: str, i: int) -> int:
+    quote = text[i]
+    if text.startswith(quote * 3, i):
+        j = i + 3
+        while j < len(text):
+            if quote == '"' and text[j] == "\\":
+                j += 2
+            elif text.startswith(quote * 3, j):
+                j += 3
+                while j < len(text) and text[j] == quote:  # up to two quotes may end the content
+                    j += 1
+                return j
+            else:
+                j += 1
+        return len(text)
+    j = i + 1
+    while j < len(text) and text[j] not in (quote, "\n"):
+        j += 2 if quote == '"' and text[j] == "\\" else 1
+    return min(j + 1, len(text))
+
+
+def _toml_statements(text: str) -> list[tuple[int, int]]:
+    """(start, end) of each top-level line: a table header, or a key with its whole value, multiline strings and arrays included."""
+    spans, start, depth, i = [], 0, 0, 0
+    while i < len(text):
+        c = text[i]
+        if c == "\n":
+            if depth == 0:
+                spans.append((start, i))
+                start = i + 1
+            i += 1
+        elif c == "#":
+            nl = text.find("\n", i)
+            i = len(text) if nl < 0 else nl
+        elif c in "\"'":
+            i = _toml_string_end(text, i)
+        else:
+            depth = max(0, depth + (c in "[{") - (c in "]}"))
+            i += 1
+    if start < len(text):
+        spans.append((start, len(text)))
+    return spans
 
 
 def update_toml_value(config_path: Path, section: str, key: str, value: str | bool | int | float | list[str]) -> None:
@@ -235,18 +276,22 @@ def update_toml_value(config_path: Path, section: str, key: str, value: str | bo
     else:
         literal = json.dumps(value, ensure_ascii=False)  # a JSON string is also a TOML one, with newlines escaped
     line = f"{key} = {literal}"
-    m_sec = re.search(rf"(?m)^\[{re.escape(section)}\][ \t]*(?:#.*)?$", text)
-    if not m_sec:
+    header = re.compile(rf"[ \t]*\[{re.escape(section)}\][ \t]*(?:#.*)?")
+    assignment = re.compile(rf"[ \t]*{re.escape(key)}[ \t]*=")
+    spans = _toml_statements(text)
+    at = next((n for n, (s, e) in enumerate(spans) if header.fullmatch(text, s, e)), None)
+    if at is None:
         sep = "\n" if text.endswith("\n") or not text else "\n\n"
         write_atomic(config_path, f"{text}{sep}[{section}]\n{line}\n")
         return
-    start = m_sec.end()
-    nxt = re.search(r"(?m)^\[[^\]]+\][ \t]*(?:#.*)?$", text[start:])
-    end = start + nxt.start() if nxt else len(text)
-    block = text[start:end]
-    pat = re.compile(rf"(?m)^{re.escape(key)}[ \t]*=[ \t]*(?:{_TOML_MULTILINE_ARRAY}|[^\n]*)$")
-    block = pat.sub(lambda _: line, block, count=1) if pat.search(block) else f"\n{line}{block}"
-    write_atomic(config_path, text[:start] + block + text[end:])
+    for s, e in spans[at + 1:]:
+        if text[s:e].lstrip().startswith("["):
+            break
+        if assignment.match(text, s, e):
+            write_atomic(config_path, text[:s] + line + text[e:])
+            return
+    header_end = spans[at][1]
+    write_atomic(config_path, text[:header_end] + f"\n{line}" + text[header_end:])
 
 
 def ensure_config_file(config: IppokoConfig) -> tuple[Path, bool]:

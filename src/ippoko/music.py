@@ -5,6 +5,7 @@ import random
 import re
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -121,6 +122,8 @@ class MusicMonitor:
         self._last_comment_at: datetime | None = None
         self._evented = False
         self._listeners: list[Callable[[NowPlaying], None]] = []
+        self._poll_lock = threading.Lock()
+        self._polling = False
 
     @property
     def enabled(self) -> bool:
@@ -161,7 +164,29 @@ class MusicMonitor:
         if info.playing or self._cached.playing:
             self._set(info)
 
-    def current(self, *, max_age_sec: float = 8.0, now: datetime | None = None) -> NowPlaying:
+    def _poll(self) -> None:
+        if self._evented:
+            self._poll_unpushed_players()
+        else:
+            self._cached = get_now_playing()
+
+    def _poll_in_background(self) -> None:
+        with self._poll_lock:
+            if self._polling:
+                return
+            self._polling = True
+
+        def run() -> None:
+            try:
+                self._poll()
+            finally:
+                with self._poll_lock:
+                    self._polling = False
+
+        threading.Thread(target=run, name="now-playing-poll", daemon=True).start()
+
+    def current(self, *, max_age_sec: float = 8.0, now: datetime | None = None, poll: bool = True) -> NowPlaying:
+        """`poll=False` never blocks or calls listeners on this thread: a due poll runs in the background."""
         if not self.enabled:
             return NowPlaying(playing=False)
         if self._evented and self._cached.playing and self._cached.app in _EVENTED_APPS:
@@ -169,10 +194,10 @@ class MusicMonitor:
         now = now or datetime.now()
         if self._last_poll is None or (now - self._last_poll).total_seconds() >= max_age_sec:
             self._last_poll = now
-            if not self._evented:
-                self._cached = get_now_playing()
+            if poll:
+                self._poll()
             else:
-                self._poll_unpushed_players()
+                self._poll_in_background()
         return self._cached
 
     def check_for_comment_opportunity(

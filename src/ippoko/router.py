@@ -136,7 +136,7 @@ def _goal_items(goals_md: str) -> list[str]:
     items = []
     for line in goals_md.splitlines():
         m = re.match(r"^\s*-\s+(?:\[(.)\]\s*)?(.*)$", line)
-        if m and m.group(1) not in ("x", "X") and (item := m.group(2).strip()) and not _PLACEHOLDER_GOAL_RE.match(item):
+        if m and m.group(1) not in ("x", "X") and (item := m.group(2).strip()) and (m.group(1) is not None or not _PLACEHOLDER_GOAL_RE.match(item)):
             items.append(item)
     return items
 
@@ -231,7 +231,7 @@ def route_utterance(
                 break
 
     matched_proj = explicit_project or match_project_in_text(cleaned, config)
-    focused = registry.get_focus(now=now)
+    focused = registry.get_focus(now=now, persist=not dry_run)
 
     is_build_intent = False
     if override_tier is None and local_brain is not None:

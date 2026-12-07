@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -519,7 +521,10 @@ class T3CodeClient:
             reply.reply = "I couldn't reach T3 Code to start that build, so nothing is running yet. Want me to try again?"
             reply.launched_async = False
             return reply
-        self.registry.record_usage("high", now=now)
+        try:
+            self.registry.record_usage("high", now=now)
+        except Exception as exc:
+            log.warning("Could not record usage for the HIGH build: %s", exc)
         reply.reply = reply.reply or build.reply
         reply.launched_async = build.launched_async
         return reply
@@ -571,12 +576,15 @@ class T3CodeClient:
 
         reply.thought_level, reply.project_name, reply.launched_async = thought_level, name, async_run
         if reply.thread_id:
-            self.registry.register_thread(TrackedThread(
-                reply.thread_id, title, role="build", project_name=name, project_path=path, thought_level=thought_level,
-                created_date=now.date().isoformat(), turn_count=1, summary="" if async_run else reply.reply[:200],
-                **_run_fields(reply, async_run),
-            ))
-            self.registry.append_context_note(f"Started HIGH build thread '{title}' in {name} ({reply.thread_id}).", now=now)
+            try:
+                self.registry.register_thread(TrackedThread(
+                    reply.thread_id, title, role="build", project_name=name, project_path=path, thought_level=thought_level,
+                    created_date=now.date().isoformat(), turn_count=1, summary="" if async_run else reply.reply[:200],
+                    **_run_fields(reply, async_run),
+                ))
+                self.registry.append_context_note(f"Started HIGH build thread '{title}' in {name} ({reply.thread_id}).", now=now)
+            except Exception as exc:
+                log.warning("Build thread %s started but could not be tracked: %s", reply.thread_id, exc)
         if async_run:
             where = "Scratch" if name == "No project" else name
             reply.reply = (f"On it. I spun up a high-reasoning build thread in {where} for that. "
@@ -674,15 +682,29 @@ def _run_until_cancelled(cmd: list[str], stdin_text: str, timeout: float) -> sub
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
 def _stop_process_group(proc: subprocess.Popen[str]) -> None:
-    for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, None)):
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            break
-        try:
-            proc.wait(timeout=grace)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+    """SIGTERM the CLI's whole process group, then SIGKILL whatever outlives the grace period."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.wait()
+        return
+    deadline = time.monotonic() + 2.0
+    while _group_alive(proc.pid) and time.monotonic() < deadline:
+        if proc.poll() is not None:
+            deadline = min(deadline, time.monotonic() + 0.3)
+        time.sleep(0.02)
+    if _group_alive(proc.pid):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
     proc.wait()

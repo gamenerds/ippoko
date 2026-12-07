@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ import ippoko.memory_tidy as tidy_mod
 import ippoko.music as music_mod
 import ippoko.scheduler as scheduler_mod
 import ippoko.tts as tts_mod
-from helpers import DAY, at, wake_detector
+from helpers import DAY, at, make_daemon, make_host, wait_for, wake_detector
 from ippoko.config import DEFAULT_VOICE_PRESET, IppokoConfig, parse_iso
 from ippoko.file_watch import FileWatcher
 from ippoko.memory import MemoryStore
@@ -26,6 +27,7 @@ from ippoko.memory_tidy import TidyResult, plan_tidy, read_review_items, tidy_me
 from ippoko.music import MusicMonitor, NowPlaying
 from ippoko.nudges import is_work_time, should_nudge
 from ippoko.promises import hold_proactive
+from ippoko.registry import ThreadRegistry
 from ippoko.tts import VOICE_PRESETS, SpeechSynthesizer
 
 BROWSER = NowPlaying(playing=True, artist="Khruangbin", track="Maria También", app="MediaRemote")
@@ -90,6 +92,23 @@ def test_evented_media_remote_poll_is_throttled(media_remote: SimpleNamespace) -
     assert media_remote.calls == 1
     mon.current(max_age_sec=8.0, now=t0 + timedelta(seconds=9))
     assert media_remote.calls == 2
+
+
+def test_app_state_push_reads_music_without_deadlocking_on_a_browser_track(tmp_path: Path, media_remote: SimpleNamespace) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    music = MusicMonitor(enabled=True)
+    music.update(NowPlaying(playing=False))
+    d = make_daemon(cfg, music=music, memory=MemoryStore(cfg), registry=ThreadRegistry(cfg), _music_changed=threading.Event())
+    host = make_host(cfg, d)
+    d._on_changed = host._push_state
+    music.on_change(d._on_music_changed)
+    media_remote.now = BROWSER
+
+    push = threading.Thread(target=host._push_state, daemon=True)
+    push.start()
+    push.join(2)
+    assert not push.is_alive(), "pushing state must not wait on the Now Playing poll it starts"
+    assert wait_for(lambda: any(c.args[0].get("music") == BROWSER.label for c in host.bridge.send.call_args_list))
 
 
 @pytest.mark.parametrize(

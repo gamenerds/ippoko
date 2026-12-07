@@ -165,14 +165,15 @@ class ThreadRegistry:
         self._save_data(data)
 
     @_locked
-    def get_focus(self, now: datetime | None = None) -> TrackedThread | None:
+    def get_focus(self, now: datetime | None = None, *, persist: bool = True) -> TrackedThread | None:
         data = self._load_data()
         if not data.focus_thread_id or data.focus_thread_id == data.hub_thread_id:
             return None
         auto_min = self.config.routing.focus_auto_return_minutes
         updated = parse_iso(data.focus_updated_at)
         if auto_min > 0 and updated and (now or datetime.now()) - updated >= timedelta(minutes=auto_min):
-            self._clear_focus(data)
+            if persist:
+                self._clear_focus(data)
             return None
         return self.get_thread(data.focus_thread_id)
 

@@ -154,6 +154,8 @@ _LOCAL_MODEL_FALLBACK = "local model failed to load"
 
 class IppokoDaemon:
     _listen_source = "the app"  # what asked for the next manual listen, for the log
+    _local_reload_gen = 0
+    _speaking_wake_alarm = False
 
     def __init__(
         self,
@@ -196,6 +198,8 @@ class IppokoDaemon:
         self._speech_downloading: set[str] = set()
         self._speech_download_gen = 0
         self._local_downloading: set[str] = set()
+        self._local_reload_gen = 0
+        self._speaking_wake_alarm = False
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
         self._turn_end_request: str | None = None
         self._proactive_queue: queue.Queue[tuple[str, bool, str | None]] = queue.Queue()
@@ -440,24 +444,30 @@ class IppokoDaemon:
 
         return report
 
-    def _revert_failed_local_model(self, failed_id: str, previous: str) -> None:
-        running = UTILITY_MODEL if self.local_brain._loaded else previous
-        if running and running != failed_id:
-            set_setting(self.config, "local_llm", "model", running, source=_LOCAL_MODEL_FALLBACK)
+    def _revert_failed_local_model(self, failed_id: str) -> None:
+        if self.local_brain._loaded and failed_id != UTILITY_MODEL and current_local_model(self.config).id == failed_id:
+            set_setting(self.config, "local_llm", "model", UTILITY_MODEL, source=_LOCAL_MODEL_FALLBACK)
 
-    def _reload_local_brain(self, previous: str = "") -> None:
+    def _reload_local_brain(self) -> None:
         choice = current_local_model(self.config)
         self.t3.reset_thread()
         report_phase = self._local_model_phase(choice)
         report_phase("warming" if is_local_model_cached(choice) else "downloading")
+        self._local_reload_gen += 1
+        gen = self._local_reload_gen
 
         def run() -> None:
+            if gen != self._local_reload_gen:
+                return
             self.t3.invalidate_local_hub_cache()
-            if self.local_brain.reload(on_phase=report_phase):
+            loaded = self.local_brain.reload(on_phase=report_phase)
+            if gen != self._local_reload_gen:
+                return
+            if loaded:
                 log.info("Local model switched to %s", choice.label)
                 self.t3.prewarm_local_hub(background=True)
             elif self.config.local_llm.enabled:
-                self._revert_failed_local_model(choice.id, previous)
+                self._revert_failed_local_model(choice.id)
                 send_macos_notification(
                     f"{self.assistant_name} — Local Model Error",
                     f"Couldn't load {choice.label}. See logs/ippoko.log.",
@@ -505,7 +515,7 @@ class IppokoDaemon:
                 if self._state in _RESTING - _BOOTING:
                     self._set_idle_state()
             elif (section, key) == ("local_llm", "model") and source != _LOCAL_MODEL_FALLBACK:
-                self._reload_local_brain(previous=str(old))
+                self._reload_local_brain()
             elif (section, key) == ("stt", "model"):
                 threading.Thread(target=self.whisper.warmup, name="whisper-warmup", daemon=True).start()
             elif (section, key) in (("assistant", "personality"), ("assistant", "custom_persona")):
@@ -590,7 +600,8 @@ class IppokoDaemon:
 
     def confirm_awake(self) -> None:
         self.memory.confirm_awake()
-        self.tts.stop()
+        if self._speaking_wake_alarm:
+            self.tts.stop()
         self._restore_wake_volume()
 
     def _restore_wake_volume(self) -> None:
@@ -1079,16 +1090,24 @@ class IppokoDaemon:
     def _handle_proactive(self, text: str, *, listen_after: bool, chime: str | None) -> np.ndarray | None:
         if not text:
             return None
+        wake_alarm = chime == "wake_alarm"
+        if wake_alarm and self.memory.is_awake_confirmed():
+            self._restore_wake_volume()
+            return None
         with self._busy_lock:
+            self._speaking_wake_alarm = wake_alarm
             try:
                 if chime:
                     self._play(chime, blocking=True)
+                if wake_alarm and self.memory.is_awake_confirmed():
+                    return None
                 if self._on_reply:
                     hub = self.registry.get_hub_thread()
                     _safe_call(self._on_reply, text, hub.thread_id if hub else "")
                 barge = self._speak_with_optional_barge_in(text)
             finally:
-                if chime == "wake_alarm":
+                self._speaking_wake_alarm = False
+                if wake_alarm:
                     self._restore_wake_volume()
         if barge is not None:
             self._open_session(ListenControl(listen_mode="conversation", session_timeout_sec=120))
