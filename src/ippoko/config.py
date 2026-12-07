@@ -276,7 +276,7 @@ def update_toml_value(config_path: Path, section: str, key: str, value: str | bo
     else:
         literal = json.dumps(value, ensure_ascii=False)  # a JSON string is also a TOML one, with newlines escaped
     line = f"{key} = {literal}"
-    header = re.compile(rf"[ \t]*\[{re.escape(section)}\][ \t]*(?:#.*)?")
+    header = re.compile(rf"[ \t]*\[{re.escape(section)}\][ \t\r]*(?:#[^\r\n]*)?\r?")
     assignment = re.compile(rf"[ \t]*{re.escape(key)}[ \t]*=")
     spans = _toml_statements(text)
     at = next((n for n, (s, e) in enumerate(spans) if header.fullmatch(text, s, e)), None)

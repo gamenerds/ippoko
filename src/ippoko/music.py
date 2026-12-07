@@ -124,6 +124,7 @@ class MusicMonitor:
         self._listeners: list[Callable[[NowPlaying], None]] = []
         self._poll_lock = threading.Lock()
         self._polling = False
+        self._update_gen = 0
 
     @property
     def enabled(self) -> bool:
@@ -145,7 +146,9 @@ class MusicMonitor:
         self._listeners.append(listener)
 
     def update(self, info: NowPlaying) -> None:
-        self._evented = True
+        with self._poll_lock:
+            self._evented = True
+            self._update_gen += 1
         self._set(info)
 
     def _set(self, info: NowPlaying) -> None:
@@ -159,16 +162,18 @@ class MusicMonitor:
             except Exception as exc:
                 log.debug("Now Playing listener failed: %s", exc)
 
-    def _poll_unpushed_players(self) -> None:
-        info = _query_nowplaying_cli() or NowPlaying(playing=False)
+    def _poll(self) -> None:
+        with self._poll_lock:
+            gen, evented = self._update_gen, self._evented
+        info = (_query_nowplaying_cli() or NowPlaying(playing=False)) if evented else get_now_playing()
+        with self._poll_lock:
+            if self._update_gen != gen:
+                return
+            if not evented:
+                self._cached = info
+                return
         if info.playing or self._cached.playing:
             self._set(info)
-
-    def _poll(self) -> None:
-        if self._evented:
-            self._poll_unpushed_players()
-        else:
-            self._cached = get_now_playing()
 
     def _poll_in_background(self) -> None:
         with self._poll_lock:
