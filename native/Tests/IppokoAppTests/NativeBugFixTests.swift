@@ -117,3 +117,34 @@ final class AppStateRecoveryTests: XCTestCase {
         XCTAssertEqual(state.shownDetail, "Listening")
     }
 }
+
+final class BridgeAudioBackpressureTests: XCTestCase {
+    /// A backend that stops reading the audio socket must not wedge the sender, or `stop()` and reconnects
+    /// (which take the same lock) hang behind it.
+    func testABackendThatStopsReadingIsDroppedPromptly() {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let backend = fds[1]
+        defer { close(backend) }
+        let server = BridgeServer()
+        server.attachAudioClient(fds[0])
+        let frame = [Float](repeating: 0.5, count: 1 << 20) // 4 MB, far past the socket buffer
+
+        let sent = expectation(description: "sends return")
+        let started = Date()
+        DispatchQueue.global().async {
+            server.sendAudioFrame(frame)
+            server.sendAudioFrame(frame)
+            sent.fulfill()
+        }
+        wait(for: [sent], timeout: 3)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(backend, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        var n = 0
+        repeat { n = recv(backend, &chunk, chunk.count, 0) } while n > 0
+        XCTAssertEqual(n, 0, "the stalled backend's connection should be closed")
+    }
+}

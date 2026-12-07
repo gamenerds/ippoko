@@ -56,6 +56,25 @@ SIGN_NAME="Ippoko Local Code Signing"
 ensure_signing_identity() {
     mkdir -p "$SIGN_DIR"
     chmod 700 "$SIGN_DIR"
+    # Concurrent first builds would each create the keychain and password, and the loser's cleanup would delete
+    # the winner's identity. Creation takes seconds, so a lock still held after 30s was left by a killed build.
+    local lock="$SIGN_DIR/.signing.lock" tries=0
+    until mkdir "$lock" 2>/dev/null; do
+        if (( ++tries > 300 )); then
+            rmdir "$lock" 2>/dev/null || true
+            mkdir "$lock" 2>/dev/null || return 1
+            break
+        fi
+        sleep 0.1
+    done
+    {
+        prepare_signing_identity
+    } always {
+        rmdir "$lock" 2>/dev/null || true
+    }
+}
+
+prepare_signing_identity() {
     if [[ ! -f "$SIGN_DIR/keychain.pass" ]]; then
         LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 > "$SIGN_DIR/keychain.pass"
         chmod 600 "$SIGN_DIR/keychain.pass"
@@ -63,7 +82,7 @@ ensure_signing_identity() {
     local kcpass; kcpass="$(cat "$SIGN_DIR/keychain.pass")"
     if [[ ! -f "$SIGN_KC" ]]; then
         echo "Creating local code-signing identity ($SIGN_NAME)..."
-        local tmp; tmp="$(mktemp -d)"
+        local tmp created_kc=0; tmp="$(mktemp -d)"
         chmod 700 "$tmp"
         {
             cat > "$tmp/cert.cnf" <<CNF
@@ -83,6 +102,7 @@ CNF
             openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$SIGN_NAME" \
                 -passout pass:"$kcpass" -out "$tmp/id.p12" >/dev/null 2>&1 &&
             security create-keychain -p "$kcpass" "$SIGN_KC" &&
+            created_kc=1 &&
             security set-keychain-settings "$SIGN_KC" &&
             security import "$tmp/id.p12" -k "$SIGN_KC" -P "$kcpass" -T /usr/bin/codesign >/dev/null &&
             security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$SIGN_KC" >/dev/null
@@ -90,7 +110,10 @@ CNF
             rm -rf "$tmp"
         } || {
             echo "Could not create the code-signing identity" >&2
-            security delete-keychain "$SIGN_KC" 2>/dev/null || rm -f "$SIGN_KC"
+            # Only a keychain this run created is ours to delete; any other one may hold a working identity.
+            if (( created_kc )); then
+                security delete-keychain "$SIGN_KC" 2>/dev/null || rm -f "$SIGN_KC"
+            fi
             return 1
         }
     fi

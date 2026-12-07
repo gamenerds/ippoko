@@ -85,6 +85,12 @@ final class AudibleTranscriptTests: XCTestCase {
         XCTAssertEqual(t.audibleText(at: 30), before)
     }
 
+    func testStoppingBeforeAClipStartsLeavesItSilent() {
+        var t = speaking()
+        t.stopAll(at: 9)
+        XCTAssertEqual(t.audibleText(at: 30), "")
+    }
+
     func testShowAllRevealsTheWholeReplyAndTogglesBack() {
         var t = speaking()
         t.toggleMode()

@@ -26,10 +26,7 @@ final class BridgeServer {
         ctrlListenFD = Self.createUnixServer(path: ctrlSockPath)
         let audioFD = audioListenFD, ctrlFD = ctrlListenFD
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            self?.acceptLoop(audioFD) { server, fd in
-                server.audioLock.withLock { Self.replace(&server.audioClientFD, with: fd) }
-                NSLog("[IppokoBridge] Python backend connected to audio socket")
-            }
+            self?.acceptLoop(audioFD) { $0.attachAudioClient($1) }
         }
         DispatchQueue.global(qos: .utility).async { [weak self] in self?.acceptLoop(ctrlFD) { $0.serveControl($1) } }
         let handedOff = AppRelauncher.handoff?.backendPid ?? 0
@@ -57,6 +54,14 @@ final class BridgeServer {
         unlink(ctrlSockPath)
     }
 
+    /// Audio frames go out under `audioLock`, which `stop()` and reconnects also take, so a backend that stops
+    /// reading must fail a send quickly instead of holding the lock until it drains.
+    func attachAudioClient(_ fd: Int32) {
+        Self.configureClient(fd, sendTimeoutMs: 200)
+        audioLock.withLock { Self.replace(&audioClientFD, with: fd) }
+        NSLog("[IppokoBridge] Python backend connected to audio socket")
+    }
+
     func sendAudioFrame(_ samples: [Float]) {
         audioLock.withLock {
             if audioClientFD >= 0, !samples.withUnsafeBytes({ Self.writeAll(audioClientFD, $0) }) { Self.replace(&audioClientFD, with: -1) }
@@ -76,6 +81,15 @@ final class BridgeServer {
         fd = newFD
     }
 
+    private static func configureClient(_ fd: Int32, sendTimeoutMs: Int32) {
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: Int(sendTimeoutMs / 1000), tv_usec: sendTimeoutMs % 1000 * 1000)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    /// False once the peer is gone or a send times out (EAGAIN), so the caller drops the client.
     private static func writeAll(_ fd: Int32, _ bytes: UnsafeRawBufferPointer) -> Bool {
         var sent = 0
         while sent < bytes.count {
@@ -128,14 +142,12 @@ final class BridgeServer {
                 usleep(100_000)
                 continue
             }
-            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-            var one: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             onClient(self, fd)
         }
     }
 
     private func serveControl(_ fd: Int32) {
+        Self.configureClient(fd, sendTimeoutMs: 1000)
         ctrlLock.withLock { Self.replace(&ctrlClientFD, with: fd) }
         NSLog("[IppokoBridge] Python backend connected to control socket")
         DispatchQueue.main.async { [weak self] in self?.onBackendConnected?(true) }
