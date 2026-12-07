@@ -58,6 +58,8 @@ class NativeBridge:
         self._send_lock = threading.Lock()
         self._closed = threading.Event()
         self._link_up = threading.Event()
+        self._link_cv = threading.Condition()  # guards _link_gen and socket swaps; notified on every link change
+        self._link_gen = 0
         self._done_cv = threading.Condition()
         self._tracked_ids: set[str] = set()
         self._done_ids: set[str] = set()
@@ -85,13 +87,21 @@ class NativeBridge:
     def _open_sockets(self, timeout_sec: float) -> None:
         ctrl = _connect_unix(self.ctrl_sock_path, timeout_sec)
         audio = _connect_unix(self.audio_sock_path, timeout_sec)
-        self._ctrl, self._audio = ctrl, audio
-        self._link_up.set()
-        threading.Thread(target=self._audio_loop, args=(audio,), name="bridge-audio", daemon=True).start()
+        with self._link_cv:
+            self._link_gen += 1
+            gen = self._link_gen
+            self._ctrl, self._audio = ctrl, audio
+            self._link_up.set()
+        threading.Thread(target=self._audio_loop, args=(audio, gen), name="bridge-audio", daemon=True).start()
 
     def _drop_link(self) -> None:
-        self._link_up.clear()
-        for s in (self._audio, self._ctrl):
+        with self._link_cv:
+            self._link_gen += 1
+            self._link_up.clear()
+            socks = (self._audio, self._ctrl)
+            self._audio = self._ctrl = None
+            self._link_cv.notify_all()
+        for s in socks:
             if s is not None:
                 with contextlib.suppress(OSError):
                     s.close()
@@ -129,18 +139,54 @@ class NativeBridge:
             _ACTIVE_BRIDGE = None
         self._drop_link()
 
-    def _audio_loop(self, sock: socket.socket) -> None:
-        try:
-            while not self._closed.is_set() and (raw := _recv_exact(sock, FRAME_BYTES)) is not None:
-                # copy: downstream queues and numpy writes must never alias the read-only bytes buffer
-                frame = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=True)
-                self.frames_received += 1
-                self.peak_rms = max(self.peak_rms, float(np.sqrt(np.mean(frame * frame))))
-                if (cb := self.on_audio_frame) is not None:
-                    cb(frame)
-        except OSError:
-            pass
+    def _audio_loop(self, sock: socket.socket | None, gen: int) -> None:
+        while sock is not None:
+            try:
+                while not self._closed.is_set() and (raw := _recv_exact(sock, FRAME_BYTES)) is not None:
+                    # copy: downstream queues and numpy writes must never alias the read-only bytes buffer
+                    frame = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=True)
+                    self.frames_received += 1
+                    self.peak_rms = max(self.peak_rms, float(np.sqrt(np.mean(frame * frame))))
+                    if (cb := self.on_audio_frame) is not None:
+                        cb(frame)
+            except OSError:
+                pass
+            with contextlib.suppress(OSError):
+                sock.close()
+            sock = self._reconnect_audio(gen)
         log.info("Native audio socket closed")
+
+    def _reconnect_audio(self, gen: int) -> socket.socket | None:
+        """Ippoko.app dropped audio.sock alone (a stalled send) while ctrl.sock stays up: dial it again.
+
+        Returns None once the link generation moves on (close, or an app restart the control loop handles)."""
+        with self._link_cv:
+            if self._link_gen != gen:
+                return None
+            log.warning("Native audio socket closed while the control link is up; reconnecting audio")
+            # an app restart closes ctrl.sock right behind audio.sock; let that relink claim the new server
+            self._link_cv.wait(0.15)
+        while True:
+            with self._link_cv:
+                if self._link_gen != gen:
+                    return None
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.connect(self.audio_sock_path)
+            except OSError:
+                sock.close()
+                with self._link_cv:
+                    if self._link_gen != gen:
+                        return None
+                    self._link_cv.wait(0.2)
+                continue
+            with self._link_cv:
+                if self._link_gen == gen:
+                    self._audio = sock
+                    log.info("Reconnected native audio socket")
+                    return sock
+            sock.close()
+            return None
 
     def _ctrl_loop(self) -> None:
         sock, buf = self._ctrl, b""

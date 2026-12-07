@@ -55,16 +55,21 @@ final class BridgeServer {
     }
 
     /// Audio frames go out under `audioLock`, which `stop()` and reconnects also take, so a backend that stops
-    /// reading must fail a send quickly instead of holding the lock until it drains.
+    /// reading must fail a send quickly instead of holding the lock until it drains. The 256 KB buffer (~4 s of
+    /// mic audio) rides out a model load or GIL pause; the default 8 KB holds 130 ms and dropped the feed.
     func attachAudioClient(_ fd: Int32) {
         Self.configureClient(fd, sendTimeoutMs: 200)
+        var sendBuffer: Int32 = 256 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendBuffer, socklen_t(MemoryLayout<Int32>.size))
         audioLock.withLock { Self.replace(&audioClientFD, with: fd) }
         NSLog("[IppokoBridge] Python backend connected to audio socket")
     }
 
     func sendAudioFrame(_ samples: [Float]) {
         audioLock.withLock {
-            if audioClientFD >= 0, !samples.withUnsafeBytes({ Self.writeAll(audioClientFD, $0) }) { Self.replace(&audioClientFD, with: -1) }
+            guard audioClientFD >= 0, let err = samples.withUnsafeBytes({ Self.writeAll(audioClientFD, $0) }) else { return }
+            Self.replace(&audioClientFD, with: -1)
+            NSLog("[IppokoBridge] Dropped Python audio client: send failed (%@)", String(cString: strerror(err)))
         }
     }
 
@@ -72,7 +77,7 @@ final class BridgeServer {
         guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         data.append(0x0A)
         ctrlLock.withLock {
-            if ctrlClientFD >= 0, !data.withUnsafeBytes({ Self.writeAll(ctrlClientFD, $0) }) { Self.replace(&ctrlClientFD, with: -1) }
+            if ctrlClientFD >= 0, data.withUnsafeBytes({ Self.writeAll(ctrlClientFD, $0) }) != nil { Self.replace(&ctrlClientFD, with: -1) }
         }
     }
 
@@ -89,16 +94,17 @@ final class BridgeServer {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     }
 
-    /// False once the peer is gone or a send times out (EAGAIN), so the caller drops the client.
-    private static func writeAll(_ fd: Int32, _ bytes: UnsafeRawBufferPointer) -> Bool {
+    /// Returns `nil` when all bytes went out, or the failing `errno` (`EPIPE` on a zero-byte write) once the peer is gone or timed out.
+    private static func writeAll(_ fd: Int32, _ bytes: UnsafeRawBufferPointer) -> Int32? {
         var sent = 0
         while sent < bytes.count {
             let n = Darwin.send(fd, bytes.baseAddress! + sent, bytes.count - sent, 0)
             if n < 0 && errno == EINTR { continue }
-            if n <= 0 { return false }
+            if n < 0 { return errno }
+            if n == 0 { return EPIPE }
             sent += n
         }
-        return true
+        return nil
     }
 
     private static func createUnixServer(path: String) -> Int32 {
