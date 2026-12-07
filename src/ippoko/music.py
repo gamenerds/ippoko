@@ -164,9 +164,10 @@ class MusicMonitor:
             except Exception as exc:
                 log.debug("Now Playing listener failed: %s", exc)
 
-    def _poll(self) -> None:
+    def _poll(self, gen: int, evented: bool) -> None:
         with self._poll_lock:
-            gen, evented = self._update_gen, self._evented
+            if self._update_gen != gen:
+                return
         info = (_query_nowplaying_cli() or NowPlaying(playing=False)) if evented else get_now_playing()
         notify_info: NowPlaying | None = None
         with self._poll_lock:
@@ -181,15 +182,10 @@ class MusicMonitor:
         if notify_info is not None:
             self._notify(notify_info)
 
-    def _poll_in_background(self) -> None:
-        with self._poll_lock:
-            if self._polling:
-                return
-            self._polling = True
-
+    def _start_poll(self, gen: int, evented: bool) -> None:
         def run() -> None:
             try:
-                self._poll()
+                self._poll(gen, evented)
             finally:
                 with self._poll_lock:
                     self._polling = False
@@ -200,6 +196,8 @@ class MusicMonitor:
         """`poll=False` never blocks or calls listeners on this thread: a due poll runs in the background."""
         if not self.enabled:
             return NowPlaying(playing=False)
+        run_sync = run_async = False
+        gen, evented = 0, False
         with self._poll_lock:
             cached = self._cached
             if self._evented and cached.playing and cached.app in _EVENTED_APPS:
@@ -208,11 +206,16 @@ class MusicMonitor:
             due = self._last_poll is None or (now - self._last_poll).total_seconds() >= max_age_sec
             if due:
                 self._last_poll = now
-        if due:
-            if poll:
-                self._poll()
-            else:
-                self._poll_in_background()
+                gen, evented = self._update_gen, self._evented
+                if poll:
+                    run_sync = True
+                elif not self._polling:
+                    self._polling = True
+                    run_async = True
+        if run_sync:
+            self._poll(gen, evented)
+        elif run_async:
+            self._start_poll(gen, evented)
         with self._poll_lock:
             return self._cached
 

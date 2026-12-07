@@ -155,6 +155,7 @@ _LOCAL_MODEL_FALLBACK = "local model failed to load"
 class IppokoDaemon:
     _listen_source = "the app"  # what asked for the next manual listen, for the log
     _local_reload_gen = 0
+    _wake_confirm_seq = 0
     _active_wake_cancel: threading.Event | None = None
 
     def __init__(
@@ -200,6 +201,7 @@ class IppokoDaemon:
         self._local_downloading: set[str] = set()
         self._local_reload_gen = 0
         self._wake_lock = threading.Lock()
+        self._wake_confirm_seq = 0
         self._active_wake_cancel: threading.Event | None = None
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
         self._turn_end_request: str | None = None
@@ -602,6 +604,7 @@ class IppokoDaemon:
     def confirm_awake(self) -> None:
         with self._wake_lock:
             self.memory.confirm_awake()
+            self._wake_confirm_seq += 1
             cancel = self._active_wake_cancel
             if cancel is not None:
                 cancel.set()
@@ -1102,6 +1105,7 @@ class IppokoDaemon:
         manual_wake_alarm = chime == "wake_alarm_test"
         wake_alarm = chime in ("wake_alarm", "wake_alarm_test")
         sound = "wake_alarm" if manual_wake_alarm else chime
+        confirm_seq = 0
         with self._busy_lock:
             alarm_cancel: threading.Event | None = None
             try:
@@ -1109,6 +1113,7 @@ class IppokoDaemon:
                     with self._wake_lock:
                         if not manual_wake_alarm and self.memory.is_awake_confirmed():
                             return None
+                        confirm_seq = self._wake_confirm_seq
                         alarm_cancel = threading.Event()
                         self._active_wake_cancel = alarm_cancel
                 if sound:
@@ -1126,9 +1131,16 @@ class IppokoDaemon:
                             self._active_wake_cancel = None
                 if wake_alarm:
                     self._restore_wake_volume()
-        if alarm_cancel is not None and alarm_cancel.is_set():
-            self._set_idle_state()
-            return None
+        if wake_alarm:
+            with self._wake_lock:
+                dismissed = (
+                    (alarm_cancel is not None and alarm_cancel.is_set())
+                    or self._wake_confirm_seq != confirm_seq
+                    or (not manual_wake_alarm and self.memory.is_awake_confirmed())
+                )
+            if dismissed:
+                self._set_idle_state()
+                return None
         if barge is not None:
             self._open_session(ListenControl(listen_mode="conversation", session_timeout_sec=120))
             return barge

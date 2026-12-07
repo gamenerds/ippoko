@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -87,7 +88,7 @@ def test_a_half_made_identity_is_removed_so_the_next_build_retries(tmp_path: Pat
     assert "--sign -" in signature and "--keychain" not in signature
 
 
-def test_a_slow_first_build_keeps_its_signing_lock_past_300_wait_ticks(tmp_path: Path) -> None:
+def test_a_slow_first_build_keeps_its_signing_lock_until_it_finishes(tmp_path: Path) -> None:
     slow_security = """case "$1" in
   create-keychain) setopt noclobber; { print -rn -- "$3" > "$4" } 2>/dev/null || { echo "exists" >&2; exit 48; };;
   import)
@@ -97,18 +98,12 @@ def test_a_slow_first_build_keeps_its_signing_lock_past_300_wait_ticks(tmp_path:
   delete-keychain) rm -f "$2";;
   unlock-keychain) [[ "$(cat "$4")" == "$3" ]];;
 esac"""
-    fast_sleep = """if [[ "$1" == "0.1" ]]; then
-  echo x >> "$WAIT_TICKS"
-  /bin/sleep 0.001
-else
-  /bin/sleep "$@"
-fi"""
     native, env = _project(
         tmp_path,
-        {"security": slow_security, "openssl": "", "sleep": fast_sleep, "codesign": 'echo "$*" >> "$CODESIGN_LOG"'},
+        {"security": slow_security, "openssl": "", "codesign": 'echo "$*" >> "$CODESIGN_LOG"'},
     )
-    import_started, allow_import, wait_ticks = tmp_path / "import.started", tmp_path / "import.allow", tmp_path / "ticks"
-    env.update({"IMPORT_STARTED": str(import_started), "ALLOW_IMPORT": str(allow_import), "WAIT_TICKS": str(wait_ticks)})
+    import_started, allow_import = tmp_path / "import.started", tmp_path / "import.allow"
+    env.update({"IMPORT_STARTED": str(import_started), "ALLOW_IMPORT": str(allow_import)})
 
     first = subprocess.Popen(["/bin/zsh", str(native / "build_app.sh"), str(tmp_path / "out1" / "Ippoko.app")],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -122,12 +117,9 @@ fi"""
 
         second = subprocess.Popen(["/bin/zsh", str(native / "build_app.sh"), str(tmp_path / "out2" / "Ippoko.app")],
                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for _ in range(500):
-            if wait_ticks.exists() and len(wait_ticks.read_text().splitlines()) >= 350:
-                break
-            time.sleep(0.01)
-        assert wait_ticks.exists() and len(wait_ticks.read_text().splitlines()) >= 350
+        time.sleep(0.4)
         assert second.poll() is None, "second build must keep waiting while the first build is alive"
+        assert not (tmp_path / "codesign.log").exists()
         allow_import.write_text("go")
 
         out1 = first.communicate(timeout=30)[0]
@@ -142,17 +134,52 @@ fi"""
     assert len(signatures) == 2 and all("--keychain" in s for s in signatures), signatures
 
 
-def test_a_dead_builds_stale_signing_lock_is_reclaimed(tmp_path: Path) -> None:
-    native, env = _project(tmp_path, {"security": _SECURITY, "openssl": "", "codesign": 'echo "$*" >> "$CODESIGN_LOG"'})
-    dead = subprocess.Popen(["/usr/bin/true"])
-    dead.wait()
-    signing = _signing_dir(tmp_path)
-    signing.mkdir(parents=True)
-    (signing / ".signing.lock").write_text(f"{dead.pid}\n")
+def test_a_killed_builds_signing_lock_does_not_block_the_next_build(tmp_path: Path) -> None:
+    slow_security = """case "$1" in
+  create-keychain)
+    touch "$LOCK_HELD"
+    /bin/sleep 30
+    ;;
+  delete-keychain) rm -f "$2";;
+  unlock-keychain) [[ "$(cat "$4")" == "$3" ]];;
+esac"""
+    native, env = _project(tmp_path, {"security": slow_security, "openssl": "", "codesign": 'echo "$*" >> "$CODESIGN_LOG"'})
+    lock_held = tmp_path / "lock.held"
+    first = subprocess.Popen(["/bin/zsh", str(native / "build_app.sh"), str(tmp_path / "out1" / "Ippoko.app")],
+                             env={**env, "LOCK_HELD": str(lock_held)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, start_new_session=True)
+    try:
+        for _ in range(500):
+            if lock_held.exists():
+                break
+            time.sleep(0.01)
+        assert lock_held.exists()
+        os.killpg(first.pid, signal.SIGKILL)
+        first.wait(timeout=5)
+    finally:
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=5)
 
-    proc = subprocess.run(["/bin/zsh", str(native / "build_app.sh")], env=env, capture_output=True, text=True, timeout=15)
-
+    (tmp_path / "bin" / "security").write_text(f"#!/bin/zsh\n{_SECURITY}\n")
+    proc = subprocess.run(["/bin/zsh", str(native / "build_app.sh"), str(tmp_path / "out2" / "Ippoko.app")],
+                          env=env, capture_output=True, text=True, timeout=15)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert not (signing / ".signing.lock").exists()
     [signature] = (tmp_path / "codesign.log").read_text().splitlines()
     assert "--keychain" in signature
+
+
+def test_legacy_lock_and_reclaim_directories_do_not_bypass_or_block_signing(tmp_path: Path) -> None:
+    native, env = _project(tmp_path, {"security": _SECURITY, "openssl": _OPENSSL, "codesign": 'echo "$*" >> "$CODESIGN_LOG"'})
+    signing = _signing_dir(tmp_path)
+    (signing / ".signing.lock").mkdir(parents=True)
+    (signing / ".signing.reclaim").mkdir(parents=True)
+
+    builds = [subprocess.Popen(["/bin/zsh", str(native / "build_app.sh"), str(tmp_path / f"out{i}" / "Ippoko.app")],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for i in (1, 2)]
+    outputs = [b.communicate(timeout=30)[0] for b in builds]
+
+    assert [b.returncode for b in builds] == [0, 0], outputs
+    assert (signing / "ippoko-signing.keychain-db").read_text() == (signing / "keychain.pass").read_text()
+    signatures = (tmp_path / "codesign.log").read_text().splitlines()
+    assert len(signatures) == 2 and all("--keychain" in s for s in signatures), signatures

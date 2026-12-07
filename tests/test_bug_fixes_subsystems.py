@@ -133,6 +133,24 @@ def test_a_stale_browser_poll_cannot_overwrite_a_newer_spotify_event(monkeypatch
     assert heard[-1] == SPOTIFY and BROWSER not in heard
 
 
+def test_a_delayed_scheduled_poll_cannot_erase_a_newer_spotify_event(media_remote: SimpleNamespace) -> None:
+    mon = MusicMonitor(enabled=True)
+    heard: list[NowPlaying] = []
+    mon.on_change(heard.append)
+    mon.update(NowPlaying(playing=False, app="Spotify"))
+    scheduled: list[tuple[int, bool]] = []
+    mon._start_poll = lambda gen, evented: scheduled.append((gen, evented))
+
+    mon.current(now=datetime(2026, 12, 6, 10, 0), poll=False)
+    assert len(scheduled) == 1
+    mon.update(SPOTIFY)
+    media_remote.now = None
+    mon._poll(*scheduled[0])
+    assert media_remote.calls == 0
+    assert mon.current(now=datetime(2026, 12, 6, 10, 1), poll=False) == SPOTIFY
+    assert heard[-1] == SPOTIFY
+
+
 @pytest.mark.parametrize(
     ("a", "b"),
     [

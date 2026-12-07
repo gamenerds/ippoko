@@ -451,6 +451,17 @@ def test_a_failed_reload_revert_does_not_overwrite_a_newer_selection(model_daemo
     assert load_config(str(model_daemon.path)).local_llm.model == newer
 
 
+def test_a_failed_reload_revert_does_not_overwrite_a_newer_config_toml_edit(model_daemon: SimpleNamespace) -> None:
+    cfg, d = model_daemon.cfg, model_daemon.d
+    slow, newer = QWEN8, LOCAL_CATALOG[2].id
+    d.local_brain._loaded = True
+    set_setting(cfg, "local_llm", "model", slow, source="test")
+    _join_local_reloads()
+    model_daemon.path.write_text(f'[local_llm]\nmodel = "{newer}"\n', encoding="utf-8")
+    d._revert_failed_local_model(slow)
+    assert load_config(str(model_daemon.path)).local_llm.model == newer
+
+
 def test_switching_the_build_model_keeps_the_local_hub_conversation(tmp_path: Path) -> None:
     cfg, reset = IppokoConfig(root_dir=tmp_path), MagicMock()
     first, second = [c for c in CATALOG if (c.provider, c.model) != (cfg.t3.provider, cfg.t3.model)][:2]
@@ -632,6 +643,20 @@ def test_im_awake_right_before_tts_speak_keeps_the_alarm_silent(tmp_path: Path, 
     worker.join(5)
     assert not worker.is_alive()
     assert said == []
+    d._open_session.assert_not_called()
+
+
+def test_im_awake_during_volume_restore_does_not_open_a_listening_window(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    d = _alarm_daemon(
+        cfg,
+        _muted=False,
+        _speak_with_optional_barge_in=lambda _text: None,
+        _open_session=MagicMock(),
+    )
+    d._restore_wake_volume = lambda: d.confirm_awake() if not d.memory.is_awake_confirmed() else None
+    d._handle_proactive("Time to get up!", listen_after=True, chime="wake_alarm")
+    assert d.memory.is_awake_confirmed()
     d._open_session.assert_not_called()
 
 

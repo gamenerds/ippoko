@@ -384,8 +384,17 @@ def set_settings(
         sections = _sections(config)
         pending = list(changes)
         if expected:
+            disk = None
+            if config.config_file and config.config_file.exists():
+                try:
+                    disk = _disk_values(config)
+                except Exception as exc:
+                    log.debug("Could not read config.toml before guarded write: %s", exc)
+                    return False
             for (section, key), want in expected.items():
                 if getattr(sections[section], key) != want:
+                    return False
+                if disk is not None and disk.get((section, key)) != want:
                     return False
         for section, key, value in pending:
             target = sections[section]

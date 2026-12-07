@@ -57,58 +57,15 @@ ensure_signing_identity() {
     mkdir -p "$SIGN_DIR"
     chmod 700 "$SIGN_DIR"
     # Concurrent first builds would each create the keychain and password, and the loser's cleanup would delete
-    # the winner's identity. A linked lock file carries the owner PID from creation, so a live build never loses
-    # its lock while one left by a killed build is reclaimed once its owner exits.
-    local lock="$SIGN_DIR/.signing.lock"
-    local mine="$SIGN_DIR/.signing.lock.$$"
-    local reclaim="$SIGN_DIR/.signing.reclaim"
-    local held=0 stale_empty=0
-    print -r -- "$$" > "$mine"
+    # the winner's identity. A kernel flock via lockf never breaks while a build is alive and releases automatically
+    # if a build is killed.
+    local lock="$SIGN_DIR/.signing.lockfile" fd
+    exec {fd}>>"$lock"
     {
-        while ! ln "$mine" "$lock" 2>/dev/null; do
-            if [[ -d "$lock" ]]; then
-                rmdir "$lock" 2>/dev/null || true
-                continue
-            fi
-            local owner=""
-            { read -r owner < "$lock"; } 2>/dev/null || true
-            if [[ -n "$owner" && "$owner" != *[!0-9]* ]] && (( owner > 0 )); then
-                stale_empty=0
-                if ! kill -0 "$owner" 2>/dev/null && mkdir "$reclaim" 2>/dev/null; then
-                    {
-                        local current=""
-                        { read -r current < "$lock"; } 2>/dev/null || true
-                        if [[ "$current" == "$owner" ]] && ! kill -0 "$owner" 2>/dev/null; then
-                            rm -f "$lock"
-                        fi
-                    } always {
-                        rmdir "$reclaim" 2>/dev/null || true
-                    }
-                    continue
-                fi
-            elif (( ++stale_empty > 20 )) && mkdir "$reclaim" 2>/dev/null; then
-                {
-                    local current=""
-                    { read -r current < "$lock"; } 2>/dev/null || true
-                    if [[ -f "$lock" ]] && { [[ -z "$current" || "$current" == *[!0-9]* ]] || (( current <= 0 )); }; then
-                        rm -f "$lock"
-                    fi
-                } always {
-                    rmdir "$reclaim" 2>/dev/null || true
-                }
-                stale_empty=0
-                continue
-            fi
-            sleep 0.1
-        done
-        held=1
-        rm -f "$mine"
+        lockf "$fd"
         prepare_signing_identity
     } always {
-        rm -f "$mine"
-        if (( held )); then
-            rm -f "$lock"
-        fi
+        exec {fd}>&-
     }
 }
 
