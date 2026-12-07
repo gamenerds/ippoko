@@ -357,6 +357,67 @@ def test_native_bridge_protocol() -> None:
     short.rmdir()
 
 
+def test_native_bridge_reconnects_audio_alone_while_control_stays_up() -> None:
+    """Ippoko.app drops only audio.sock (a stalled send): Python must reconnect it, not go deaf behind a live ctrl.sock."""
+    short = Path(tempfile.mkdtemp(prefix="jb", dir="/tmp"))  # AF_UNIX paths must be < 104 bytes
+    paths = {"audio": str(short / "a.sock"), "ctrl": str(short / "c.sock")}
+    servers = {}
+    for key, path in paths.items():
+        servers[key] = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        servers[key].bind(path)
+        servers[key].listen(4)
+        servers[key].settimeout(5)
+
+    bridge = NativeBridge(paths["audio"], paths["ctrl"])
+    received: list[np.ndarray] = []
+    got_frame, reconnected, gone = threading.Event(), threading.Event(), threading.Event()
+    bridge.on_audio_frame = lambda f: (received.append(f), got_frame.set())
+    bridge.on_reconnect, bridge.on_disconnect = reconnected.set, gone.set
+    t = threading.Thread(target=bridge.connect, daemon=True)
+    t.start()
+    ctrl_conn, audio_conn = servers["ctrl"].accept()[0], servers["audio"].accept()[0]
+    t.join(timeout=5)
+
+    def frame(value: float) -> np.ndarray:
+        return np.full(FRAME_SAMPLES, value, dtype="<f4")
+
+    def audio_threads() -> int:
+        return sum(th.name == "bridge-audio" and th.is_alive() for th in threading.enumerate())
+
+    try:
+        audio_conn.close()
+        audio_conn = servers["audio"].accept()[0]
+        audio_conn.sendall(frame(0.25).tobytes())
+        assert got_frame.wait(3), "no audio after audio.sock alone was reconnected"
+        assert np.allclose(received[-1], 0.25)
+        assert bridge.connected and not reconnected.is_set() and not gone.is_set()
+        assert wait_for(lambda: audio_threads() == 1, 1.0)
+
+        # An app restart closes ctrl.sock right after audio.sock: only the full relink may dial the new server
+        audio_conn.close()
+        ctrl_conn.close()
+        ctrl_conn, audio_conn = servers["ctrl"].accept()[0], servers["audio"].accept()[0]
+        assert reconnected.wait(5), "bridge did not relink after the app restart"
+        got_frame.clear()
+        audio_conn.sendall(frame(0.5).tobytes())
+        assert got_frame.wait(3), "no audio after the app restart"
+        assert np.allclose(received[-1], 0.5)
+        servers["audio"].settimeout(0.5)
+        with pytest.raises(TimeoutError):
+            servers["audio"].accept()
+        assert audio_threads() == 1 and not gone.is_set()
+    finally:
+        bridge.close()
+        ctrl_conn.close()
+        audio_conn.close()
+        for srv in servers.values():
+            srv.close()
+        for path in paths.values():
+            os.unlink(path)
+        short.rmdir()
+    assert wait_for(lambda: audio_threads() == 0, 1.0), "audio thread outlived close()"
+
+
 def test_listening_toggle_push_to_talk_and_settings_messages(tmp_path: Path) -> None:
     """Listening gate, hold-to-talk capture, and Settings/hotkey control messages (no models needed)."""
     cfg_path = _copy_real_config(tmp_path)

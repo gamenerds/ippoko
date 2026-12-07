@@ -147,4 +147,32 @@ final class BridgeAudioBackpressureTests: XCTestCase {
         repeat { n = recv(backend, &chunk, chunk.count, 0) } while n > 0
         XCTAssertEqual(n, 0, "the stalled backend's connection should be closed")
     }
+
+    /// A backend that pauses for a couple of seconds (MLX model load, a GIL hold) must keep its mic feed.
+    func testABackendThatPausesBrieflyKeepsEveryFrame() {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let backend = fds[1]
+        defer { close(backend) }
+        let server = BridgeServer()
+        server.attachAudioClient(fds[0])
+        let frameCount = 25 // 2 s of 16 kHz mic audio, 128 KB
+
+        for i in 0..<frameCount { server.sendAudioFrame([Float](repeating: Float(i), count: 1280)) }
+        server.sendAudioFrame([Float](repeating: -1, count: 1280))
+
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(backend, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        for i in 0...frameCount {
+            var frame = [Float](repeating: .nan, count: 1280)
+            let byteCount = frame.count * MemoryLayout<Float>.size
+            var got = 0
+            while got < byteCount {
+                let n = frame.withUnsafeMutableBytes { recv(backend, $0.baseAddress! + got, byteCount - got, 0) }
+                guard n > 0 else { return XCTFail("audio client dropped after \(i) of \(frameCount + 1) frames") }
+                got += n
+            }
+            XCTAssertEqual(Set(frame), [i == frameCount ? -1 : Float(i)], "frame \(i)")
+        }
+    }
 }
