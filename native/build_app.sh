@@ -5,6 +5,68 @@ set -euo pipefail
 # The bundle is built and signed beside the output, then renamed over it: launchd refuses to spawn a bundle that is
 # rewritten in place (OS_REASON_CODESIGNING), and a running copy keeps its own files until it exits.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename "$0")"
+SIGN_DIR="$HOME/Library/Application Support/Ippoko/signing"
+SIGN_KC="$SIGN_DIR/ippoko-signing.keychain-db"
+SIGN_NAME="Ippoko Local Code Signing"
+
+prepare_signing_identity() {
+    mkdir -p "$SIGN_DIR"
+    chmod 700 "$SIGN_DIR"
+    local stale=("$SIGN_DIR"/.ippoko-signing.staging.*.keychain-db(N) "$SIGN_DIR"/.keychain.pass.*(N))
+    if (( $#stale )); then
+        rm -f -- "${stale[@]}"
+    fi
+    if [[ ! -f "$SIGN_DIR/keychain.pass" ]]; then
+        local tmp_pass="$SIGN_DIR/.keychain.pass.$$"
+        dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \t\n' > "$tmp_pass"
+        chmod 600 "$tmp_pass"
+        mv -f "$tmp_pass" "$SIGN_DIR/keychain.pass"
+    fi
+    local kcpass; kcpass="$(cat "$SIGN_DIR/keychain.pass")"
+    if [[ ! -f "$SIGN_KC" ]]; then
+        echo "Creating local code-signing identity ($SIGN_NAME)..."
+        local tmp staging_kc; tmp="$(mktemp -d)"
+        staging_kc="$SIGN_DIR/.ippoko-signing.staging.$$.keychain-db"
+        chmod 700 "$tmp"
+        {
+            cat > "$tmp/cert.cnf" <<CNF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $SIGN_NAME
+[ext]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+CNF
+            openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$tmp/cert.cnf" \
+                -keyout "$tmp/key.pem" -out "$tmp/cert.pem" >/dev/null 2>&1 &&
+            openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$SIGN_NAME" \
+                -passout pass:"$kcpass" -out "$tmp/id.p12" >/dev/null 2>&1 &&
+            security create-keychain -p "$kcpass" "$staging_kc" &&
+            security set-keychain-settings "$staging_kc" &&
+            security import "$tmp/id.p12" -k "$staging_kc" -P "$kcpass" -T /usr/bin/codesign >/dev/null &&
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$staging_kc" >/dev/null &&
+            mv -f "$staging_kc" "$SIGN_KC"
+        } always {
+            rm -rf "$tmp"
+        } || {
+            echo "Could not create the code-signing identity" >&2
+            security delete-keychain "$staging_kc" 2>/dev/null || rm -f "$staging_kc"
+            return 1
+        }
+    fi
+    security unlock-keychain -p "$kcpass" "$SIGN_KC"
+}
+
+if [[ "${1:-}" == "--prepare-signing-identity" ]]; then
+    prepare_signing_identity
+    exit 0
+fi
+
 TARGET="${1:-$SCRIPT_DIR/Ippoko.app}"
 [[ "$TARGET" = /* ]] || TARGET="$PWD/$TARGET"
 mkdir -p "$(dirname "$TARGET")"
@@ -50,69 +112,13 @@ PLIST
 # Sign with a stable self-signed identity. Ad-hoc signatures are identified by binary hash, so every rebuild
 # looked like a new app to macOS privacy (TCC) and re-prompted for the microphone. A fixed certificate keeps
 # the designated requirement stable, so one approval survives rebuilds.
-SIGN_DIR="$HOME/Library/Application Support/Ippoko/signing"
-SIGN_KC="$SIGN_DIR/ippoko-signing.keychain-db"
-SIGN_NAME="Ippoko Local Code Signing"
 ensure_signing_identity() {
     mkdir -p "$SIGN_DIR"
     chmod 700 "$SIGN_DIR"
     # Concurrent first builds would each create the keychain and password, and the loser's cleanup would delete
-    # the winner's identity. A kernel flock via lockf never breaks while a build is alive and releases automatically
-    # if a build is killed.
-    local lock="$SIGN_DIR/.signing.lockfile" fd
-    exec {fd}>>"$lock"
-    {
-        lockf "$fd"
-        prepare_signing_identity
-    } always {
-        exec {fd}>&-
-    }
-}
-
-prepare_signing_identity() {
-    if [[ ! -f "$SIGN_DIR/keychain.pass" ]]; then
-        LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 > "$SIGN_DIR/keychain.pass"
-        chmod 600 "$SIGN_DIR/keychain.pass"
-    fi
-    local kcpass; kcpass="$(cat "$SIGN_DIR/keychain.pass")"
-    if [[ ! -f "$SIGN_KC" ]]; then
-        echo "Creating local code-signing identity ($SIGN_NAME)..."
-        local tmp created_kc=0; tmp="$(mktemp -d)"
-        chmod 700 "$tmp"
-        {
-            cat > "$tmp/cert.cnf" <<CNF
-[req]
-distinguished_name = dn
-x509_extensions = ext
-prompt = no
-[dn]
-CN = $SIGN_NAME
-[ext]
-basicConstraints = critical,CA:false
-keyUsage = critical,digitalSignature
-extendedKeyUsage = critical,codeSigning
-CNF
-            openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$tmp/cert.cnf" \
-                -keyout "$tmp/key.pem" -out "$tmp/cert.pem" >/dev/null 2>&1 &&
-            openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$SIGN_NAME" \
-                -passout pass:"$kcpass" -out "$tmp/id.p12" >/dev/null 2>&1 &&
-            security create-keychain -p "$kcpass" "$SIGN_KC" &&
-            created_kc=1 &&
-            security set-keychain-settings "$SIGN_KC" &&
-            security import "$tmp/id.p12" -k "$SIGN_KC" -P "$kcpass" -T /usr/bin/codesign >/dev/null &&
-            security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$SIGN_KC" >/dev/null
-        } always {
-            rm -rf "$tmp"
-        } || {
-            echo "Could not create the code-signing identity" >&2
-            # Only a keychain this run created is ours to delete; any other one may hold a working identity.
-            if (( created_kc )); then
-                security delete-keychain "$SIGN_KC" 2>/dev/null || rm -f "$SIGN_KC"
-            fi
-            return 1
-        }
-    fi
-    security unlock-keychain -p "$kcpass" "$SIGN_KC"
+    # the winner's identity. Kernel flock via `lockf -k file cmd` works on macOS 14+, never breaks while a build
+    # is alive, and releases automatically if a build is killed.
+    lockf -k "$SIGN_DIR/.signing.lockfile" /bin/zsh "$SCRIPT_PATH" --prepare-signing-identity
 }
 
 if ensure_signing_identity && codesign --force --deep --keychain "$SIGN_KC" --sign "$SIGN_NAME" \

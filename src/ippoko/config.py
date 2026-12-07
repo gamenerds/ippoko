@@ -267,8 +267,7 @@ def _toml_statements(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def update_toml_value(config_path: Path, section: str, key: str, value: str | bool | int | float | list[str]) -> None:
-    text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+def _patch_toml_text(text: str, section: str, key: str, value: str | bool | int | float | list[str]) -> str:
     if isinstance(value, bool):
         literal = "true" if value else "false"
     elif isinstance(value, (int, float)):
@@ -282,16 +281,19 @@ def update_toml_value(config_path: Path, section: str, key: str, value: str | bo
     at = next((n for n, (s, e) in enumerate(spans) if header.fullmatch(text, s, e)), None)
     if at is None:
         sep = "\n" if text.endswith("\n") or not text else "\n\n"
-        write_atomic(config_path, f"{text}{sep}[{section}]\n{line}\n")
-        return
+        return f"{text}{sep}[{section}]\n{line}\n"
     for s, e in spans[at + 1:]:
         if text[s:e].lstrip().startswith("["):
             break
         if assignment.match(text, s, e):
-            write_atomic(config_path, text[:s] + line + text[e:])
-            return
+            return text[:s] + line + text[e:]
     header_end = spans[at][1]
-    write_atomic(config_path, text[:header_end] + f"\n{line}" + text[header_end:])
+    return text[:header_end] + f"\n{line}" + text[header_end:]
+
+
+def update_toml_value(config_path: Path, section: str, key: str, value: str | bool | int | float | list[str]) -> None:
+    text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    write_atomic(config_path, _patch_toml_text(text, section, key, value))
 
 
 def ensure_config_file(config: IppokoConfig) -> tuple[Path, bool]:
@@ -369,6 +371,43 @@ def _remember_disk(config: IppokoConfig) -> None:
         log.debug("Could not snapshot config.toml: %s", exc)
 
 
+def _values_from_toml(text: str) -> dict[tuple[str, str], Any]:
+    raw = tomllib.loads(text)
+    cfg = IppokoConfig()
+    for name, section in _sections(cfg).items():
+        for key, value in (raw.get(name) or {}).items():
+            if hasattr(section, key):
+                setattr(section, key, value)
+    return {
+        (name, f.name): getattr(sec, f.name)
+        for name, sec in _sections(cfg).items()
+        for f in dataclasses.fields(sec)
+    }
+
+
+def _write_atomic_if_unchanged(path: Path, expected_text: str, new_text: str) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as tmp:
+        tmp.write(new_text)
+    tmp_path = Path(tmp.name)
+    try:
+        try:
+            current_text = path.read_text(encoding="utf-8")
+        except OSError:
+            tmp_path.unlink(missing_ok=True)
+            return False
+        if current_text != expected_text:
+            tmp_path.unlink(missing_ok=True)
+            return False
+        os.replace(tmp_path, path)
+        return True
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 _UNSET = object()
 
 
@@ -383,29 +422,40 @@ def set_settings(
     with _lock:
         sections = _sections(config)
         pending = list(changes)
+        for section, key, _value in pending:
+            if not hasattr(sections[section], key):
+                raise AttributeError(f"Unknown setting {section}.{key}")
+        path = config.config_file if config.config_file and config.config_file.exists() else None
+        raw_text: str | None = None
         if expected:
-            disk = None
-            if config.config_file and config.config_file.exists():
-                try:
-                    disk = _disk_values(config)
-                except Exception as exc:
-                    log.debug("Could not read config.toml before guarded write: %s", exc)
-                    return False
             for (section, key), want in expected.items():
                 if getattr(sections[section], key) != want:
                     return False
-                if disk is not None and disk.get((section, key)) != want:
+            if path is not None:
+                try:
+                    raw_text = path.read_text(encoding="utf-8")
+                    disk = _values_from_toml(raw_text)
+                except Exception as exc:
+                    log.debug("Could not read config.toml before guarded write: %s", exc)
                     return False
-        for section, key, value in pending:
-            target = sections[section]
-            if not hasattr(target, key):
-                raise AttributeError(f"Unknown setting {section}.{key}")
-            old = getattr(target, key)
-            if old == value:
-                continue
-            setattr(target, key, value)
-            if config.config_file and config.config_file.exists():
-                update_toml_value(config.config_file, section, key, value)
+                for (section, key), want in expected.items():
+                    if disk.get((section, key)) != want:
+                        return False
+        updates = [(s, k, getattr(sections[s], k), v) for s, k, v in pending if getattr(sections[s], k) != v]
+        if not updates:
+            return False
+        if path is not None:
+            if expected and raw_text is not None:
+                patched = raw_text
+                for section, key, _old, value in updates:
+                    patched = _patch_toml_text(patched, section, key, value)
+                if not _write_atomic_if_unchanged(path, raw_text, patched):
+                    return False
+            else:
+                for section, key, _old, value in updates:
+                    update_toml_value(path, section, key, value)
+        for section, key, old, value in updates:
+            setattr(sections[section], key, value)
             applied.append((section, key, old, value))
         if applied:
             _remember_disk(config)

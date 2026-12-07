@@ -156,6 +156,7 @@ class IppokoDaemon:
     _listen_source = "the app"  # what asked for the next manual listen, for the log
     _local_reload_gen = 0
     _wake_confirm_seq = 0
+    _wake_alarm_session = False
     _active_wake_cancel: threading.Event | None = None
 
     def __init__(
@@ -202,6 +203,7 @@ class IppokoDaemon:
         self._local_reload_gen = 0
         self._wake_lock = threading.Lock()
         self._wake_confirm_seq = 0
+        self._wake_alarm_session = False
         self._active_wake_cancel: threading.Event | None = None
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
         self._turn_end_request: str | None = None
@@ -602,14 +604,21 @@ class IppokoDaemon:
         return HybridWakeDetector(self.config.wake, self.whisper, assistant_name=name, wake_log=wake_log, noise_floor=tracker)
 
     def confirm_awake(self) -> None:
+        close_session = False
         with self._wake_lock:
             self.memory.confirm_awake()
             self._wake_confirm_seq += 1
             cancel = self._active_wake_cancel
             if cancel is not None:
                 cancel.set()
+            if self._wake_alarm_session:
+                self._wake_alarm_session = False
+                self._in_session = self._session_checkin_sent = False
+                close_session = True
         if cancel is not None:
             self.tts.stop()
+        if close_session:
+            self._set_idle_state()
         self._restore_wake_volume()
 
     def _restore_wake_volume(self) -> None:
@@ -906,6 +915,7 @@ class IppokoDaemon:
         )
 
     def _open_session(self, ctrl: ListenControl | None = None) -> None:
+        self._wake_alarm_session = False
         self._listen_ctrl = ctrl = ctrl or self._default_ctrl()
         self._in_session = ctrl.listen_mode != "standby" and self._listening_enabled
         self._session_last_activity = time.monotonic()
@@ -913,6 +923,7 @@ class IppokoDaemon:
         self._set_idle_state()
 
     def _close_session(self) -> None:
+        self._wake_alarm_session = False
         self._in_session = self._session_checkin_sent = False
         self._set_idle_state()
 
@@ -1099,6 +1110,13 @@ class IppokoDaemon:
             self._speak_with_optional_barge_in(comment, capture_reply=False)
             self._set_idle_state()
 
+    def _wake_alarm_dismissed(self, cancel: threading.Event | None, confirm_seq: int, manual: bool) -> bool:
+        return (
+            (cancel is not None and cancel.is_set())
+            or self._wake_confirm_seq != confirm_seq
+            or (not manual and self.memory.is_awake_confirmed())
+        )
+
     def _handle_proactive(self, text: str, *, listen_after: bool, chime: str | None) -> np.ndarray | None:
         if not text:
             return None
@@ -1131,25 +1149,42 @@ class IppokoDaemon:
                             self._active_wake_cancel = None
                 if wake_alarm:
                     self._restore_wake_volume()
-        if wake_alarm:
-            with self._wake_lock:
-                dismissed = (
-                    (alarm_cancel is not None and alarm_cancel.is_set())
-                    or self._wake_confirm_seq != confirm_seq
-                    or (not manual_wake_alarm and self.memory.is_awake_confirmed())
-                )
-            if dismissed:
-                self._set_idle_state()
-                return None
         if barge is not None:
-            self._open_session(ListenControl(listen_mode="conversation", session_timeout_sec=120))
+            ctrl = ListenControl(listen_mode="conversation", session_timeout_sec=120)
+            if wake_alarm:
+                with self._wake_lock:
+                    dismissed = self._wake_alarm_dismissed(alarm_cancel, confirm_seq, manual_wake_alarm)
+                    if not dismissed:
+                        self._open_session(ctrl)
+                        self._wake_alarm_session = True
+                if dismissed:
+                    self._set_idle_state()
+                    return None
+                return barge
+            self._open_session(ctrl)
             return barge
         if listen_after and not self._muted and self._listening_enabled and not self._stop_event.is_set():
-            log.info("Listening: for an answer to the check-in, up to 120s without the wake word")
-            self._open_session(ListenControl(
+            ctrl = ListenControl(
                 listen_mode="extended_think", session_timeout_sec=120, pause_tolerance_sec=3.0, checkin_phrase="Still with me?",
-            ))
-            self._play(self.config.audio.ack_sound)
+            )
+            if wake_alarm:
+                with self._wake_lock:
+                    dismissed = self._wake_alarm_dismissed(alarm_cancel, confirm_seq, manual_wake_alarm)
+                    if not dismissed:
+                        self._open_session(ctrl)
+                        self._wake_alarm_session = True
+                if dismissed:
+                    self._set_idle_state()
+                    return None
+                log.info("Listening: for an answer to the check-in, up to 120s without the wake word")
+                with self._wake_lock:
+                    still_active = self._wake_confirm_seq == confirm_seq
+                if still_active:
+                    self._play(self.config.audio.ack_sound)
+            else:
+                log.info("Listening: for an answer to the check-in, up to 120s without the wake word")
+                self._open_session(ctrl)
+                self._play(self.config.audio.ack_sound)
         else:
             self._set_idle_state()
         return None

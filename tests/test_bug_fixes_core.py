@@ -451,7 +451,9 @@ def test_a_failed_reload_revert_does_not_overwrite_a_newer_selection(model_daemo
     assert load_config(str(model_daemon.path)).local_llm.model == newer
 
 
-def test_a_failed_reload_revert_does_not_overwrite_a_newer_config_toml_edit(model_daemon: SimpleNamespace) -> None:
+def test_a_failed_reload_revert_does_not_overwrite_a_newer_config_toml_edit(
+    model_daemon: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg, d = model_daemon.cfg, model_daemon.d
     slow, newer = QWEN8, LOCAL_CATALOG[2].id
     d.local_brain._loaded = True
@@ -460,6 +462,21 @@ def test_a_failed_reload_revert_does_not_overwrite_a_newer_config_toml_edit(mode
     model_daemon.path.write_text(f'[local_llm]\nmodel = "{newer}"\n', encoding="utf-8")
     d._revert_failed_local_model(slow)
     assert load_config(str(model_daemon.path)).local_llm.model == newer
+
+    # Also protect against an edit landing after the guard read config.toml and before replace.
+    model_daemon.path.write_text(f'[local_llm]\nmodel = "{slow}"\n', encoding="utf-8")
+    orig_parse = config_mod._values_from_toml
+
+    def parse_then_external_edit(text: str) -> dict[tuple[str, str], object]:
+        parsed = orig_parse(text)
+        model_daemon.path.write_text(f'[local_llm]\nmodel = "{newer}"\n', encoding="utf-8")
+        return parsed
+
+    monkeypatch.setattr(config_mod, "_values_from_toml", parse_then_external_edit)
+    d._revert_failed_local_model(slow)
+    assert load_config(str(model_daemon.path)).local_llm.model == newer
+    assert cfg.local_llm.model == slow
+    assert [p.name for p in model_daemon.path.parent.iterdir() if p.name.endswith(".tmp")] == []
 
 
 def test_switching_the_build_model_keeps_the_local_hub_conversation(tmp_path: Path) -> None:
@@ -658,6 +675,25 @@ def test_im_awake_during_volume_restore_does_not_open_a_listening_window(tmp_pat
     d._handle_proactive("Time to get up!", listen_after=True, chime="wake_alarm")
     assert d.memory.is_awake_confirmed()
     d._open_session.assert_not_called()
+
+
+def test_im_awake_right_as_the_alarm_opens_listening_closes_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    d = _alarm_daemon(cfg, _muted=False, _speak_with_optional_barge_in=lambda _text: None)
+    orig_info = daemon_mod.log.info
+
+    def confirm_on_listen_log(msg: str, *args: object) -> None:
+        orig_info(msg, *args)
+        if "Listening:" in msg:
+            d.confirm_awake()
+
+    monkeypatch.setattr(daemon_mod.log, "info", confirm_on_listen_log)
+    d._handle_proactive("Time to get up!", listen_after=True, chime="wake_alarm")
+    assert d.memory.is_awake_confirmed()
+    assert not d._in_session
+    assert [c.args[0] for c in d._play.call_args_list] == ["wake_alarm"]
 
 
 def test_test_morning_pester_still_plays_after_im_awake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -189,15 +189,37 @@ def _limit_peak(audio: np.ndarray) -> np.ndarray:
 _KOKORO_DOWNLOAD_LOCK = threading.Lock()
 
 
+def _content_length(resp: Any) -> int | None:
+    headers = getattr(resp, "headers", None)
+    if headers is None and hasattr(resp, "info"):
+        headers = resp.info()
+    if headers is None:
+        return None
+    raw = headers.get("Content-Length")
+    if raw is None and isinstance(headers, dict):
+        raw = next((v for k, v in headers.items() if str(k).lower() == "content-length"), None)
+    if raw is None:
+        return None
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
 def _download(url: str, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=path.parent)
     part = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as out, urllib.request.urlopen(url, timeout=30) as resp:
+            expected_len = _content_length(resp)
             shutil.copyfileobj(resp, out, 1 << 20)
-        if part.stat().st_size <= 0:
+        size = part.stat().st_size
+        if size <= 0:
             raise OSError(f"empty download from {url}")
+        if expected_len is not None and size != expected_len:
+            raise OSError(f"incomplete download from {url}: got {size} of {expected_len} bytes")
         os.replace(part, path)
     except BaseException:
         part.unlink(missing_ok=True)

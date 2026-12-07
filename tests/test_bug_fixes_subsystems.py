@@ -205,12 +205,13 @@ def test_unstarted_file_watcher_stop_closes_its_descriptors(tmp_path: Path) -> N
 
 class _Stream(io.BytesIO):
 
-    def __init__(self, data: bytes, fail_after: int | None = None) -> None:
+    def __init__(self, data: bytes, fail_after: int | None = None, content_length: int | None = None) -> None:
         super().__init__(data)
         self.fail_after = fail_after
+        self._headers = {"Content-Length": str(content_length)} if content_length is not None else {}
 
     def info(self) -> dict[str, str]:
-        return {}
+        return self._headers
 
     def read(self, n: int | None = -1) -> bytes:
         if self.fail_after is not None and self.tell() >= self.fail_after:
@@ -250,6 +251,16 @@ def test_interrupted_kokoro_download_leaves_nothing_behind(kokoro_net: SimpleNam
     assert not kokoro_net.tts.ensure_kokoro_loaded()
     assert list(kokoro_net.cfg.models_dir.iterdir()) == [], "no truncated model is left to load next launch"
     assert kokoro_net.loaded == []
+
+
+def test_short_http_body_under_content_length_is_rejected_and_retried(kokoro_net: SimpleNamespace) -> None:
+    kokoro_net.body = lambda url: _Stream(b"partial", content_length=1024)
+    assert not kokoro_net.tts.ensure_kokoro_loaded()
+    assert list(kokoro_net.cfg.models_dir.iterdir()) == []
+    assert kokoro_net.loaded == []
+    kokoro_net.body = lambda url: _Stream(b"w" * 1024, content_length=1024)
+    kokoro_net.clock += 3600
+    assert kokoro_net.tts.ensure_kokoro_loaded() and len(kokoro_net.loaded) == 1
 
 
 def test_failed_kokoro_download_is_not_retried_on_every_line(kokoro_net: SimpleNamespace) -> None:

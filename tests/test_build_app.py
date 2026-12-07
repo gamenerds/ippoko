@@ -134,9 +134,10 @@ esac"""
     assert len(signatures) == 2 and all("--keychain" in s for s in signatures), signatures
 
 
-def test_a_killed_builds_signing_lock_does_not_block_the_next_build(tmp_path: Path) -> None:
+def test_a_killed_builds_signing_lock_and_half_imported_keychain_recover(tmp_path: Path) -> None:
     slow_security = """case "$1" in
-  create-keychain)
+  create-keychain) setopt noclobber; { print -rn -- "$3" > "$4" } 2>/dev/null || { echo "exists" >&2; exit 48; };;
+  import)
     touch "$LOCK_HELD"
     /bin/sleep 30
     ;;
@@ -161,12 +162,32 @@ esac"""
             os.killpg(first.pid, signal.SIGKILL)
             first.wait(timeout=5)
 
+    signing = _signing_dir(tmp_path)
+    assert not (signing / "ippoko-signing.keychain-db").exists(), "half-imported keychain must never be promoted"
     (tmp_path / "bin" / "security").write_text(f"#!/bin/zsh\n{_SECURITY}\n")
     proc = subprocess.run(["/bin/zsh", str(native / "build_app.sh"), str(tmp_path / "out2" / "Ippoko.app")],
                           env=env, capture_output=True, text=True, timeout=15)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (signing / "ippoko-signing.keychain-db").read_text() == (signing / "keychain.pass").read_text()
+    assert list(signing.glob(".ippoko-signing.staging.*")) == []
     [signature] = (tmp_path / "codesign.log").read_text().splitlines()
     assert "--keychain" in signature
+
+
+def test_macos14_lockf_command_mode_serializes_concurrent_builds(tmp_path: Path) -> None:
+    # macOS 14 Sonoma's lockf rejects single-fd invocations and requires `lockf ... FILE COMMAND [ARGS]`.
+    sonoma_lockf = """if (( $# < 2 )); then echo "usage: lockf file command" >&2; exit 64; fi
+exec /usr/bin/lockf "$@" """
+    native, env = _project(
+        tmp_path,
+        {"lockf": sonoma_lockf, "security": _SECURITY, "openssl": _OPENSSL, "codesign": 'echo "$*" >> "$CODESIGN_LOG"'},
+    )
+    builds = [subprocess.Popen(["/bin/zsh", str(native / "build_app.sh"), str(tmp_path / f"out{i}" / "Ippoko.app")],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for i in (1, 2)]
+    outputs = [b.communicate(timeout=30)[0] for b in builds]
+    assert [b.returncode for b in builds] == [0, 0], outputs
+    signatures = (tmp_path / "codesign.log").read_text().splitlines()
+    assert len(signatures) == 2 and all("--keychain" in s for s in signatures), signatures
 
 
 def test_legacy_lock_and_reclaim_directories_do_not_bypass_or_block_signing(tmp_path: Path) -> None:
