@@ -17,9 +17,10 @@ import numpy as np
 import pytest
 
 import ippoko.cli as cli_mod
+import ippoko.config as config_mod
 import ippoko.daemon as daemon_mod
 import ippoko.scheduler as scheduler_mod
-from helpers import make_daemon, make_host, say_turn, wait_for
+from helpers import make_daemon, make_host, make_scheduler, say_turn, wait_for
 from ippoko.bridge import NativeBridge
 from ippoko.cancel import TurnCancelled, cancellable, run_cancellable
 from ippoko.config import (
@@ -37,8 +38,9 @@ from ippoko.local_llm import CLASSIFIER_SLOT, HUB_SLOT, MAX_PROMPT_STATES, Local
 from ippoko.memory import MemoryStore
 from ippoko.models import CATALOG, LOCAL_CATALOG, UTILITY_MODEL, find_local_model
 from ippoko.registry import ThreadRegistry, TrackedThread
-from ippoko.router import route_utterance
+from ippoko.router import ProjectMatch, route_utterance
 from ippoko.t3_client import T3CodeClient, T3Reply
+from ippoko.tts import SpeechSynthesizer
 from ippoko.voice_settings import switch_model
 
 NOW = datetime(2026, 12, 6, 7, 10)
@@ -99,8 +101,14 @@ def test_a_launched_build_is_not_denied_when_it_cannot_be_tracked(tmp_path: Path
     monkeypatch.setattr(reg, "register_thread", MagicMock(side_effect=OSError("disk full")))
     reply = client.send_hub_message("Fix the mic bug in Ippoko", now=NOW)
     assert launches.call_count == 1
-    assert reply.launched_async is True
+    assert reply.launched_async is True and reply.tracking_failed is True
     assert "nothing is running" not in reply.reply
+    assert "T3 Code" in reply.reply and "watch it in the background" not in reply.reply and "let you know" not in reply.reply
+    direct = client._spawn_build_thread(
+        "Fix the mic bug", project=ProjectMatch("ippoko", str(tmp_path)), thought_level="high", async_run=True, now=NOW
+    )
+    assert direct.launched_async is True and direct.tracking_failed is True
+    assert "T3 Code" in direct.reply and "watch it in the background" not in direct.reply
 
 
 def _client(tmp_path: Path, timeout: int = 300) -> T3CodeClient:
@@ -419,6 +427,30 @@ def test_a_slow_failed_switch_does_not_undo_a_newer_one(model_daemon: SimpleName
     assert model_daemon.notes == [], "no error for a model the user already switched away from"
 
 
+def test_a_failed_reload_revert_does_not_overwrite_a_newer_selection(model_daemon: SimpleNamespace) -> None:
+    cfg, d = model_daemon.cfg, model_daemon.d
+    slow, newer = QWEN8, LOCAL_CATALOG[2].id
+    d.local_brain._loaded = True
+    set_setting(cfg, "local_llm", "model", slow, source="test")
+    _join_local_reloads()
+    entered = threading.Event()
+
+    def revert() -> None:
+        entered.set()
+        d._revert_failed_local_model(slow)
+
+    with config_mod._lock:
+        worker = threading.Thread(target=revert)
+        worker.start()
+        assert entered.wait(2)
+        set_setting(cfg, "local_llm", "model", newer, source="app")
+    worker.join(5)
+    _join_local_reloads()
+    assert not worker.is_alive()
+    assert cfg.local_llm.model == newer
+    assert load_config(str(model_daemon.path)).local_llm.model == newer
+
+
 def test_switching_the_build_model_keeps_the_local_hub_conversation(tmp_path: Path) -> None:
     cfg, reset = IppokoConfig(root_dir=tmp_path), MagicMock()
     first, second = [c for c in CATALOG if (c.provider, c.model) != (cfg.t3.provider, cfg.t3.model)][:2]
@@ -479,9 +511,23 @@ def test_ippoko_route_is_a_dry_run(home: SimpleNamespace) -> None:
 def test_a_dry_run_route_keeps_an_expired_focus_on_disk(home: SimpleNamespace) -> None:
     _track(home.registry, "t-orb", "Build: fix the orb")
     home.registry.set_focus("t-orb", now=NOW)
+    before = home.cfg.threads_path.read_text(encoding="utf-8")
     later = NOW + timedelta(minutes=home.cfg.routing.focus_auto_return_minutes + 1)
     route_utterance("how's it going", home.cfg, home.memory, home.registry, now=later, dry_run=True)
+    route_utterance("thread status", home.cfg, home.memory, home.registry, now=later, dry_run=True)
+    assert home.cfg.threads_path.read_text(encoding="utf-8") == before
     assert home.registry.get_focus(now=NOW).thread_id == "t-orb"
+
+
+def test_ippoko_route_thread_status_keeps_an_expired_focus_on_disk(home: SimpleNamespace) -> None:
+    home.cfg.local_llm.enabled = False
+    _track(home.registry, "t-orb", "Build: fix the orb")
+    expired = datetime.now() - timedelta(minutes=home.cfg.routing.focus_auto_return_minutes + 5)
+    home.registry.set_focus("t-orb", now=expired)
+    before = home.cfg.threads_path.read_text(encoding="utf-8")
+    cli_mod._cmd_route(home.cfg, argparse.Namespace(message=["thread", "status"]))
+    assert home.cfg.threads_path.read_text(encoding="utf-8") == before
+    assert home.registry.get_focus(now=expired).thread_id == "t-orb"
 
 
 def test_a_long_snooze_is_saved_by_the_daemon_not_the_router(daemon_env) -> None:  # noqa: ANN001
@@ -517,7 +563,7 @@ def test_only_todays_schedule_is_read_as_today(home: SimpleNamespace, day, liste
 
 
 def _alarm_daemon(cfg: IppokoConfig, **attrs: object) -> IppokoDaemon:
-    return make_daemon(cfg, memory=MemoryStore(cfg), _play=MagicMock(), _set_idle_state=lambda: None, _muted=True, **attrs)
+    return make_daemon(cfg, memory=MemoryStore(cfg), _play=MagicMock(), _set_idle_state=lambda: None, **{"_muted": True, **attrs})
 
 
 def test_im_awake_from_the_app_stops_the_alarm_and_gives_back_the_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -555,6 +601,60 @@ def test_an_alarm_queued_before_im_awake_stays_silent(tmp_path: Path) -> None:
     assert d._handle_proactive(text, listen_after=listen_after, chime=chime) is None
     d._play.assert_not_called()
     assert spoken == []
+
+
+def test_im_awake_right_before_tts_speak_keeps_the_alarm_silent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.tts.engine = "say"
+    cfg.conversation.barge_in_enabled = False
+    said: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda args, *a, **k: said.append(list(args)) or MagicMock())
+    tts = SpeechSynthesizer(cfg)
+    inside_speak = threading.Event()
+    orig_pronounce = tts._pronounce
+    tts._pronounce = lambda text: inside_speak.set() or orig_pronounce(text)
+    d = _alarm_daemon(
+        cfg,
+        tts=tts,
+        _muted=False,
+        _on_spoken=None,
+        _set_state=lambda *_a: None,
+        _open_session=MagicMock(),
+    )
+    d.registry.get_hub_thread.return_value = None
+    with tts._lock:
+        worker = threading.Thread(
+            target=d._handle_proactive, args=("Wake up right now!",), kwargs={"listen_after": True, "chime": "wake_alarm"}
+        )
+        worker.start()
+        assert inside_speak.wait(2)
+        d.confirm_awake()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert said == []
+    d._open_session.assert_not_called()
+
+
+def test_test_morning_pester_still_plays_after_im_awake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.morning_pester.use_llm = False
+    monkeypatch.setattr(scheduler_mod, "send_macos_notification", lambda *_a, **_k: None)
+    monkeypatch.setattr(scheduler_mod, "ensure_wake_audible", lambda *_a, **_k: (None, None))
+    spoken: list[str] = []
+    d = _alarm_daemon(cfg, _speak_with_optional_barge_in=spoken.append)
+    d._proactive_queue = queue.Queue()
+    d.scheduler = make_scheduler(
+        cfg, d.memory, on_speak_proactive=lambda text, listen, chime: d._proactive_queue.put((text, listen, chime))
+    )
+    d.confirm_awake()
+    assert d.memory.is_awake_confirmed()
+    host = make_host(cfg, d)
+    host._on_message({"type": "test_pester"})
+    assert wait_for(lambda: not d._proactive_queue.empty())
+    text, listen_after, chime = d._proactive_queue.get_nowait()
+    d._handle_proactive(text, listen_after=listen_after, chime=chime)
+    d._play.assert_called_once_with("wake_alarm", blocking=True)
+    assert spoken == [text]
 
 
 def test_ippoko_awake_names_the_configured_alarm_time(home: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:

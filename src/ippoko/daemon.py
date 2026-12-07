@@ -155,7 +155,7 @@ _LOCAL_MODEL_FALLBACK = "local model failed to load"
 class IppokoDaemon:
     _listen_source = "the app"  # what asked for the next manual listen, for the log
     _local_reload_gen = 0
-    _speaking_wake_alarm = False
+    _active_wake_cancel: threading.Event | None = None
 
     def __init__(
         self,
@@ -199,7 +199,8 @@ class IppokoDaemon:
         self._speech_download_gen = 0
         self._local_downloading: set[str] = set()
         self._local_reload_gen = 0
-        self._speaking_wake_alarm = False
+        self._wake_lock = threading.Lock()
+        self._active_wake_cancel: threading.Event | None = None
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
         self._turn_end_request: str | None = None
         self._proactive_queue: queue.Queue[tuple[str, bool, str | None]] = queue.Queue()
@@ -445,8 +446,8 @@ class IppokoDaemon:
         return report
 
     def _revert_failed_local_model(self, failed_id: str) -> None:
-        if self.local_brain._loaded and failed_id != UTILITY_MODEL and current_local_model(self.config).id == failed_id:
-            set_setting(self.config, "local_llm", "model", UTILITY_MODEL, source=_LOCAL_MODEL_FALLBACK)
+        if self.local_brain._loaded and failed_id != UTILITY_MODEL:
+            set_setting(self.config, "local_llm", "model", UTILITY_MODEL, source=_LOCAL_MODEL_FALLBACK, expected=failed_id)
 
     def _reload_local_brain(self) -> None:
         choice = current_local_model(self.config)
@@ -472,7 +473,7 @@ class IppokoDaemon:
                     f"{self.assistant_name} — Local Model Error",
                     f"Couldn't load {choice.label}. See logs/ippoko.log.",
                 )
-            if self._state in _BOOTING:
+            if gen == self._local_reload_gen and self._state in _BOOTING:
                 self._set_idle_state()
 
         threading.Thread(target=run, name="local-model-reload", daemon=True).start()
@@ -599,8 +600,12 @@ class IppokoDaemon:
         return HybridWakeDetector(self.config.wake, self.whisper, assistant_name=name, wake_log=wake_log, noise_floor=tracker)
 
     def confirm_awake(self) -> None:
-        self.memory.confirm_awake()
-        if self._speaking_wake_alarm:
+        with self._wake_lock:
+            self.memory.confirm_awake()
+            cancel = self._active_wake_cancel
+            if cancel is not None:
+                cancel.set()
+        if cancel is not None:
             self.tts.stop()
         self._restore_wake_volume()
 
@@ -778,7 +783,8 @@ class IppokoDaemon:
         Say `text`, then the rest of `stream` as it is written. Silencing it also ends the writing.
         `append_reply`: `text` is the end of the reply just said, not a new one.
         """
-        if not text:
+        cancel = self._active_wake_cancel
+        if not text or (cancel is not None and cancel.is_set()):
             return None
         if not append_reply or not self._current_reply_id:
             self._reply_seq += 1
@@ -803,11 +809,14 @@ class IppokoDaemon:
                 yield piece
 
         def speak() -> None:
+            extra = {"cancel_event": cancel} if cancel is not None else {}
             if stream is None:
-                self.tts.speak(text, reply_id=reply_id)
+                self.tts.speak(text, reply_id=reply_id, **extra)
             else:
-                self.tts.speak(pieces(stream), on_stop=lambda: stream.stop(self._turn_cancel), reply_id=reply_id)
+                self.tts.speak(pieces(stream), on_stop=lambda: stream.stop(self._turn_cancel), reply_id=reply_id, **extra)
 
+        if cancel is not None and cancel.is_set():
+            return None
         self._set_state(DaemonState.SPEAKING, text[:80])
         if not capture_reply or not self._barge_in_enabled():
             speak()
@@ -1090,25 +1099,36 @@ class IppokoDaemon:
     def _handle_proactive(self, text: str, *, listen_after: bool, chime: str | None) -> np.ndarray | None:
         if not text:
             return None
-        wake_alarm = chime == "wake_alarm"
-        if wake_alarm and self.memory.is_awake_confirmed():
-            self._restore_wake_volume()
-            return None
+        manual_wake_alarm = chime == "wake_alarm_test"
+        wake_alarm = chime in ("wake_alarm", "wake_alarm_test")
+        sound = "wake_alarm" if manual_wake_alarm else chime
         with self._busy_lock:
-            self._speaking_wake_alarm = wake_alarm
+            alarm_cancel: threading.Event | None = None
             try:
-                if chime:
-                    self._play(chime, blocking=True)
-                if wake_alarm and self.memory.is_awake_confirmed():
+                if wake_alarm:
+                    with self._wake_lock:
+                        if not manual_wake_alarm and self.memory.is_awake_confirmed():
+                            return None
+                        alarm_cancel = threading.Event()
+                        self._active_wake_cancel = alarm_cancel
+                if sound:
+                    self._play(sound, blocking=True)
+                if alarm_cancel is not None and alarm_cancel.is_set():
                     return None
                 if self._on_reply:
                     hub = self.registry.get_hub_thread()
                     _safe_call(self._on_reply, text, hub.thread_id if hub else "")
                 barge = self._speak_with_optional_barge_in(text)
             finally:
-                self._speaking_wake_alarm = False
+                if alarm_cancel is not None:
+                    with self._wake_lock:
+                        if self._active_wake_cancel is alarm_cancel:
+                            self._active_wake_cancel = None
                 if wake_alarm:
                     self._restore_wake_volume()
+        if alarm_cancel is not None and alarm_cancel.is_set():
+            self._set_idle_state()
+            return None
         if barge is not None:
             self._open_session(ListenControl(listen_mode="conversation", session_timeout_sec=120))
             return barge
@@ -1318,7 +1338,8 @@ class IppokoDaemon:
             "(about their day, not logged)" if self.config.activity.enabled and asks_about_day(cleaned) else reply_text or "(silent)",
         )
         if stream is not None and stream.started:
-            if barge is None and (unsaid := reply_text[len(stream.text) :].strip()):
+            unsaid = reply_text[len(stream.text) :].strip() if reply_text.startswith(stream.text) else reply_text.strip()
+            if barge is None and unsaid:
                 barge = self._speak_with_optional_barge_in(unsaid, capture_reply=not standby, append_reply=True)
             self._last_assistant_line = reply_text
         elif reply_text:

@@ -369,11 +369,25 @@ def _remember_disk(config: IppokoConfig) -> None:
         log.debug("Could not snapshot config.toml: %s", exc)
 
 
-def set_settings(config: IppokoConfig, changes: Iterable[tuple[str, str, Any]], *, source: str = "") -> bool:
+_UNSET = object()
+
+
+def set_settings(
+    config: IppokoConfig,
+    changes: Iterable[tuple[str, str, Any]],
+    *,
+    source: str = "",
+    expected: dict[tuple[str, str], Any] | None = None,
+) -> bool:
     applied: list[Change] = []
     with _lock:
         sections = _sections(config)
-        for section, key, value in changes:
+        pending = list(changes)
+        if expected:
+            for (section, key), want in expected.items():
+                if getattr(sections[section], key) != want:
+                    return False
+        for section, key, value in pending:
             target = sections[section]
             if not hasattr(target, key):
                 raise AttributeError(f"Unknown setting {section}.{key}")
@@ -391,8 +405,11 @@ def set_settings(config: IppokoConfig, changes: Iterable[tuple[str, str, Any]], 
     return bool(applied)
 
 
-def set_setting(config: IppokoConfig, section: str, key: str, value: Any, *, source: str = "") -> bool:
-    return set_settings(config, [(section, key, value)], source=source)
+def set_setting(
+    config: IppokoConfig, section: str, key: str, value: Any, *, source: str = "", expected: Any = _UNSET
+) -> bool:
+    guard = {(section, key): expected} if expected is not _UNSET else None
+    return set_settings(config, [(section, key, value)], source=source, expected=guard)
 
 
 def sync_from_disk(config: IppokoConfig, *, source: str = "config.toml edited") -> bool:

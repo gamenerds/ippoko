@@ -36,7 +36,9 @@ class IppokoMenuBarApp(rumps.App):
             ("Open Goals (goals.md)", lambda _: self._open(config.goals_path)),
             ("Open Rolling Context (context.md)", lambda _: self._open(config.context_path)),
             ("Open Config (config.toml)", lambda _: self._open(config.root_dir / "config.toml")),
-            ("Test Morning Pester", lambda _: threading.Thread(target=self.daemon.scheduler.trigger_wake_pester, daemon=True).start()),
+            ("Test Morning Pester", lambda _: threading.Thread(
+                target=self.daemon.scheduler.trigger_wake_pester, kwargs={"manual": True}, daemon=True
+            ).start()),
             ("Start Fresh Voice Hub Thread", self._reset_thread),
             None,
             (f"Quit {name}", self._quit),

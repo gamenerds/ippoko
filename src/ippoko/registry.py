@@ -246,12 +246,12 @@ class ThreadRegistry:
             for t in workers
         )
 
-    def format_spoken_status(self) -> str:
+    def format_spoken_status(self, *, persist: bool = True, now: datetime | None = None) -> str:
         workers = self.list_threads(include_hub=False, limit=6)
         running = [t for t in workers if t.status in _ACTIVE]
         waiting = [t for t in workers if t.status == "waiting"]
         done = [t for t in workers if t.status == "completed"]
-        focus = self.get_focus()
+        focus = self.get_focus(now=now, persist=persist)
         parts: list[str] = []
         if running:
             parts.append(f"You've got {len(running)} running right now: {', '.join(f'{t.title} in {t.project_name}' for t in running[:3])}.")

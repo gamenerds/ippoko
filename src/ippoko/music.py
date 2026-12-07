@@ -146,15 +146,17 @@ class MusicMonitor:
         self._listeners.append(listener)
 
     def update(self, info: NowPlaying) -> None:
+        changed = False
         with self._poll_lock:
             self._evented = True
             self._update_gen += 1
-        self._set(info)
+            if info != self._cached:
+                self._cached = info
+                changed = True
+        if changed:
+            self._notify(info)
 
-    def _set(self, info: NowPlaying) -> None:
-        if info == self._cached:
-            return
-        self._cached = info
+    def _notify(self, info: NowPlaying) -> None:
         log.info("Now Playing (%s): %s", info.app or "?", info.label if info.playing else "paused / stopped")
         for listener in list(self._listeners):
             try:
@@ -166,14 +168,18 @@ class MusicMonitor:
         with self._poll_lock:
             gen, evented = self._update_gen, self._evented
         info = (_query_nowplaying_cli() or NowPlaying(playing=False)) if evented else get_now_playing()
+        notify_info: NowPlaying | None = None
         with self._poll_lock:
             if self._update_gen != gen:
                 return
             if not evented:
                 self._cached = info
                 return
-        if info.playing or self._cached.playing:
-            self._set(info)
+            if (info.playing or self._cached.playing) and info != self._cached:
+                self._cached = info
+                notify_info = info
+        if notify_info is not None:
+            self._notify(notify_info)
 
     def _poll_in_background(self) -> None:
         with self._poll_lock:
@@ -194,16 +200,21 @@ class MusicMonitor:
         """`poll=False` never blocks or calls listeners on this thread: a due poll runs in the background."""
         if not self.enabled:
             return NowPlaying(playing=False)
-        if self._evented and self._cached.playing and self._cached.app in _EVENTED_APPS:
-            return self._cached
-        now = now or datetime.now()
-        if self._last_poll is None or (now - self._last_poll).total_seconds() >= max_age_sec:
-            self._last_poll = now
+        with self._poll_lock:
+            cached = self._cached
+            if self._evented and cached.playing and cached.app in _EVENTED_APPS:
+                return cached
+            now = now or datetime.now()
+            due = self._last_poll is None or (now - self._last_poll).total_seconds() >= max_age_sec
+            if due:
+                self._last_poll = now
+        if due:
             if poll:
                 self._poll()
             else:
                 self._poll_in_background()
-        return self._cached
+        with self._poll_lock:
+            return self._cached
 
     def check_for_comment_opportunity(
         self, *, now: datetime | None = None, rng: random.Random | None = None

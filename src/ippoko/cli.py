@@ -510,7 +510,9 @@ def _scheduler(config: IppokoConfig, title: str, style: str, silent: bool, *, af
 
 def _cmd_pester_now(config: IppokoConfig, args: argparse.Namespace) -> int | None:
     memory = MemoryStore(config)
-    _scheduler(config, "Morning Pester", "yellow", args.silent, after=lambda: restore_wake_volume(memory)).trigger_wake_pester(attempt=args.attempt)
+    _scheduler(config, "Morning Pester", "yellow", args.silent, after=lambda: restore_wake_volume(memory)).trigger_wake_pester(
+        attempt=args.attempt, manual=True
+    )
 
 
 def _cmd_nudge(config: IppokoConfig, args: argparse.Namespace) -> int | None:

@@ -6,6 +6,7 @@ import queue
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -185,10 +186,15 @@ def _limit_peak(audio: np.ndarray) -> np.ndarray:
     return audio * (_PEAK / peak) if peak > _PEAK else audio
 
 
+_KOKORO_DOWNLOAD_LOCK = threading.Lock()
+
+
 def _download(url: str, path: Path) -> None:
-    part = path.with_name(path.name + ".part")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".part", dir=path.parent)
+    part = Path(tmp_name)
     try:
-        with urllib.request.urlopen(url, timeout=30) as resp, part.open("wb") as out:
+        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(url, timeout=30) as resp:
             shutil.copyfileobj(resp, out, 1 << 20)
         if part.stat().st_size <= 0:
             raise OSError(f"empty download from {url}")
@@ -229,32 +235,37 @@ class SpeechSynthesizer:
             return True
         if time.monotonic() < self._kokoro_retry_at:
             return False
-        models_dir = self.config.models_dir
-        model_path, voices_path = models_dir / "kokoro-v1.0.onnx", models_dir / "voices-v1.0.bin"
-        downloads = [(model_path, KOKORO_MODEL_URL, "model (~310MB)"), (voices_path, KOKORO_VOICES_URL, "voices (~27MB)")]
-        try:
-            for path, url, what in downloads:
-                if auto_download and not path.exists():
-                    log.info("Downloading Kokoro TTS %s to %s...", what, path)
-                    models_dir.mkdir(parents=True, exist_ok=True)
-                    _download(url, path)
-        except Exception as exc:
-            log.warning("Could not download Kokoro models (%s); falling back to macOS say.", exc)
-            self._kokoro_retry_at = time.monotonic() + _KOKORO_RETRY_SEC
-            return False
-        if not (model_path.exists() and voices_path.exists()):
-            return False
-        try:
-            from kokoro_onnx import Kokoro
+        with _KOKORO_DOWNLOAD_LOCK:
+            if self._kokoro is not None:
+                return True
+            if time.monotonic() < self._kokoro_retry_at:
+                return False
+            models_dir = self.config.models_dir
+            model_path, voices_path = models_dir / "kokoro-v1.0.onnx", models_dir / "voices-v1.0.bin"
+            downloads = [(model_path, KOKORO_MODEL_URL, "model (~310MB)"), (voices_path, KOKORO_VOICES_URL, "voices (~27MB)")]
+            try:
+                for path, url, what in downloads:
+                    if auto_download and not path.exists():
+                        log.info("Downloading Kokoro TTS %s to %s...", what, path)
+                        models_dir.mkdir(parents=True, exist_ok=True)
+                        _download(url, path)
+            except Exception as exc:
+                log.warning("Could not download Kokoro models (%s); falling back to macOS say.", exc)
+                self._kokoro_retry_at = time.monotonic() + _KOKORO_RETRY_SEC
+                return False
+            if not (model_path.exists() and voices_path.exists()):
+                return False
+            try:
+                from kokoro_onnx import Kokoro
 
-            self._kokoro = Kokoro(str(model_path), str(voices_path))
-            spec, speed, _ = resolve_voice_settings(self.config)
-            log.info("Loaded local Kokoro TTS (preset=%s, voice=%s, speed=%.2f)", self.config.tts.voice_preset, spec, speed)
-            return True
-        except Exception as exc:
-            log.warning("Failed to load Kokoro TTS (%s); falling back to macOS say.", exc)
-            self._kokoro_retry_at = time.monotonic() + _KOKORO_RETRY_SEC
-            return False
+                self._kokoro = Kokoro(str(model_path), str(voices_path))
+                spec, speed, _ = resolve_voice_settings(self.config)
+                log.info("Loaded local Kokoro TTS (preset=%s, voice=%s, speed=%.2f)", self.config.tts.voice_preset, spec, speed)
+                return True
+            except Exception as exc:
+                log.warning("Failed to load Kokoro TTS (%s); falling back to macOS say.", exc)
+                self._kokoro_retry_at = time.monotonic() + _KOKORO_RETRY_SEC
+                return False
 
     def warmup_backchannels(self) -> None:
         if not self.ensure_kokoro_loaded(auto_download=True):
@@ -352,17 +363,28 @@ class SpeechSynthesizer:
             with suppress(Exception):
                 proc.terminate()
 
-    def speak(self, text: str | Iterable[str], *, on_stop: Callable[[], None] | None = None, reply_id: str = "") -> None:
+    def speak(
+        self,
+        text: str | Iterable[str],
+        *,
+        on_stop: Callable[[], None] | None = None,
+        reply_id: str = "",
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """
         Say `text`, or the pieces of a text still being written: each piece is said as it comes, "" means "wait".
         `stop()` calls `on_stop` at once, while `speak` may first have to finish the sentence it is synthesizing.
         With the app attached, each stretch of `text` is sent to it, tagged `reply_id`, as it becomes audible.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            return
         chunks: Iterable[tuple[str, str]] = split_speech_chunks(text, self._pronounce) if isinstance(text, str) else self._chunks(text)
         if not chunks:
             return
         with self._lock:
             self._stop_event.clear()
+            if cancel_event is not None and cancel_event.is_set():
+                return
             self._on_stop = on_stop
             if self.ensure_kokoro_loaded(auto_download=True):
                 self._speak_kokoro(chunks, reply_id)
@@ -478,9 +500,13 @@ class SpeechSynthesizer:
         if self._stop_event.is_set():
             return
         try:
-            self._say_proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 ["say", "-v", self.config.tts.macos_voice, "-r", str(self.config.tts.macos_rate), "--", text]
             )
-            self._say_proc.wait()
+            self._say_proc = proc
+            if self._stop_event.is_set() and proc.poll() is None:
+                with suppress(Exception):
+                    proc.terminate()
+            proc.wait()
         finally:
             self._say_proc = None

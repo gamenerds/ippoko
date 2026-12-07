@@ -155,7 +155,7 @@ def _local_reply(
     if _TIME_RE.match(msg):
         return local("local clock", f"It's {now.strftime('%I:%M %p').lstrip('0')} on {now.strftime('%A, %B %d')}.")
     if _THREAD_STATUS_RE.match(msg):
-        return local("local thread registry status", registry.format_spoken_status())
+        return local("local thread registry status", registry.format_spoken_status(persist=not dry_run, now=now))
     if _TOKEN_STATS_RE.match(msg):
         st = registry.load_usage(now)
         return local("local token telemetry", f"Today I've handled {st.local_turns} requests locally for zero tokens, "

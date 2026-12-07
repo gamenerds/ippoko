@@ -54,8 +54,8 @@ from ippoko.wake_schedule import clear_wake_once, set_wake_enabled, set_wake_tim
 log = logging.getLogger("ippoko.native")
 
 
-def _bg(fn: Callable, *args: Any) -> None:
-    threading.Thread(target=fn, args=args, daemon=True).start()
+def _bg(fn: Callable, *args: Any, **kwargs: Any) -> None:
+    threading.Thread(target=fn, args=args, kwargs=kwargs, daemon=True).start()
 
 
 def _minutes(msg: dict[str, Any], key: str) -> int | None:
@@ -385,7 +385,7 @@ class NativeHost:
         "confirm_awake": lambda h, d, m: d.confirm_awake(),
         "focus_hub": lambda h, d, m: d.registry.set_focus(None),
         "reset_thread": lambda h, d, m: d.t3.reset_thread(),
-        "test_pester": lambda h, d, m: _bg(d.scheduler.trigger_wake_pester),
+        "test_pester": lambda h, d, m: _bg(d.scheduler.trigger_wake_pester, manual=True),
         "mic_dead": _mic_dead,
         "aec_status": _aec_status,
         "check_update": lambda h, d, m: _bg(lambda: h.updater.check(by_user=True)),

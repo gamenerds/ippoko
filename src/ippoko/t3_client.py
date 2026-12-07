@@ -142,6 +142,7 @@ class T3Reply:
     thought_level: str = "low"
     project_name: str = "No project"
     launched_async: bool = False
+    tracking_failed: bool = False
     needs_input: bool = False
     error: str | None = None
     listen_control: ListenControl = field(default_factory=ListenControl)
@@ -430,11 +431,15 @@ class T3CodeClient:
             self.registry.record_usage("local", now=now)
             return T3Reply("", decision.local_reply, "completed", thought_level="local", listen_control=_default_listen(self.config))
         if decision.action == "spawn_build":
-            self.registry.record_usage("high", now=now)
-            return self._spawn_build_thread(
+            build = self._spawn_build_thread(
                 decision.cleaned_message, project=decision.project or self._scratch, now=now, async_run=decision.async_run,
                 thought_level=decision.thought_level or self.config.t3.build_thought_level or "high",
                 extra_context=decision.extra_context)  # the daemon's notes are personal, and a build runs in the cloud
+            try:
+                self.registry.record_usage("high", now=now)
+            except Exception as exc:
+                log.warning("Could not record usage for the HIGH build: %s", exc)
+            return build
         if decision.action == "thread_reply" and decision.target_thread is not None:
             self.registry.record_usage("high" if decision.target_thread.thought_level == "high" else "low", now=now)
             return self._reply_to_worker_thread(decision.target_thread, decision.cleaned_message, async_run=decision.async_run, now=now)
@@ -525,8 +530,9 @@ class T3CodeClient:
             self.registry.record_usage("high", now=now)
         except Exception as exc:
             log.warning("Could not record usage for the HIGH build: %s", exc)
-        reply.reply = reply.reply or build.reply
+        reply.reply = build.reply if build.tracking_failed else (reply.reply or build.reply)
         reply.launched_async = build.launched_async
+        reply.tracking_failed = build.tracking_failed
         return reply
 
     def _start_new_hub_thread(self, message: str, *, now: datetime, extra_context: str = "") -> T3Reply:
@@ -575,6 +581,7 @@ class T3CodeClient:
                 reply = launch(path, dir_hint=project.path)
 
         reply.thought_level, reply.project_name, reply.launched_async = thought_level, name, async_run
+        tracked = False
         if reply.thread_id:
             try:
                 self.registry.register_thread(TrackedThread(
@@ -582,13 +589,23 @@ class T3CodeClient:
                     created_date=now.date().isoformat(), turn_count=1, summary="" if async_run else reply.reply[:200],
                     **_run_fields(reply, async_run),
                 ))
-                self.registry.append_context_note(f"Started HIGH build thread '{title}' in {name} ({reply.thread_id}).", now=now)
+                tracked = True
             except Exception as exc:
                 log.warning("Build thread %s started but could not be tracked: %s", reply.thread_id, exc)
+            if tracked:
+                try:
+                    self.registry.append_context_note(f"Started HIGH build thread '{title}' in {name} ({reply.thread_id}).", now=now)
+                except Exception as exc:
+                    log.warning("Could not record context note for build thread %s: %s", reply.thread_id, exc)
         if async_run:
             where = "Scratch" if name == "No project" else name
-            reply.reply = (f"On it. I spun up a high-reasoning build thread in {where} for that. "
-                           "I'll watch it in the background and let you know when it finishes or needs you.")
+            if tracked:
+                reply.reply = (f"On it. I spun up a high-reasoning build thread in {where} for that. "
+                               "I'll watch it in the background and let you know when it finishes or needs you.")
+            else:
+                reply.tracking_failed = True
+                reply.reply = (f"I started a high-reasoning build thread in {where}, "
+                               "but couldn't track it locally, so check T3 Code for its progress.")
             reply.listen_control = ListenControl(listen_mode="conversation", session_timeout_sec=90)
         return reply
 

@@ -111,6 +111,28 @@ def test_app_state_push_reads_music_without_deadlocking_on_a_browser_track(tmp_p
     assert wait_for(lambda: any(c.args[0].get("music") == BROWSER.label for c in host.bridge.send.call_args_list))
 
 
+def test_a_stale_browser_poll_cannot_overwrite_a_newer_spotify_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    mon = MusicMonitor(enabled=True)
+    heard: list[NowPlaying] = []
+    mon.on_change(heard.append)
+    mon.update(NowPlaying(playing=False, app="Spotify"))
+    started, release = threading.Event(), threading.Event()
+
+    def slow_query() -> NowPlaying:
+        started.set()
+        release.wait(5)
+        return BROWSER
+
+    monkeypatch.setattr(music_mod, "_query_nowplaying_cli", slow_query)
+    mon.current(now=datetime(2026, 12, 6, 10, 0), poll=False)
+    assert started.wait(2)
+    mon.update(SPOTIFY)
+    release.set()
+    assert wait_for(lambda: not mon._polling)
+    assert mon.current(now=datetime(2026, 12, 6, 10, 1), poll=False) == SPOTIFY
+    assert heard[-1] == SPOTIFY and BROWSER not in heard
+
+
 @pytest.mark.parametrize(
     ("a", "b"),
     [
@@ -220,6 +242,79 @@ def test_failed_kokoro_download_is_not_retried_on_every_line(kokoro_net: SimpleN
     kokoro_net.body = lambda url: _Stream(b"weights")
     kokoro_net.clock += 3600
     assert kokoro_net.tts.ensure_kokoro_loaded() and len(kokoro_net.loaded) == 1
+
+
+def test_concurrent_kokoro_downloads_keep_isolated_temp_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "kokoro-v1.0.onnx"
+    both_started, fail_done = threading.Barrier(2), threading.Event()
+    payload = b"complete kokoro weights" * 200
+
+    class _CoordinatedStream(io.BytesIO):
+        def __init__(self, should_fail: bool) -> None:
+            super().__init__(payload)
+            self.should_fail = should_fail
+            self.step = 0
+
+        def read(self, n: int | None = -1) -> bytes:
+            self.step += 1
+            if self.step == 1:
+                both_started.wait(timeout=5)
+                if self.should_fail:
+                    return super().read(16)
+                return super().read(16)
+            if self.should_fail:
+                raise ConnectionResetError("dropped mid-download")
+            fail_done.wait(timeout=5)
+            return super().read(n)
+
+    def fake_urlopen(url: str, timeout: float | None = None) -> _CoordinatedStream:
+        return _CoordinatedStream(should_fail=url.endswith("/fail"))
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    errors: list[BaseException] = []
+
+    def run_fail() -> None:
+        try:
+            tts_mod._download("https://example.test/fail", target)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            fail_done.set()
+
+    def run_ok() -> None:
+        tts_mod._download("https://example.test/ok", target)
+
+    t1, t2 = threading.Thread(target=run_fail), threading.Thread(target=run_ok)
+    t1.start()
+    t2.start()
+    t1.join(5)
+    t2.join(5)
+    assert len(errors) == 1 and isinstance(errors[0], ConnectionResetError)
+    assert target.read_bytes() == payload
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["kokoro-v1.0.onnx"]
+
+
+def test_concurrent_kokoro_loads_download_and_load_once(kokoro_net: SimpleNamespace) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    class _SlowStream(_Stream):
+        def read(self, n: int | None = -1) -> bytes:
+            started.set()
+            release.wait(5)
+            return super().read(n)
+
+    kokoro_net.body = lambda url: _SlowStream(b"weights for " + url.encode())
+    results: list[bool] = []
+    t1 = threading.Thread(target=lambda: results.append(kokoro_net.tts.ensure_kokoro_loaded()))
+    t2 = threading.Thread(target=lambda: results.append(kokoro_net.tts.ensure_kokoro_loaded()))
+    t1.start()
+    assert started.wait(2)
+    t2.start()
+    release.set()
+    t1.join(5)
+    t2.join(5)
+    assert results == [True, True]
+    assert len(kokoro_net.urls) == 2 and len(kokoro_net.loaded) == 1
 
 
 class _FakeKokoro:

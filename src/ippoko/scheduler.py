@@ -312,13 +312,16 @@ class ProactiveScheduler:
         else:
             self.registry.record_usage(usage, now=now)
             spoken = local()
+        if chime == "wake_alarm" and self.memory.is_awake_confirmed(now):
+            restore_wake_volume(self.memory)
+            return
         self._deliver(title, spoken, listen, chime)
 
     def _deliver(self, title: str, spoken: str, listen: bool = True, chime: str | None = "chime") -> None:
         send_macos_notification(title, spoken)
         self._on_speak_proactive(spoken, listen, chime)
 
-    def trigger_wake_pester(self, *, attempt: int | None = None, now: datetime | None = None) -> None:
+    def trigger_wake_pester(self, *, attempt: int | None = None, now: datetime | None = None, manual: bool = False) -> None:
         now = now or datetime.now()
         today = now.date().isoformat()
         state = self.memory.load_state()
@@ -348,7 +351,7 @@ class ProactiveScheduler:
             )
         local = partial(compose_local_wake_pester, self.memory, self.registry, attempt=attempt, now=now)
         self._speak_line("Ippoko — Wake Up!", mp.use_llm, prompt, local, now, usage="local_pester",
-                         listen=mp.listen_after_pester, chime="wake_alarm")
+                         listen=mp.listen_after_pester, chime="wake_alarm_test" if manual else "wake_alarm")
 
     def _maybe_tidy_memory(self, now: datetime) -> None:
         if self._tidy_thread is not None and self._tidy_thread.is_alive():
