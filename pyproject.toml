@@ -6,7 +6,9 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "huggingface-hub>=2.5.0",
     "kokoro-onnx>=0.6.1",
+    "mlx>=0.32.5",
     "mlx-vlm>=0.8.1",
     "mlx-whisper>=0.4.3",
     "numpy>=2.0.0",
@@ -19,8 +21,10 @@ dependencies = [
     "pyobjc-framework-screencapturekit>=13.1",
     "rich>=14.0.0",
     "rumps>=0.4.0",
+    "safetensors>=0.8.0",
     "scipy>=1.14.0",
     "sounddevice>=0.5.1",
+    "tokenizers>=0.23.3",
 ]
 
 [dependency-groups]

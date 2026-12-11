@@ -160,7 +160,7 @@ Say one on-screen gesture, such as "click the send button", "double click the do
 
 - **Turn it on:** set `[computer_use] enabled = true` in `config.toml`. `timeout_s` (15) caps one gesture, and `idle_minutes` (5) is how long the model stays loaded after your last command.
 - **Permissions:** Screen Recording and Accessibility, in System Settings → Privacy & Security, for Ippoko (or the terminal you run it from). Without them Ippoko says which one is missing and clicks nothing.
-- **Memory:** the model runs in its own process, separate from the voice models, and it is loaded only while you use it. That process holds about 2.6 GB and peaks near 3.7 GB during a gesture. Ippoko starts it only when about 6 GB is free, and otherwise tells you so. The first command after it unloads takes a few seconds longer.
+- **Memory:** the model runs in its own process, separate from the voice models, and it is loaded only while you use it. That process holds about 1.9 GB and peaks near 3 GB during a gesture. Ippoko starts it only when about 5 GB is free, and otherwise tells you so. The first command after it unloads takes a few seconds longer.
 
 ## Pronunciation fixes
 

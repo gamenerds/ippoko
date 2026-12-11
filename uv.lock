@@ -496,7 +496,9 @@ name = "ippoko"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "huggingface-hub" },
     { name = "kokoro-onnx" },
+    { name = "mlx" },
     { name = "mlx-vlm" },
     { name = "mlx-whisper" },
     { name = "numpy" },
@@ -509,8 +511,10 @@ dependencies = [
     { name = "pyobjc-framework-screencapturekit" },
     { name = "rich" },
     { name = "rumps" },
+    { name = "safetensors" },
     { name = "scipy" },
     { name = "sounddevice" },
+    { name = "tokenizers" },
 ]
 
 [package.dev-dependencies]
@@ -521,7 +525,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "huggingface-hub", specifier = ">=2.5.0" },
     { name = "kokoro-onnx", specifier = ">=0.6.1" },
+    { name = "mlx", specifier = ">=0.32.5" },
     { name = "mlx-vlm", specifier = ">=0.8.1" },
     { name = "mlx-whisper", specifier = ">=0.4.3" },
     { name = "numpy", specifier = ">=2.0.0" },
@@ -534,8 +540,10 @@ requires-dist = [
     { name = "pyobjc-framework-screencapturekit", specifier = ">=13.1" },
     { name = "rich", specifier = ">=14.0.0" },
     { name = "rumps", specifier = ">=0.4.0" },
+    { name = "safetensors", specifier = ">=0.8.0" },
     { name = "scipy", specifier = ">=1.14.0" },
     { name = "sounddevice", specifier = ">=0.5.1" },
+    { name = "tokenizers", specifier = ">=0.23.3" },
 ]
 
 [package.metadata.requires-dev]
