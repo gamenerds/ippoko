@@ -258,3 +258,12 @@ enabled = true
 # Minutes, 1 to 60 each. Also set by voice: "set pomodoro work to 25 minutes", "set pomodoro break to 10 minutes".
 work_minutes = 15
 break_minutes = 5
+
+[computer_use]
+# Say "click the send button" or "scroll down to pricing" and an on-device model (Dexter-1 0.8B) moves the mouse.
+# Needs Screen Recording and Accessibility permission, and about 6 GB of free memory to start (it uses 2.6 to 3.7 GB).
+enabled = false
+# The pointer model unloads after this many minutes without a command (the next one then takes a few seconds longer)
+idle_minutes = 5
+# Longest one gesture may take, in seconds
+timeout_s = 15.0
