@@ -1,4 +1,4 @@
-"""The pointer worker: `python -m ippoko.pointer [--idle-s 300] [--bits N]`, speaking `protocol.py` on stdin and stdout.
+"""The pointer worker: `python -m ippoko.pointer [--idle-s 300] [--bits 8|16]`, speaking `protocol.py` on stdin and stdout.
 
 `python -m ippoko.pointer --once "Click the Send button"` plays one instruction for a person to watch.
 Only protocol lines go to stdout; everything else, native libraries included, goes to stderr.
@@ -31,6 +31,8 @@ from ippoko.pointer.view import Rect, display_under, fit_view
 log = logging.getLogger("ippoko.pointer")
 
 IDLE_S = 300.0
+FULL_BITS = 16  # the weights as published
+BITS = 8  # finishes the same simulated tasks as 16 in about 0.5 GB less
 WARMUP_INSTRUCTION = "Move the cursor to the center of the screen."
 WARMUP_GRAY = 128
 
@@ -163,14 +165,14 @@ def mac_machine(bits: int | None) -> Machine:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ippoko.pointer", description=__doc__.splitlines()[0])
     parser.add_argument("--idle-s", type=float, default=IDLE_S, help="exit after this long with no instruction")
-    parser.add_argument("--bits", type=int, default=None, help="quantize the model's backbone to this many bits")
+    parser.add_argument("--bits", type=int, default=BITS, choices=(BITS, FULL_BITS), help="the model's weights: 8 saves memory, 16 is as published")
     parser.add_argument("--once", metavar="INSTRUCTION", help="play one instruction and exit, for a person to watch")
     args = parser.parse_args(argv)
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so the way out still lets go of held buttons
     emit = emitter(take_stdout())
     acts = iter([Act("once", args.once)]) if args.once else read_acts(sys.stdin, args.idle_s)
-    serve(mac_machine(args.bits), acts, emit)
+    serve(mac_machine(None if args.bits == FULL_BITS else args.bits), acts, emit)
     return 0
 
 

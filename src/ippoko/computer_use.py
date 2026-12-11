@@ -1,6 +1,6 @@
 """Carries out one spoken pointer instruction through the pointer worker (`python -m ippoko.pointer`).
 
-The worker holds a 1.6 GB model, so there is one per process, started on first use and reused while it lives. It
+The worker holds a model of about 0.9 GB, so there is one per process, started on first use and reused while it lives. It
 exits by itself after `[computer_use] idle_minutes` with nothing to do; the next instruction starts another. Every
 function here returns one line the chat model can speak from.
 """
@@ -27,7 +27,7 @@ from ippoko.ram import FREE_RAM_HEADROOM_GB, SystemMemory, read_system_memory
 
 log = logging.getLogger("ippoko.computer_use")
 
-WORKER_PEAK_GB = 3.0  # the worker's own peak during a step, measured; it holds about 1.9 GB between steps
+WORKER_PEAK_GB = 1.9  # the worker's own peak during a step, measured; it holds about 0.9 GB between steps
 MIN_AVAILABLE_GB = WORKER_PEAK_GB + FREE_RAM_HEADROOM_GB  # the same headroom ram.py keeps for a model switch
 READY_TIMEOUT_S = 60.0  # process start, model load and one warm-up step take several seconds
 RESULT_GRACE_S = 10.0  # past the gesture's own timeout, before the worker counts as hung

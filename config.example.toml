@@ -261,7 +261,7 @@ break_minutes = 5
 
 [computer_use]
 # Say "click the send button" or "scroll down to pricing" and an on-device model (Dexter-1 0.8B) moves the mouse.
-# Needs Screen Recording and Accessibility permission, and about 5 GB of free memory to start (it uses 1.9 to 3 GB).
+# Needs Screen Recording and Accessibility permission, and about 4 GB of free memory to start (it uses 0.9 to 2 GB).
 enabled = false
 # The pointer model unloads after this many minutes without a command (the next one then takes a few seconds longer)
 idle_minutes = 5

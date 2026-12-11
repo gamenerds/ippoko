@@ -1,4 +1,4 @@
-"""The real Dexter-1 model drives the real worker loop on a simulated screen, on the real 30 Hz clock.
+"""The Dexter-1 model the worker ships drives the real worker loop on a simulated screen, on the real 30 Hz clock.
 
 Everything but macOS itself runs: the model, the history, the play, the worker's `perform`. The screen is drawn here,
 with the cursor in every frame as ScreenCaptureKit would draw it, and it records the mouse events it is sent.
@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from ippoko.pointer.__main__ import perform
+from ippoko.pointer.__main__ import BITS, perform
 from ippoko.pointer.play import Button
 from ippoko.pointer.protocol import Act
 from ippoko.pointer.types import Outcome, PointerModel
@@ -125,7 +125,7 @@ class SimDesktop:
 def model() -> PointerModel:
     from ippoko.pointer.model import download_model_dir, load_pointer_model
 
-    return load_pointer_model(download_model_dir())
+    return load_pointer_model(download_model_dir(), bits=BITS)
 
 
 @pytest.fixture(scope="module")
