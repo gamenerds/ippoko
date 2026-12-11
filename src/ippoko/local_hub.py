@@ -668,7 +668,7 @@ User: should i click accept
 {}
 User: i clicked it already
 {}
-User: open safari and search for flights to tokyo
+User: open my calendar and add a meeting at noon
 {}"""
 
 
@@ -680,7 +680,7 @@ Return ONE JSON object with only the actions that line orders. Questions, chat, 
 volume: ONLY when told to change loudness: "up" (a bit louder)|"down" (a bit quieter)|"max"|"*2" (double)|"*0.5" (half)|"+50%"|"-30%"|"+10"|"-10" (points)|"40" (exact level)
 escalate_build: {{"task","project"}} ONLY when told to write, fix or build code, or when they accept the assistant's offer to. "I'm coding" or "I'm building X" is their own work: {{}}. Projects: {_known_project_aliases(config)}
 send_to_thread: "<title from [Build threads]>" when told to send, pass on, forward or tell something to a build thread, worker or agent that already exists, finished ones too. New work is escalate_build
-{pointer_rule}awake_confirmed: true ONLY for "I'm up", "out of bed" or "at my desk"; false for "still in bed" or "not up". "good morning" is neither: {{}}
+awake_confirmed: true ONLY for "I'm up", "out of bed" or "at my desk"; false for "still in bed" or "not up". "good morning" is neither: {{}}
 file_updates: list, ONLY when told to add, save, change, complete or remember something, never to log a chat, request or mood:
 "file":"goals" add(section today|week|north_star|why, text) ONLY when told to add a goal or answering the assistant's question about goals; a goal is a task still to do ("Apply to Sony"), never a past or passing action. complete(match) when they say they did one of the [Open goals]. Their news ("I applied to 3 jobs", "grabbing coffee") is no goal: {{}}
 "file":"memory" add(text), replace(match, text)
@@ -688,7 +688,7 @@ file_updates: list, ONLY when told to add, save, change, complete or remember so
 "file":"context" add(text)
 "file":"pronunciations" set(word, said), remove(word)
 all, memory_review: remove(match)
-
+{pointer_rule}
 User: What do you think about lizards?
 {{}}
 User: Add a goal to call Ana, say Nguyen as Win.
@@ -800,30 +800,34 @@ User: I love that description -> chat
 User: fix the login bug in Ippoko -> chat"""
 
 
-POINTER_JUDGE_PROMPT = """A voice assistant can click, scroll and drag on the user's Mac screen. Read the assistant's previous line and what the user just said (speech recognition, may be garbled, no punctuation). Did the user order ONE click, double-click, right-click, drag or scroll on the screen right now?
+POINTER_JUDGE_PROMPT = """A voice assistant can move the mouse on the user's Mac. Read what the user just said (speech recognition, may be garbled, no punctuation).
 
 Reply with exactly one word:
-point  they tell it to click, double-click, right-click, drag or scroll one thing on the screen now
-chat   anything else: questions, talk about clicking or scrolling, what they did or will do themselves, typing, jobs with several steps, chat
+point  the whole message is one order for the assistant to click, double-click, right-click, drag or scroll one thing on the screen
+chat   anything else, including: the user's own clicking or scrolling (done, doing or about to do), questions, asking it to look at or go through something and tell them, typing, two or more steps ("scroll and click", "click and then close"), chat
 
 Examples:
 User: click the send button -> point
-User: scroll down to the comments -> point
+User: scroll down to the weather section -> point
 User: right click the desktop -> point
-User: drag that file into the downloads folder -> point
-User: should i click send -> chat
-User: i clicked send already -> chat
-User: the scroll bar is broken -> chat
-User: open my email and reply to ana -> chat
-User: type hello in the search box -> chat
-User: clickbait titles are the worst -> chat"""
+User: drag the logo to the top of the slide -> point
+User: should i press accept or not -> chat
+User: i already clicked that link -> chat
+User: ok i'm gonna hit publish now -> chat
+User: my trackpad won't scroll -> chat
+User: open spotify and play my mix -> chat
+User: write hi in the chat box -> chat
+User: that headline is pure clickbait -> chat"""
 
 _POINTER_GESTURES = ("Double-click", "Right-click", "Click", "Drag", "Scroll")
+_GESTURE_WORD_RE = re.compile(r"\b(?:double-click|right-click|click|drag|scroll)\b", re.IGNORECASE)
 
 
 def _pointer_instruction(raw: Any) -> str | None:
-    """The planner's instruction in Dexter's wording, or None when it isn't one gesture Dexter knows."""
+    """The planner's instruction in Dexter's wording, or None unless it is exactly one gesture Dexter knows."""
     text = str(raw or "").strip().rstrip(".").strip()
+    if len(_GESTURE_WORD_RE.findall(re.sub(r'"[^"]*"', "", text))) != 1:  # quoted screen text may say "Scroll"
+        return None
     for gesture in _POINTER_GESTURES:
         if re.match(rf"{gesture}\b", text, re.IGNORECASE) and len(text) > len(gesture):
             return gesture + text[len(gesture):]
