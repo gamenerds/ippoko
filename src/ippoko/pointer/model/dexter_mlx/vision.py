@@ -4,7 +4,6 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-import torch
 
 from .config import LAYER_NORM_EPS, ROTARY_THETA
 
@@ -47,14 +46,23 @@ class GridTables:
     sin: mx.array
 
 
+def linspace(stop: int, steps: int) -> np.ndarray:
+    """torch.linspace(0, stop, steps) in float32 on CPU, whose kernel rounds each step's multiply-add once."""
+    if steps == 1:
+        return np.zeros(1, dtype=np.float32)
+    step = np.float64(np.float32(stop) / np.float32(steps - 1))
+    index = np.arange(steps, dtype=np.float64)
+    return np.where(index < steps // 2, step * index, stop - step * (steps - 1 - index)).astype(np.float32)
+
+
 def interpolation_table(shape: VisionShape, height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
     side = shape.position_side
-    rows = torch.linspace(0, side - 1, height)
-    cols = torch.linspace(0, side - 1, width)
-    rows_floor, cols_floor = rows.int(), cols.int()
+    rows = linspace(side - 1, height)
+    cols = linspace(side - 1, width)
+    rows_floor, cols_floor = rows.astype(np.int32), cols.astype(np.int32)
     rows_ceil = (rows_floor + 1).clip(max=side - 1)
     cols_ceil = (cols_floor + 1).clip(max=side - 1)
-    dh, dw = rows - rows_floor, cols - cols_floor
+    dh, dw = rows - rows_floor.astype(np.float32), cols - cols_floor.astype(np.float32)
     base, base_ceil = rows_floor * side, rows_ceil * side
     indices = [
         (base[:, None] + cols_floor[None]).flatten(),
@@ -68,7 +76,7 @@ def interpolation_table(shape: VisionShape, height: int, width: int) -> tuple[np
         (dh[:, None] * (1 - dw)[None]).flatten(),
         (dh[:, None] * dw[None]).flatten(),
     ]
-    return torch.stack(indices).numpy(), torch.stack(weights).numpy()
+    return np.stack(indices), np.stack(weights)
 
 
 def merge_order(shape: VisionShape, height: int, width: int, values: np.ndarray) -> np.ndarray:
@@ -178,7 +186,7 @@ class VisionTower(nn.Module):
         if flat_patches.shape[0] != height * width:
             raise ValueError(f"{flat_patches.shape[0]} patches do not fill a {height}x{width} grid")
         tables = self.grid_tables(height, width)
-        hidden = self.patch_embed(flat_patches.astype(self.patch_embed.weight.dtype))
+        hidden = self.patch_embed(flat_patches.astype(self.pos_embed.weight.dtype))
         table = self.pos_embed.weight
         positions = (table[tables.indices] * tables.weights[..., None].astype(table.dtype)).sum(axis=0)
         hidden = hidden + positions
