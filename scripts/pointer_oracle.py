@@ -1,8 +1,9 @@
 """Record upstream Dexter's MLX bf16 runner on many fires, as the oracle for ippoko.pointer.model.
 
 Run in upstream's own environment, which has torch:
-    cd <dexter-src>/server && HF_HUB_OFFLINE=1 uv run python <ippoko>/scripts/pointer_oracle.py <out_dir> [--fixtures <dexter-src>/server/tests/fixtures/parity]
+    cd <dexter-src>/server && HF_HUB_OFFLINE=1 uv run python <ippoko>/scripts/pointer_oracle.py <out_dir>
 Then point the parity test at it: IPPOKO_POINTER_ORACLE=<out_dir> uv run pytest -m integration tests/test_pointer_model_parity.py
+<out_dir>/small holds what tests/fixtures/pointer commits: upstream's three parity fires, their outputs, a step decode table and a resize.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -25,6 +27,8 @@ from dexter_server.config import CAPTURE_SIZES
 from dexter_server.mlx_runner import MlxRunner
 from dexter_server.runner import Fire, download_model_dir
 from PIL import Image, ImageDraw, ImageFont
+from torchvision.transforms import InterpolationMode
+from torchvision.transforms.v2 import functional as tvf
 
 ROWS = 60
 FRAME_S = 1 / 30
@@ -241,6 +245,50 @@ def record(runner: MlxRunner, fire: Fire) -> dict[str, np.ndarray]:
     }
 
 
+def step_decode_table(runner: MlxRunner) -> list[dict]:
+    """Upstream's step decode for every gesture, with the left button up and held, at every capture size."""
+    table = []
+    for size in CAPTURE_SIZES:
+        wh = torch.tensor([[float(size.width), float(size.height)]])
+        for held in (False, True):
+            for gesture in range(7):
+                for xy in ((0.25, 0.75), (1.2, -0.1)):
+                    logits = torch.full((1, 7), -5.0)
+                    logits[0, gesture], logits[0, (gesture + 1) % 7] = 5.0, 4.0
+                    state = torch.zeros(1, ROWS, 5)
+                    state[:, -1, 2] = 1.0 if held else -1.0
+                    pointer = SimpleNamespace(xy=torch.tensor([xy]))
+                    auxiliary = SimpleNamespace(pointer=pointer, gesture=logits, status=torch.zeros(1, 3))
+                    x_t = decode_steps(runner.heads, auxiliary, state, wh)
+                    actions = select_outputs(runner.model_config, x_t, {SOURCE_SCREEN_WH: wh}, runner.action_stats, auxiliary)["actions"]
+                    table.append({"size": [size.width, size.height], "left_held": held, "logits": logits[0].tolist(), "pointer_xy": list(xy), "actions": actions[0].tolist()})
+    return table
+
+
+def resize_sample() -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(7)
+    frames = rng.integers(0, 256, (2, 3, 45, 70), dtype=np.uint8)
+    crop = rng.integers(0, 256, (3, 20, 20), dtype=np.uint8)
+    return {
+        "frames": frames,
+        "frames_resized": tvf.resize(torch.from_numpy(frames), [29, 41], InterpolationMode.BILINEAR, antialias=True).numpy(),
+        "crop": crop,
+        "crop_resized": tvf.resize(torch.from_numpy(crop), [60, 60], InterpolationMode.BILINEAR, antialias=True).numpy(),
+    }
+
+
+def write_small_fixtures(out: Path, parity: Path, dumps: dict[str, dict], runner: MlxRunner) -> None:
+    out.mkdir(exist_ok=True)
+    expected = {}
+    for path in sorted(parity.glob("fire_*.npz")):
+        (out / path.name).write_bytes(path.read_bytes())
+        dump = dumps[f"parity_{path.stem}"]
+        expected[path.stem] = {key: dump[key].tolist() for key in ("token_ids", "pointer_xy", "task_status", "actions")}
+    (out / "expected.json").write_text(json.dumps(expected))
+    (out / "step_decode.json").write_text(json.dumps(step_decode_table(runner)))
+    np.savez_compressed(out / "resize.npz", **resize_sample())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("out", type=Path)
@@ -254,8 +302,11 @@ def main() -> None:
         for step, fire in enumerate(closed_loop(runner, size, instruction, target, 100 + seed)):
             fires[f"loop_{size[0]}x{size[1]}_{target}_{step}"] = fire
     manifest = []
+    parity_dumps = {}
     for name, fire in fires.items():
         dump = record(runner, fire)
+        if name.startswith("parity_"):
+            parity_dumps[name] = dump
         np.savez_compressed(args.out / f"{name}.npz", **dump)
         width, height = dump["source_wh"]
         gesture = int(np.argmax(dump["gesture_logits"][0]))
@@ -263,6 +314,7 @@ def main() -> None:
         print(f"{name:40} tokens={manifest[-1]['tokens']:5} gesture={gesture} pointer=({manifest[-1]['pointer_px'][0]:.1f},{manifest[-1]['pointer_px'][1]:.1f}) status={np.round(dump['task_status'], 3)}")
         assert math.isfinite(manifest[-1]["pointer_px"][0])
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    write_small_fixtures(args.out / "small", args.fixtures, parity_dumps, runner)
 
 
 if __name__ == "__main__":
