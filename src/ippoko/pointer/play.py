@@ -161,13 +161,13 @@ class Release:
 
 
 class Play:
-    def __init__(self, desktop: Desktop, ask: Ask, instruction: str, rect: Rect, timeout_s: float, rule: EndRule | None = None):
+    def __init__(self, desktop: Desktop, ask: Ask, instruction: str, rect: Rect, timeout_s: float):
         self.desktop = desktop
         self.ask = ask
         self.task = task_prompt(instruction, rect)
         self.rect = rect
         self.timeout_s = timeout_s
-        self.rule = end_rule_for(instruction) if rule is None else rule
+        self.rule = end_rule_for(instruction)
         self.phase: Phase = Playing()
         self.history = History()
         self.chunks: list[Chunk] = []
