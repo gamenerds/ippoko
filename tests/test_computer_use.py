@@ -228,3 +228,9 @@ def test_an_idle_worker_is_closed_and_shutdown_closes_it_too(rig) -> None:
     assert r.worker.running
     r.worker.stop()
     assert not r.worker.running and _gone(r.pids[1])
+
+
+def test_a_worker_that_cannot_launch_declines(tmp_path: Path) -> None:
+    worker = cu.PointerWorker([str(tmp_path / "no-such-python")], memory=lambda: PLENTY)
+    assert "didn't start" in worker.act('Click the "Send" button', IppokoConfig(root_dir=tmp_path))
+    assert not worker.running

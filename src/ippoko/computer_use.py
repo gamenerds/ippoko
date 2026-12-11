@@ -33,6 +33,8 @@ READY_TIMEOUT_S = 60.0  # process start, model load and one warm-up step take se
 RESULT_GRACE_S = 10.0  # past the gesture's own timeout, before the worker counts as hung
 STOP_WAIT_S = 3.0
 
+_NOT_STARTED = "Couldn't move the mouse: the pointer model didn't start (see logs/pointer.log)."
+
 PERMISSION_NAMES = {"screen_recording": "Screen Recording", "accessibility": "Accessibility"}
 
 OUTCOME_LINES: dict[Outcome, str] = {
@@ -129,8 +131,12 @@ class PointerWorker:
             )
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log.info("Starting the pointer worker")
-        with log_path.open("ab") as err:
-            self._proc = subprocess.Popen(self._command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+        try:
+            with log_path.open("ab") as err:
+                self._proc = subprocess.Popen(self._command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+        except OSError as exc:
+            log.warning("Couldn't start the pointer worker: %s", exc)
+            return _NOT_STARTED
         self._lines = queue.Queue()
         threading.Thread(
             target=_read_lines, args=(self._proc.stdout, self._lines), name="pointer-worker-stdout", daemon=True
@@ -146,7 +152,7 @@ class PointerWorker:
             log.info("Pointer worker is missing permissions: %s", ", ".join(first.missing))
             return _blocked_line(first.missing)
         log.warning("Pointer worker didn't start: first message %r", first)
-        return "Couldn't move the mouse: the pointer model didn't start (see logs/pointer.log)."
+        return _NOT_STARTED
 
     def _send(self, message: Message) -> None:
         assert self._proc is not None and self._proc.stdin is not None
