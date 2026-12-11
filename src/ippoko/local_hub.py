@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ippoko import computer_use
 from ippoko.activity import asks_about_day, timeline_for_local_hub
 from ippoko.audio import adjust_macos_volume
 from ippoko.cancel import TurnCancelled, check_cancelled
@@ -649,14 +650,37 @@ User: Speak up, fix the Ippoko menu.
 {{"speak":"On it.","listen_mode":"conversation","volume":"up","escalate_build":{{"task":"Fix menu","project":"ippoko"}}}}"""
 
 
+POINTER_PLANNER_RULE = """pointer: "<one gesture>" ONLY when told to click, double-click, right-click, drag or scroll something on the screen now. Start with Click, Double-click, Right-click, Drag or Scroll, then the target's visible text in double quotes and its kind; a scroll names its direction and the text that should show. Talking about clicking, questions, things already done, typing and jobs with several steps: {}
+"""
+
+POINTER_PLANNER_EXAMPLES = """
+User: click the send button
+{"pointer":"Click the \\"Send\\" button"}
+User: scroll down to the pricing part
+{"pointer":"Scroll down until \\"Pricing\\" is visible"}
+User: right click on the read me file
+{"pointer":"Right-click the \\"README\\" file"}
+User: double click the photos folder
+{"pointer":"Double-click the \\"Photos\\" folder"}
+User: drag the invoice to the trash
+{"pointer":"Drag the \\"Invoice\\" file to the Trash"}
+User: should i click accept
+{}
+User: i clicked it already
+{}
+User: open safari and search for flights to tokyo
+{}"""
+
+
 def build_tool_planner_prompt(config: IppokoConfig) -> str:
+    pointer_rule, pointer_examples = (POINTER_PLANNER_RULE, POINTER_PLANNER_EXAMPLES) if config.computer_use.enabled else ("", "")
     return f"""You pick actions for a Mac voice assistant. Another model writes the spoken reply, so never answer, log or describe what the user said. Judge ONLY the last "User:" line (speech recognition, may be garbled).
 Return ONE JSON object with only the actions that line orders. Questions, chat, jokes, stories, roleplay, flirting, feelings, complaints, greetings, thanks and the user's own work need no action: return {{}}.
 
 volume: ONLY when told to change loudness: "up" (a bit louder)|"down" (a bit quieter)|"max"|"*2" (double)|"*0.5" (half)|"+50%"|"-30%"|"+10"|"-10" (points)|"40" (exact level)
 escalate_build: {{"task","project"}} ONLY when told to write, fix or build code, or when they accept the assistant's offer to. "I'm coding" or "I'm building X" is their own work: {{}}. Projects: {_known_project_aliases(config)}
 send_to_thread: "<title from [Build threads]>" when told to send, pass on, forward or tell something to a build thread, worker or agent that already exists, finished ones too. New work is escalate_build
-awake_confirmed: true ONLY for "I'm up", "out of bed" or "at my desk"; false for "still in bed" or "not up". "good morning" is neither: {{}}
+{pointer_rule}awake_confirmed: true ONLY for "I'm up", "out of bed" or "at my desk"; false for "still in bed" or "not up". "good morning" is neither: {{}}
 file_updates: list, ONLY when told to add, save, change, complete or remember something, never to log a chat, request or mood:
 "file":"goals" add(section today|week|north_star|why, text) ONLY when told to add a goal or answering the assistant's question about goals; a goal is a task still to do ("Apply to Sony"), never a past or passing action. complete(match) when they say they did one of the [Open goals]. Their news ("I applied to 3 jobs", "grabbing coffee") is no goal: {{}}
 "file":"memory" add(text), replace(match, text)
@@ -709,7 +733,7 @@ User: Tell me a story.
 User: I'm out of bed.
 {{"awake_confirmed":true}}
 User: What's next today?
-{{}}"""
+{{}}{pointer_examples}"""
 
 
 GOAL_ADD_JUDGE_PROMPT = """A voice assistant keeps the user's goal list. Read the assistant's previous line and what the user just said (speech recognition, may be garbled). Did the user ask for a NEW goal on the list?
@@ -774,6 +798,36 @@ User: how's the image coming along? -> chat
 User: is the build done yet? -> chat
 User: I love that description -> chat
 User: fix the login bug in Ippoko -> chat"""
+
+
+POINTER_JUDGE_PROMPT = """A voice assistant can click, scroll and drag on the user's Mac screen. Read the assistant's previous line and what the user just said (speech recognition, may be garbled, no punctuation). Did the user order ONE click, double-click, right-click, drag or scroll on the screen right now?
+
+Reply with exactly one word:
+point  they tell it to click, double-click, right-click, drag or scroll one thing on the screen now
+chat   anything else: questions, talk about clicking or scrolling, what they did or will do themselves, typing, jobs with several steps, chat
+
+Examples:
+User: click the send button -> point
+User: scroll down to the comments -> point
+User: right click the desktop -> point
+User: drag that file into the downloads folder -> point
+User: should i click send -> chat
+User: i clicked send already -> chat
+User: the scroll bar is broken -> chat
+User: open my email and reply to ana -> chat
+User: type hello in the search box -> chat
+User: clickbait titles are the worst -> chat"""
+
+_POINTER_GESTURES = ("Double-click", "Right-click", "Click", "Drag", "Scroll")
+
+
+def _pointer_instruction(raw: Any) -> str | None:
+    """The planner's instruction in Dexter's wording, or None when it isn't one gesture Dexter knows."""
+    text = str(raw or "").strip().rstrip(".").strip()
+    for gesture in _POINTER_GESTURES:
+        if re.match(rf"{gesture}\b", text, re.IGNORECASE) and len(text) > len(gesture):
+            return gesture + text[len(gesture):]
+    return None
 
 
 def _digest(text: str) -> str:
@@ -1089,6 +1143,11 @@ class LocalVoiceHub:
         awake = _awake_from_output(plan)
         if awake is not None and self.brain.judge_awake(spoken_text) is not awake:
             del plan["awake_confirmed"]
+        if (pointer := _pointer_instruction(plan.pop("pointer", None))) and self.config.computer_use.enabled:
+            if self.brain.classify_setting(POINTER_JUDGE_PROMPT, heard, max_tokens=3).lower().startswith("point"):
+                plan["pointer"] = pointer
+            else:
+                log.info("Dropped a planned %r: they didn't order a click", pointer)
         return plan
 
     def _execute_plan(self, plan: dict[str, Any], now: datetime) -> list[str]:
@@ -1109,6 +1168,8 @@ class LocalVoiceHub:
             results += [f"Saved: {note}." for note in applied] or ["No file changed: already saved, or nothing matched."]
         if build := _escalate_build_from_output(plan):
             results.append(f"Starting background build in {build.project or 'project'}: {build.task}.")
+        if pointer := plan.get("pointer"):
+            results.append(computer_use.run(pointer, self.config))
         return results
 
     def _write_reply(

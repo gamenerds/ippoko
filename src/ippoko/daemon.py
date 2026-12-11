@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterator
 import numpy as np
 import sounddevice as sd
 
+from ippoko import computer_use
 from ippoko.activity import asks_about_day
 from ippoko.audio import (
     AmbientNoiseFloor,
@@ -500,6 +501,7 @@ class IppokoDaemon:
         self.scheduler.stop()
         self.watcher.stop()
         self.local_brain.close()
+        computer_use.shutdown()
         proc, self._caffeinate_proc = self._caffeinate_proc, None
         if proc and proc.poll() is None:
             with contextlib.suppress(Exception):
