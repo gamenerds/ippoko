@@ -216,12 +216,12 @@ def test_a_worker_that_never_answers_is_killed(rig) -> None:
     assert not s.worker.running and _gone(s.pids[-1])
 
 
-def test_an_idle_worker_is_closed_and_shutdown_closes_it_too(rig) -> None:
+def test_a_worker_exits_after_the_configured_idle_time_and_shutdown_closes_it_too(rig) -> None:
     r = rig()
     r.cfg.computer_use.idle_minutes = 0.01
     r.act("first")
-    assert wait_for(lambda: _gone(r.pids[0]), seconds=5)
-    assert not r.worker.running
+    assert wait_for(lambda: not r.worker.running, seconds=5)
+    assert _gone(r.pids[0])
 
     r.cfg.computer_use.idle_minutes = 5
     r.act("second")

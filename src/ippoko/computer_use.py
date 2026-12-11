@@ -1,8 +1,8 @@
 """Carries out one spoken pointer instruction through the pointer worker (`python -m ippoko.pointer`).
 
 The worker holds a 1.6 GB model, so there is one per process, started on first use and reused while it lives. It
-exits by itself when idle, and the hub also closes it after `[computer_use] idle_minutes`; the next instruction starts
-another. Every function here returns one line the chat model can speak from.
+exits by itself after `[computer_use] idle_minutes` with nothing to do; the next instruction starts another. Every
+function here returns one line the chat model can speak from.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import uuid
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from ippoko.config import IppokoConfig
 from ippoko.pointer.protocol import Act, Blocked, Message, Ready, Result, decode, encode
@@ -76,7 +76,6 @@ class PointerWorker:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._lines: queue.Queue[bytes | None] = queue.Queue()
-        self._idle_deadline = float("inf")
         self._atexit_registered = False
 
     @property
@@ -86,20 +85,17 @@ class PointerWorker:
     def act(self, instruction: str, config: IppokoConfig) -> str:
         settings = config.computer_use
         with self._lock:
-            self._idle_deadline = float("inf")
-            try:
-                return self._act_locked(instruction, float(settings.timeout_s), config.logs_dir / "pointer.log")
-            finally:
-                self._arm_idle_close(float(settings.idle_minutes) * 60)
+            return self._act_locked(instruction, settings, config.logs_dir / "pointer.log")
 
     def stop(self) -> None:
         with self._lock:
             self._stop_locked()
 
-    def _act_locked(self, instruction: str, timeout_s: float, log_path: Path) -> str:
+    def _act_locked(self, instruction: str, settings: Any, log_path: Path) -> str:
+        timeout_s = float(settings.timeout_s)
         act = Act(id=uuid.uuid4().hex[:8], instruction=instruction, timeout_s=timeout_s)
         for attempt in range(2):
-            if not self.running and (declined := self._start_locked(log_path)):
+            if not self.running and (declined := self._start_locked(log_path, float(settings.idle_minutes) * 60)):
                 return declined
             try:
                 self._send(act)
@@ -120,8 +116,8 @@ class PointerWorker:
         log.warning("Pointer worker answered %r with %r; stopped it", instruction, answer)
         return f"Couldn't finish \"{instruction}\": the pointer worker stopped unexpectedly (see logs/pointer.log)."
 
-    def _start_locked(self, log_path: Path) -> str:
-        """Start a worker and wait for its first line; "" once it is ready, else why it can't act."""
+    def _start_locked(self, log_path: Path, idle_s: float) -> str:
+        """Start a worker that exits after `idle_s` idle, and wait for its first line; "" once it is ready, else why it can't act."""
         available = self._memory().available_gb
         if available is not None and available < MIN_AVAILABLE_GB:
             log.info("Not starting the pointer worker: %.1f GB free, needs %.1f GB", available, MIN_AVAILABLE_GB)
@@ -133,7 +129,7 @@ class PointerWorker:
         log.info("Starting the pointer worker")
         try:
             with log_path.open("ab") as err:
-                self._proc = subprocess.Popen(self._command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+                self._proc = subprocess.Popen([*self._command, "--idle-s", f"{idle_s:g}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
         except OSError as exc:
             log.warning("Couldn't start the pointer worker: %s", exc)
             return _NOT_STARTED
@@ -186,18 +182,6 @@ class PointerWorker:
             except (OSError, subprocess.TimeoutExpired):
                 proc.kill()
         proc.wait()
-
-    def _arm_idle_close(self, idle_s: float) -> None:
-        self._idle_deadline = time.monotonic() + idle_s
-        timer = threading.Timer(idle_s, self._close_if_idle)
-        timer.daemon = True
-        timer.start()
-
-    def _close_if_idle(self) -> None:
-        with self._lock:
-            if time.monotonic() >= self._idle_deadline and self._proc is not None:
-                log.info("Pointer worker idle; closing it")
-                self._stop_locked()
 
 
 def _read_lines(stream: IO[bytes], into: queue.Queue[bytes | None]) -> None:
