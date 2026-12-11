@@ -6,10 +6,13 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten, tree_unflatten
+from safetensors import safe_open
 
 from .config import FP32_SUFFIXES, RENAMED, TORCH_HEAD_PREFIXES, VLM_PREFIX
 from .decoder import TextDecoder, TextShape
 from .vision import VisionShape, VisionTower
+
+TOKEN_ROWS = "embed_tokens.weight"
 
 
 @dataclass(frozen=True)
@@ -38,19 +41,32 @@ class PrefixOutputs:
     hidden: np.ndarray
 
 
+class TokenRows:
+    """The word table, left in the weights file. Upstream loads all of it, about 500 MB; a step names a few dozen rows."""
+
+    def __init__(self, weights_file: Path, key: str, dtype: mx.Dtype):
+        self.file = safe_open(str(weights_file), framework="np")
+        self.rows = self.file.get_slice(key)
+        self.dtype = dtype
+
+    def __call__(self, token_ids: np.ndarray) -> mx.array:
+        rows = np.stack([self.rows[token : token + 1][0] for token in token_ids.reshape(-1).tolist()])
+        return mx.array(rows.reshape(*token_ids.shape, -1)).astype(self.dtype)
+
+
 class MlxBackbone(nn.Module):
     def __init__(self, text: TextShape, vision: VisionShape, state_dim: int, head_tokens: int):
         super().__init__()
-        self.embed_tokens = nn.Embedding(1, text.hidden)
+        self.token_rows: TokenRows | None = None
         self.state_proj = nn.Linear(state_dim, text.hidden)
         self.head_tokens = nn.Embedding(head_tokens, text.hidden)
         self.visual = VisionTower(vision)
         self.language = TextDecoder(text)
 
     def encode_prefix(self, inputs: PrefixInputs) -> PrefixOutputs:
-        dtype = self.embed_tokens.weight.dtype
+        dtype = self.token_rows.dtype
         sources = {
-            inputs.segments["TEXT"]: self.embed_tokens(mx.array(inputs.token_ids)),
+            inputs.segments["TEXT"]: self.token_rows(inputs.token_ids),
             inputs.segments["STATE"]: self.state_proj(mx.array(inputs.projection_state).astype(dtype)),
         }
         if inputs.fovea is not None:
@@ -63,7 +79,7 @@ class MlxBackbone(nn.Module):
         return PrefixOutputs(embeds=np.asarray(embeds.astype(mx.float32)), hidden=np.asarray(hidden.astype(mx.float32)))
 
     def encode_image(self, image: Image) -> mx.array:
-        dtype = self.embed_tokens.weight.dtype
+        dtype = self.token_rows.dtype
         return self.visual(mx.array(image.patches).astype(dtype), image.height, image.width)
 
 
@@ -105,10 +121,13 @@ def load_backbone_weights(model: MlxBackbone, weights_file: Path, dtype: mx.Dtyp
     loaded = {}
     for key, value in mx.load(str(weights_file)).items():
         name = map_checkpoint_key(key)
-        if name is not None:
+        if name == TOKEN_ROWS:
+            model.token_rows = TokenRows(weights_file, key, dtype)
+        elif name is not None:
             loaded[name] = convert_tensor(name, value, dtype)
+    if model.token_rows is None:
+        raise ValueError("MLX backbone weights: missing the word table")
     expected = {name: value.shape for name, value in tree_flatten(model.parameters())}
-    expected["embed_tokens.weight"] = loaded["embed_tokens.weight"].shape
     missing, unknown = expected.keys() - loaded.keys(), loaded.keys() - expected.keys()
     if missing or unknown:
         raise ValueError(f"MLX backbone weights: missing {sorted(missing)}, unknown {sorted(unknown)}")

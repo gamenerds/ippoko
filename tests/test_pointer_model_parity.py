@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 from ippoko.pointer.model import download_model_dir, load_pointer_model
 from ippoko.pointer.model.heads import read_heads
@@ -25,6 +26,7 @@ INPUT_TOLERANCE = 1e-4
 ORACLE = os.environ.get("IPPOKO_POINTER_ORACLE")
 ORACLE_CASES = sorted(Path(ORACLE).glob("*.npz")) if ORACLE else []
 FORBIDDEN = ("torch", "transformers", "lerobot")
+WORD_TABLE_VALUES = 248320 * 1024  # about 500 MB if it were loaded
 
 
 def parity_fire(path: Path) -> Fire:
@@ -93,6 +95,12 @@ def test_a_quantized_backbone_loads_and_fires(bits):
     assert got.actions.shape == (4, 5) and np.isfinite(got.actions).all()
     assert all(0 <= value <= 1 for value in got.pointer_xy)
     assert sum(got.task_status) == pytest.approx(1, abs=1e-5)
+
+
+def test_the_word_table_stays_on_disk(model):
+    largest = max(value.size for _, value in tree_flatten(model.backbone.parameters()))
+
+    assert largest < WORD_TABLE_VALUES // 10
 
 
 def test_loading_and_firing_never_imports_torch():
