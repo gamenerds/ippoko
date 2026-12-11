@@ -17,13 +17,6 @@ from ippoko.pointer.model.dexter_mlx.backbone import Image as Patches
 F32 = np.float32
 
 
-@dataclass(frozen=True)
-class GridSpec:
-    factor: int
-    min_pixels: int
-    max_pixels: int
-
-
 def decode_jpeg(data: bytes) -> np.ndarray:
     """(3, H, W) uint8."""
     try:
@@ -31,24 +24,6 @@ def decode_jpeg(data: bytes) -> np.ndarray:
             return np.ascontiguousarray(np.array(image.convert("RGB")).transpose(2, 0, 1))
     except OSError as error:
         raise ValueError(f"a frame is no JPEG: {error}") from error
-
-
-def native_grid(width: int, height: int, spec: GridSpec) -> tuple[int, int]:
-    """Qwen2-VL's smart_resize: the (width, height) the backbone sees a frame at."""
-    factor = spec.factor
-    if max(height, width) / min(height, width) > 200:
-        raise ValueError(f"absolute aspect ratio must be smaller than 200, got {max(height, width) / min(height, width)}")
-    h_bar = round(height / factor) * factor
-    w_bar = round(width / factor) * factor
-    if h_bar * w_bar > spec.max_pixels:
-        beta = math.sqrt((height * width) / spec.max_pixels)
-        h_bar = max(factor, math.floor(height / beta / factor) * factor)
-        w_bar = max(factor, math.floor(width / beta / factor) * factor)
-    elif h_bar * w_bar < spec.min_pixels:
-        beta = math.sqrt(spec.min_pixels / (height * width))
-        h_bar = math.ceil(height * beta / factor) * factor
-        w_bar = math.ceil(width * beta / factor) * factor
-    return w_bar, h_bar
 
 
 RESAMPLE = """

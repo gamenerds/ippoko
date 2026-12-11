@@ -10,8 +10,9 @@ import numpy as np
 
 from ippoko.pointer.model.checkpoint import NORM_EPS, Checkpoint
 from ippoko.pointer.model.dexter_mlx.backbone import PrefixInputs
-from ippoko.pointer.model.images import F32, crop_fovea, decode_jpeg, native_grid, normalize, patchify, resize_uint8
+from ippoko.pointer.model.images import F32, crop_fovea, decode_jpeg, normalize, patchify, resize_uint8
 from ippoko.pointer.types import Fire
+from ippoko.pointer.view import native_grid
 
 TEXT, STATE, FOVEA, HEAD, FRAME = 0, 1, 2, 4, 5
 SEGMENTS = {"TEXT": TEXT, "STATE": STATE, "FOVEA": FOVEA, "HEAD": HEAD, "FRAME": FRAME}

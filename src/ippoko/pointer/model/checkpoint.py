@@ -13,8 +13,8 @@ from safetensors.numpy import load_file
 
 from ippoko.pointer.model.dexter_mlx.decoder import TextShape
 from ippoko.pointer.model.dexter_mlx.vision import VisionShape
-from ippoko.pointer.model.images import GridSpec, native_grid
 from ippoko.pointer.types import MODEL_REPO
+from ippoko.pointer.view import CAPTURE_SIZES, SPEC, GridSpec, native_grid
 
 CONFIG = Path("pretrained_model/config.json")
 WEIGHTS = Path("pretrained_model/model.safetensors")
@@ -24,7 +24,6 @@ PIXEL_CONFIG = Path("processor/preprocessor_config.json")
 TOKENIZER = Path("processor/tokenizer.json")
 FILES = (CONFIG, WEIGHTS, STATS, VLM_CONFIG, PIXEL_CONFIG, TOKENIZER)
 
-CAPTURE_SIZES = ((1366, 768), (1280, 800), (1512, 982), (1024, 768))  # (width, height) the checkpoint is served at
 ROW_WIDTH = 5  # x, y, left, right, scroll
 MIN_STEP_ROWS = 4  # a double click plays over four rows
 DEFAULT_MAX_IMAGE_PIXELS = 1920 * 1080
@@ -160,6 +159,8 @@ def refuse_unported(config: dict) -> None:
 
 def refuse_unserved(checkpoint: Checkpoint) -> None:
     wrong = []
+    if checkpoint.grid != SPEC:
+        wrong.append(f"frames are sized by {checkpoint.grid}, and the loop fits its captures to {SPEC}")
     if checkpoint.chunk_size < MIN_STEP_ROWS:
         wrong.append(f"chunk_size {checkpoint.chunk_size} < {MIN_STEP_ROWS}")
     if checkpoint.action_offset < 1:
