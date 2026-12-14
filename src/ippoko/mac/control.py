@@ -75,6 +75,9 @@ _TRY = {
     Tool.SET_VOLUME: "set the volume to {}",
     Tool.MEDIA: "tell the music to {}",
     Tool.MOUSE: "{}",
+    Tool.NOTES: "{}",
+    Tool.START_BUILD: "have this built: {}",
+    Tool.MESSAGE_BUILD: 'pass on "{}"',
 }
 
 
@@ -234,7 +237,9 @@ class MacControl:
         unnamed = [call for call in steps if call.tool is Tool.QUIT_APP and _is_guess(call, said)]
         if len(unnamed) > _MANY_QUITS:
             return Report((f"Nothing was done: that would quit {len(unnamed)} apps. Ask which ones they mean.",))
-        return replace(self._run(steps, said), ask_planner=len(steps) < len(calls) or not calls, unmet=not calls)
+        if not calls:
+            return Report(ask_planner=True, unmet=True)
+        return self._run(steps, tuple(call for call in calls if call.tool in HUB_TOOLS), said)
 
     def _decide(self, said: str, last_line: str) -> tuple[list[Call], tuple[Screen, Line] | None]:
         """The tool calls for an order, and the control in front of them that fits it best."""
@@ -275,27 +280,26 @@ class MacControl:
         self._asking = asking
         return Report(question=asking.question)
 
-    def _run(self, steps: list[Call], said: str) -> Report:
-        """Do the steps in order. After one that failed, was held back or needs a yes, the rest are left undone."""
+    def _run(self, steps: list[Call], for_planner: tuple[Call, ...], said: str) -> Report:
+        """Do the steps in order, then leave the planner its part. After one that failed or needs a yes, all the rest is left undone."""
         lines: list[str] = []
         volume = ""
         for i, call in enumerate(steps):
             check_cancelled()
-            left = tuple(steps[i + 1 :])
-            outcome, done = self._attempt(lambda call=call, left=left: self._do(call, said, more=bool(left)), _TRY[call.tool].format(call.value))
+            more, left = i + 1 < len(steps), (*steps[i + 1 :], *for_planner)
+            outcome, done = self._attempt(lambda call=call, more=more: self._do(call, said, more=more), _TRY[call.tool].format(call.value))
             if isinstance(outcome, Asking):
                 log.info("Step %d of %d (%s): asked first", i + 1, len(steps), call.tool.value)
                 return replace(self._open_question(replace(outcome, left=left)), volume=volume)
             log.info("Step %d of %d (%s): %s", i + 1, len(steps), call.tool.value, "done" if done else "not done")
             lines.append(outcome)
             if not done:
-                lines += _left_undone(left)
-                break
+                return Report((*lines, *_left_undone(left)), volume=volume)
             if call.tool is Tool.SET_VOLUME:
                 volume = _volume_spec(call.value)
-            if left:
+            if more:
                 self._pause(_SETTLE_S.get(call.tool, _SETTLE_DEFAULT_S))
-        return Report(tuple(lines), volume=volume)
+        return Report(tuple(lines), volume=volume, ask_planner=bool(for_planner))
 
     def _attempt[T](self, step: Callable[[], T], what: str) -> tuple[T | str, bool]:
         """What a step returned and True, or the line that says why it didn't happen and False."""
@@ -340,10 +344,14 @@ class MacControl:
                 return f"Opened {address.hostname.removeprefix('www.')} in the browser."
             case Tool.PRESS_KEYS:
                 combo = read_combo(value)
-                if not is_listed_key(combo) and not names_keys(said):
+                named = names_keys(said, combo)
+                if not is_listed_key(combo) and not named:
                     raise NotDone("Ippoko doesn't know the shortcut for that, so no key was pressed.")
+                if combo == "cmd+q" and not named and "quit" not in _words(said):
+                    here, _ = self._look()
+                    return self._ask(f"Quit {here.app}?", Keys(combo), here)
                 front = self._link.apps().front
-                sends = combo == "return" and not names_keys(said) and guard.wants(self._brain, said)  # "send it"
+                sends = combo == "return" and not named and guard.wants(self._brain, said)  # "send it"
                 if sends or guard.keys_are_dangerous(self._brain, combo, front):
                     here, _ = self._look()
                     return self._ask(guard.keys_question(combo, here.app), Keys(combo), here)
@@ -487,23 +495,26 @@ def _dictated(calls: list[Call], said: str) -> str:
         return ""
     tools = {call.tool for call in calls}
     if found[1]:
-        misread = Tool.TYPE_TEXT not in tools or (len(calls) > 1 and not _JOINS.search(said))
-    else:  # "write" may also be about a note or code
-        misread = bool(tools) and tools <= {Tool.MOUSE, Tool.PRESS_KEYS, Tool.SET_VOLUME, Tool.MEDIA, Tool.QUIT_APP}
+        elsewhere = {Tool.OPEN_APP, Tool.OPEN_URL, Tool.MOUSE}  # "type hello in Slack" goes there first
+        misread = Tool.TYPE_TEXT not in tools or (not _JOINS.search(said) and not tools <= {Tool.TYPE_TEXT, *elsewhere})
+    else:  # "write" may also be about a note, code or a button such as "Write a review"
+        misread = bool(tools) and tools <= {Tool.PRESS_KEYS, Tool.SET_VOLUME, Tool.MEDIA, Tool.QUIT_APP}
     return found[2] if misread else ""
 
 
 def _may_be_everyday(calls: list[Call], said: str, fits: bool) -> bool:
     """Whether the list of everyday actions should have a say: no tool was found, or one the model tends to make up."""
+    if _DICTATION.fullmatch(said):
+        return False
     if len(calls) != 1:  # for "okay send", the model may copy the two calls of its own example
-        return not calls or (not _JOINS.search(said) and any(_is_guess(call, said) for call in calls))
+        return not calls or (not _JOINS.search(said) and all(_is_guess(call, said) for call in calls))
     match calls[0].tool:
         case Tool.MEDIA:
             return True
         case Tool.SET_VOLUME:
             return not _SOUND.search(said)
         case Tool.TYPE_TEXT:
-            return not _DICTATION.fullmatch(said)
+            return True
         case Tool.QUIT_APP:
             return _is_guess(calls[0], said) and bool(_FRONT.search(said))
         case Tool.PRESS_KEYS:
@@ -517,10 +528,10 @@ def _may_be_everyday(calls: list[Call], said: str, fits: bool) -> bool:
 
 
 def _is_guess(call: Call, said: str) -> bool:
-    """Keys or an app to quit that they didn't name."""
+    """Keys or an app that they didn't name."""
     if call.tool is Tool.PRESS_KEYS:
-        return not names_keys(said)
-    return call.tool is Tool.QUIT_APP and _words(call.value).isdisjoint(_words(said))
+        return not names_keys(said, read_combo(call.value))
+    return call.tool in (Tool.QUIT_APP, Tool.OPEN_APP) and _words(call.value).isdisjoint(_words(said))
 
 
 def _settle(calls: list[Call], everyday: list[Call] | None) -> list[Call]:

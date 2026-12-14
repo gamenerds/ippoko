@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from ippoko.bridge import NativeBridge
+from ippoko.cancel import TurnCancelled, cancellable
 from ippoko.mac.bridge_link import BridgeLink
 from ippoko.mac.link import App, Box, ClickKind, Control, MacError, MacLinkError, Text, decode_apps, decode_screen
 
@@ -133,6 +134,19 @@ def test_every_request_goes_out_as_the_file_says(app: FakeApp) -> None:
 def test_the_answer_to_this_request_is_the_one_that_counts(app: FakeApp) -> None:
     app.answers({"id": "another", "error": "failed"}, {k: v for k, v in REPLIES["a6"].items() if k != "id"})
     assert BridgeLink(lambda: app.bridge).apps().front == "Discord"
+
+
+def test_nothing_goes_out_once_the_turn_is_cancelled(app: FakeApp) -> None:
+    """Cancelled while the screen was being read: the click after it must not happen."""
+    link, cancelled = BridgeLink(lambda: app.bridge), threading.Event()
+    with cancellable(cancelled):
+        app.answers({k: v for k, v in REPLIES["a6"].items() if k != "id"})
+        link.apps()
+        cancelled.set()
+        with pytest.raises(TurnCancelled):
+            link.click(7, 1, ClickKind.CLICK)
+    with pytest.raises(queue.Empty):
+        app.requests.get(timeout=0.2)
 
 
 @pytest.mark.parametrize(

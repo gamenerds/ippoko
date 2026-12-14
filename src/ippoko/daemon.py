@@ -886,10 +886,13 @@ class IppokoDaemon:
         _safe_call(self._on_spoken, text)
 
     def _speak_with_optional_barge_in(
-        self, text: str, *, capture_reply: bool = True, stream: ReplyStream | None = None, append_reply: bool = False
+        self, text: str, *, capture_reply: bool = True, stream: ReplyStream | None = None, append_reply: bool = False,
+        keep_queued: bool = True,
     ) -> np.ndarray | None:
         """
         Say `text`, then the rest of `stream` as it is written. Silencing it also ends the writing.
+        `keep_queued`: what they said while it was thinking is their next turn. Not before a yes-or-no question: a "yeah"
+        from before it was asked would answer it.
         `append_reply`: `text` is the end of the reply just said, not a new one.
         """
         cancel = self._active_wake_cancel
@@ -901,7 +904,7 @@ class IppokoDaemon:
         reply_id = self._current_reply_id
         self._note_spoken(f"{self._last_assistant_line} {text}" if append_reply else text)
         self.t3.drop_mac_question(unless=text)
-        if capture_reply:
+        if capture_reply and keep_queued:
             queued = self._take_queued_speech()
         else:
             queued = None
@@ -1504,7 +1507,7 @@ class IppokoDaemon:
             self._last_assistant_line = reply_text
         elif reply_text:
             _safe_call(self._on_reply, reply_text, thread_id)
-            barge = self._speak_with_optional_barge_in(reply_text, capture_reply=not standby)
+            barge = self._speak_with_optional_barge_in(reply_text, capture_reply=not standby, keep_queued=ctrl.listen_mode != "confirm")
         if standby:
             if nudge is not None:
                 self.scheduler.back_off_nudges()

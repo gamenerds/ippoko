@@ -125,3 +125,14 @@ def test_switch_to_speaker_without_aec_during_speech_does_not_barge_in(monkeypat
     assert d._speak_with_optional_barge_in("Keep speaking") is None
     d.tts.stop.assert_not_called()
     assert sleeps == [pytest.approx(0.28)]
+
+
+@pytest.mark.parametrize("asked", [False, True], ids=["after a reply", "after a yes-or-no question"])
+def test_what_was_said_before_a_yes_or_no_question_does_not_answer_it(asked: bool) -> None:
+    d = make_daemon(_on_spoken=None)
+    d.config.conversation.mode, d.config.conversation.barge_in = "always_on", "off"
+    d._vad, d._reset_mic = lambda _: 1.0, lambda: None
+    for _ in range(8):
+        d._audio_queue.put(frame(0.2))  # "yeah", while it was still thinking
+    heard = d._speak_with_optional_barge_in('Press "Delete"?', keep_queued=not asked)
+    assert (heard is None) is asked and d._audio_queue.empty()

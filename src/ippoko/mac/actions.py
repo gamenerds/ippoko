@@ -71,9 +71,10 @@ ACTIONS: dict[str, list[Call]] = {**{name: [call] for name, call in _DONE_BY.ite
 SAFE_KEYS = frozenset(_KEYS.values()) - {"return", "cmd+delete"}  # none of them deletes, sends or pays, in any app
 _HELD = ("ctrl", "cmd", "opt", "shift")  # the order the keys above are written in
 _SAME_KEY = {"command": "cmd", "control": "ctrl", "option": "opt", "alt": "opt", "enter": "return", "esc": "escape", "backspace": "delete"}
-_KEY_WORDS = re.compile(
-    r"\b(?:press|keys?|shortcut|command|cmd|control|ctrl|option|shift|escape|esc|enter|return|space|arrow|backspace|f\d+)\b", re.IGNORECASE
-)
+_SPOKEN_KEY = _SAME_KEY | {"plus": "=", "minus": "-", "comma": ",", "period": ".", "slash": "/"} | {
+    word: str(n) for n, word in enumerate("zero one two three four five six seven eight nine".split())
+}
+_PRESS = re.compile(r"\b(?:press|hit|push|tap|key)\b", re.IGNORECASE)
 
 ACTIONS_PROMPT = """You help someone control their Mac by voice. Below are the simple things you can do for them. They say what they want, and you answer with the number of the one that does it.
 
@@ -85,17 +86,24 @@ ACTIONS_PROMPT = """You help someone control their Mac by voice. Below are the s
 """ + "\n".join(f"{n}. {name}" for n, name in enumerate(ACTIONS, 1))
 
 
-def names_keys(said: str) -> bool:
-    return bool(_KEY_WORDS.search(said))
+def names_keys(said: str, combo: str) -> bool:
+    """Whether they said these very keys. One key alone needs a "press": "return to the inbox" names none."""
+    words = re.findall(r"\w+|[^\w\s]", _one_word(said))
+    keys = set(combo.split("+"))
+    return keys <= {_SPOKEN_KEY.get(word, word) for word in words} and (len(keys) > 1 or bool(_PRESS.search(said)))
 
 
 def read_combo(written: str) -> str:
     """The model's "Command Shift 4", "cmd + c" or "down arrow" as `cmd+shift+4`, `cmd+c` and `down`."""
     if (written := written.lower().strip()).endswith("++"):  # cmd and the plus key
         written = f"{written[:-1]}="
-    keys = [_SAME_KEY.get(key, key) for key in re.findall(r"[^\s+]+", re.sub(r"\b(?:arrow|keys?)\b", "", written))]
+    keys = [_SAME_KEY.get(key, key) for key in re.findall(r"[^\s+]+", re.sub(r"\b(?:arrow|keys?)\b", "", _one_word(written)))]
     held = [key for key in _HELD if key in keys]
     return "+".join([*held, *(key for key in keys if key not in held)])
+
+
+def _one_word(text: str) -> str:
+    return re.sub(r"\bpage (up|down)\b", r"page\1", text.lower())
 
 
 def is_listed_key(combo: str) -> bool:

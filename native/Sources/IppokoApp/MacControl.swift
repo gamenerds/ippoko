@@ -117,7 +117,7 @@ final class MacControl {
     /// The app the user was in before Ippoko's own window or orb took the front.
     private var lastFront: NSRunningApplication?
     private var askedForLabels: [pid_t: Date] = [:]
-    private var snapshots: [(id: Int, app: pid_t, controls: [ScreenWalk<AXUIElement>.Control])] = []
+    private var snapshots: [(id: Int, app: pid_t, window: AXUIElement?, controls: [ScreenWalk<AXUIElement>.Control])] = []
     private var lastSnapshot: Int
     /// When the brain stops waiting for the request being carried out.
     private var deadline = Date.distantPast
@@ -266,9 +266,11 @@ final class MacControl {
     // MARK: Reading
 
     private func readScreen() throws -> MacScreen {
-        guard let app = frontApp, let (window, walk) = look(app) else { throw MacFailure(error: .noWindow) }
+        guard let app = frontApp else { throw MacFailure(error: .noWindow) }
+        let front = AX.frontWindow(AXUIElementCreateApplication(app.processIdentifier))
+        guard let (window, walk) = look(app) else { throw MacFailure(error: .noWindow) }
         lastSnapshot += 1
-        snapshots = snapshots.suffix(3) + [(lastSnapshot, app.processIdentifier, walk.controls)]
+        snapshots = snapshots.suffix(3) + [(lastSnapshot, app.processIdentifier, front, walk.controls)]
         NSLog("[IppokoMac] %@: %d elements, %d controls, %d texts%@", app.localizedName ?? "?", walk.read, walk.controls.count, walk.texts.count,
               walk.cut ? ", cut short" : "")
         return MacScreen(snapshot: lastSnapshot, app: app.localizedName ?? "", bundle: app.bundleIdentifier ?? "", window: window.title.oneLine(160),
@@ -314,6 +316,9 @@ final class MacControl {
         try checkStillWanted()
         // Pressing a button in an app the user has left can answer "done" while nothing happens.
         guard frontApp?.processIdentifier == shot.app else { throw MacFailure(error: .changed, detail: "another app is in front now") }
+        guard AX.frontWindow(AXUIElementCreateApplication(shot.app)) == shot.window else {
+            throw MacFailure(error: .changed, detail: "another window is in front now")
+        }
         if let point { return Input.click(point, kind) }
         var actions: CFArray?
         AXUIElementCopyActionNames(now.element, &actions)

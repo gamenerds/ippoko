@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from ippoko.bridge import NativeBridge, get_active_bridge
+from ippoko.cancel import check_cancelled
 from ippoko.mac.link import Apps, ClickKind, MacError, MacLinkError, Screen, decode_apps, decode_screen
 
 T = TypeVar("T")
@@ -50,6 +51,7 @@ class BridgeLink:
         self._ask("media", action=action)
 
     def _ask(self, op: str, timeout_s: float = ACT_TIMEOUT_S, **arguments: Any) -> dict[str, Any]:
+        check_cancelled()  # a screen read or the app before this may have taken seconds
         bridge = self._bridge()
         reply = bridge.ask({"op": op, "within": timeout_s, **arguments}, timeout_s) if bridge is not None else None
         if reply is None:

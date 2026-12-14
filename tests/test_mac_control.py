@@ -228,13 +228,34 @@ def test_a_shortcut_the_model_only_guessed_is_not_pressed(start, calls: tuple) -
         ("Type: remember the milk.", (("change_records", "remember the milk"),), "remember the milk."),
         ("type ok send it tomorrow", (("type_text", "ok"), ("press_keys", "cmd+i")), "ok send it tomorrow"),
         ("type my mail is sam at example dot com", (("type_text", "my mail is sam@example.com"),), "my mail is sam@example.com"),
-        ("write down please close the door", (("mouse", 'Click the "Close Door" button'),), "please close the door"),
+        ("write down please close the window", (("press_keys", "cmd+w"),), "please close the window"),
     ],
 )
 def test_dictated_words_are_typed_and_not_obeyed(start, said: str, calls: tuple, typed: str) -> None:
     talk = start(Brain(*calls, action="copy"), FakeLink())
     talk.say(said)
     assert talk.link.did == [("type_text", typed)]
+
+
+def test_typing_somewhere_else_goes_there_first(start) -> None:
+    talk = start(Brain(("open_app", "notes"), ("type_text", "hello")), FakeLink())
+    talk.say("type hello in notes")
+    assert talk.link.did == [("open_app", "test.Notes"), ("type_text", "hello")]
+
+
+def test_write_a_review_is_a_button(start) -> None:
+    talk = start(Brain(("mouse", 'Click the "Write a review" button'), button="Write a review"), FakeLink(make_screen("Write a review")))
+    talk.say("write a review")
+    assert talk.link.did == [("click", "Write a review", "click")]
+    talk = start(Brain(("mouse", 'Click the "Write a review" button'), action="copy"), FakeLink())
+    talk.say("write a review")
+    assert talk.link.did == [], "no such button here, and nothing else may stand in for it"
+
+
+def test_a_step_they_named_is_not_lost_with_a_guessed_one(start) -> None:
+    talk = start(Brain(("open_app", "notes"), ("press_keys", "cmd+w"), action="close this tab or window"), FakeLink())
+    talk.say("open notes close the tab")
+    assert talk.link.did == [("open_app", "test.Notes"), ("press_keys", "cmd+w")]
 
 
 def test_write_in_a_field_goes_to_the_field(start) -> None:
@@ -261,6 +282,31 @@ def test_an_app_they_did_not_name_is_quit_only_after_a_yes(start) -> None:
     assert talk.say("shut the music player").reply == "Quit Spotify?" and talk.link.did == []
     talk.say("yes")
     assert talk.link.did == [("quit_app", "test.Spotify")]
+
+
+@pytest.mark.parametrize(("said", "asks"), [("get rid of this", True), ("quit this app", False)])
+def test_quitting_the_app_in_front_is_asked_unless_they_said_quit(start, said: str, asks: bool) -> None:
+    talk = start(Brain(action="quit the whole app"), FakeLink())
+    assert (talk.say(said).reply == "Quit Mail?") is asks and talk.link.did == ([] if asks else [("press_keys", "cmd+q")])
+
+
+@pytest.mark.parametrize("said", ["return to the inbox", "pick the second option", "free up some space", "press the send button"])
+def test_everyday_words_do_not_name_keys(start, said: str) -> None:
+    talk = start(Brain(("press_keys", "cmd+shift+d")), FakeLink())
+    talk.say(said)
+    assert talk.link.did == []
+
+
+@pytest.mark.parametrize("held_back", ["a question", "a failure"])
+def test_notes_and_builds_wait_for_the_step_before_them(start, held_back: str) -> None:
+    first = ("press_keys", "cmd+delete") if held_back == "a question" else ("open_app", "photoshop")
+    talk = start(Brain(first, ("message_build", "ship it")), FakeLink())
+    reply = talk.say("press command delete and tell the logo build to ship it")
+    assert "planner" not in talk.brain.asked and talk.link.did == []
+    if held_back == "a question":
+        assert reply.reply == "Press command delete in Mail?"
+        talk.say("yes")
+    assert NOT_DONE in talk.brain.told[-1] and "ship it" in talk.brain.told[-1]
 
 
 def test_steps_that_a_single_order_does_not_have_are_a_guess(start) -> None:
@@ -577,7 +623,7 @@ def test_the_question_lives_as_long_as_the_conversation_about_it(daemon_env, sta
 )
 def test_keys_that_delete_or_send_wait_for_a_yes(start, keys: str, judged: str, question: str) -> None:
     talk = start(Brain(("press_keys", keys), keys=judged), FakeLink())
-    assert talk.say("press those keys").reply == question and talk.link.did == []
+    assert talk.say(f"press {keys}").reply == question and talk.link.did == []
     talk.say("yes")
     assert talk.link.did == [("press_keys", keys)]
 
@@ -788,6 +834,15 @@ def test_buttons_that_finish_something_are_known_without_the_model(label: str) -
 @pytest.mark.parametrize("label", ["Clear search", "Order history", "Comments (3)", "Sent", "Cancel", "Release notes", "Trash", "Settings"])
 def test_buttons_that_only_sound_like_it_are_left_to_the_model(label: str) -> None:
     assert not guard.is_listed(label)
+
+
+@pytest.mark.parametrize(
+    ("label", "asks"),
+    [("Cancel", False), ("No, cancel", False), ("No thanks", False), ("Not now", False), ("Close my account", True), ("No, delete it", True), ("Cancel and delete", True)],
+)
+def test_only_a_plain_way_out_skips_the_danger_question(label: str, asks: bool) -> None:
+    screen = make_screen(label)
+    assert guard.is_dangerous(Brain(danger="danger"), guard.look_around(list_controls(screen)[0], screen)) is asks
 
 
 def test_the_question_says_which_of_several_and_what_a_bare_ok_is_about() -> None:

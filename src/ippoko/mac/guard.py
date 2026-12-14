@@ -81,7 +81,8 @@ _NOT_A_COMMAND = re.compile(
     r"|sent|posts|replace with|share"
 )
 _COMMAND_WORDS = 6  # a longer name is a sentence, not a command
-_BACKS_OUT = re.compile(r"(?:cancel|no|keep|back|close|dismiss|not now)\b|later$")
+# The whole name: "Close my account" and "No, delete it" are for the model to judge.
+_BACKS_OUT = re.compile(r"cancel|no|no cancel|no thanks|keep|keep editing|back|go back|close|dismiss|not now|later|maybe later|remind me later")
 _DELETE_KEYS = frozenset(("delete", "backspace", "forwarddelete"))
 _GENERIC = frozenset(
     ("yes", "ok", "okay", "continue", "confirm", "proceed", "done", "finish", "accept", "apply", "i agree")
@@ -138,7 +139,7 @@ def is_listed(label: str) -> bool:
 def is_dangerous(brain: LocalBrain, spot: Spot) -> bool:
     if is_listed(spot.label):
         return True
-    if _BACKS_OUT.match(_plain(spot.label)):
+    if _BACKS_OUT.fullmatch(_plain(spot.label)):
         return False
     return _says_danger(brain, DANGER_PROMPT, spot.described)
 

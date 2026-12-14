@@ -22,6 +22,7 @@ from enum import Enum
 from pathlib import Path
 from typing import IO, Any
 
+from ippoko.cancel import check_cancelled
 from ippoko.config import IppokoConfig
 from ippoko.pointer.protocol import Act, Blocked, Message, Ready, Result, decode, encode
 from ippoko.pointer.types import Outcome
@@ -240,6 +241,7 @@ def unavailable_reason(config: IppokoConfig, memory: SystemMemory | None = None)
 
 def run(instruction: str, config: IppokoConfig) -> str:
     """Do one gesture on screen and say what happened, in one line. Raises `NotDone`."""
+    check_cancelled()
     return _worker.act(instruction, config)
 
 
