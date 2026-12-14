@@ -1117,9 +1117,9 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-ui"), idx + 1 < Comm
 if let idx = CommandLine.arguments.firstIndex(of: "--render-avatar"), idx + 1 < CommandLine.arguments.count {
     AvatarRenderCheck.run(to: CommandLine.arguments[idx + 1])
 }
-if let idx = CommandLine.arguments.firstIndex(of: "--mac-request"), idx + 2 < CommandLine.arguments.count {
-    MacControl.run(requests: CommandLine.arguments[idx + 1], replies: CommandLine.arguments[idx + 2])
-}
+#if MAC_REQUEST_TOOL
+if CommandLine.arguments.contains("--mac-request") { MacControl.runFromStandardInput() }
+#endif
 let delegate = IppokoAppDelegate()
 NSApplication.shared.delegate = delegate
 NSApplication.shared.run()

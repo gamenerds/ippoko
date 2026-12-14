@@ -386,34 +386,29 @@ final class MacControl {
     }
 }
 
+#if MAC_REQUEST_TOOL
+/// For trying things on a real Mac: `swift build -Xswiftc -DMAC_REQUEST_TOOL`. Never in the app people run, where any
+/// program could start it and click with Ippoko's permission.
 extension MacControl {
-    /// `--mac-request REQUESTS.json REPLIES.json`: carries out a list of requests for real, without the bridge, orb,
-    /// audio or brain, and writes all replies. Snapshots count from 1. `{"op": "wait", "seconds": 1.5}` pauses.
-    static func run(requests: String, replies: String) -> Never {
-        guard let data = FileManager.default.contents(atPath: requests),
-              let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            print("\(requests) is not a JSON list of requests")
-            exit(2)
-        }
+    /// `--mac-request`: carries out the requests on standard input for real, one per line, without the bridge, orb, audio
+    /// or brain, and writes each reply as a line. Start it with `open --stdin … --stdout …`, so macOS sees Ippoko itself.
+    static func runFromStandardInput() -> Never {
         NSApplication.shared.setActivationPolicy(.prohibited)
-        let control = MacControl(lastSnapshot: 0)
+        let control = MacControl()
         control.start()
         control.setComputerUse(true)
         DispatchQueue.global(qos: .userInitiated).async {
-            var answers: [[String: Any]] = []
-            for request in list {
-                if request["op"] as? String == "wait" {
-                    Thread.sleep(forTimeInterval: request["seconds"] as? Double ?? 1)
-                } else {
-                    answers.append(control.queue.sync { control.answer(request, received: Date()) })
-                }
+            while let line = readLine() {
+                guard let request = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+                let answer = control.queue.sync { control.answer(request, received: Date()) }
+                guard let out = try? JSONSerialization.data(withJSONObject: answer) else { continue }
+                FileHandle.standardOutput.write(out + Data("\n".utf8))
             }
             control.stop()
-            let out = try? JSONSerialization.data(withJSONObject: answers, options: [.prettyPrinted, .sortedKeys])
-            let written = FileManager.default.createFile(atPath: replies, contents: out, attributes: [.posixPermissions: 0o600])  // holds labels
-            exit(out != nil && written ? 0 : 1)
+            exit(0)
         }
         NSApplication.shared.run()  // the front app is only kept current while the main thread runs
         exit(0)
     }
 }
+#endif
