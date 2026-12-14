@@ -102,6 +102,21 @@ def test_utility_model_talks_when_the_chosen_model_cannot_load(brains) -> None:
     assert brains.brain.warmup() is True and brains.loads == [UTILITY_MODEL]
 
 
+def test_reading_ahead_goes_in_slices_and_stops_between_them(brains, monkeypatch: pytest.MonkeyPatch) -> None:
+    prompt, read = "rule " * 500, []
+    monkeypatch.setattr(brains.brain, "chat", lambda messages, *, tools=None, **_kw: read.append((messages[0]["content"], tools)))
+    brains.brain.warm(prompt, cache_key="k", stop=lambda: False)
+    assert read == [], "it never loads the model by itself"
+    assert brains.brain.warmup() is True
+    brains.brain._util_tokenizer.encode.return_value = [1, 2, 3]
+    brains.brain.warm(prompt, cache_key="k", stop=lambda: False, tools=[{"type": "function"}])
+    assert [prompt[: len(part)] for part, _ in read] == [part for part, _ in read] and len(read) > 1
+    assert read[-1] == (prompt, [{"type": "function"}])
+    read.clear()
+    brains.brain.warm(prompt, cache_key="k", stop=lambda: len(read) == 1)
+    assert len(read) == 1
+
+
 # --- Execute-first tools --------------------------------------------------------------------------
 
 

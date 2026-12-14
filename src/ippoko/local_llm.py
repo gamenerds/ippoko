@@ -5,6 +5,7 @@ import gc
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,8 @@ from ippoko.stt import has_resume_listening_evidence
 log = logging.getLogger("ippoko.local_llm")
 
 HUB_SLOT, CLASSIFIER_SLOT = 0, 1
-MAX_PROMPT_STATES = 16
+MAX_PROMPT_STATES = 28  # more than the prompts in use, so none is read again every turn
+WARM_SLICE_CHARS = 1000  # about a quarter second of reading, the longest `warm` keeps another request waiting
 
 
 @dataclass
@@ -246,6 +248,13 @@ _MISTRAL_FALLBACK_CHAT_TEMPLATE = (
     "{%- elif m['role'] == 'assistant' -%}{{ m['content'] }}{{ eos_token }}"
     "{%- endif -%}{%- endfor -%}"
 )
+
+
+_FIRST_TURN_TOKENS = 12  # at most, in what `_first_turn` adds after the system prompt
+
+
+def _first_turn(system_prompt: str) -> list[dict[str, Any]]:
+    return [{"role": "system", "content": system_prompt}, {"role": "user", "content": "hi"}]
 
 
 def cached_mlx_snapshot(repo: str) -> Path | None:
@@ -509,9 +518,12 @@ class LocalBrain:
         slot: int | None = None,
         reasoning_effort: str | None = None,
         on_text: Callable[[str], None] | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> str:
         check_cancelled()
         if self._on_llama(slot):
+            if tools:
+                return ""
             return self._llama.chat(
                 messages,
                 max_tokens=max_tokens,
@@ -532,7 +544,7 @@ class LocalBrain:
             model, processor, tokenizer = self._model, self._processor, self._tokenizer
             prompt_states = self._prompt_states
         assert model is not None and processor is not None and tokenizer is not None
-        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        prompt = tokenizer.apply_chat_template(messages, tools=tools, tokenize=False, add_generation_prompt=True)
         if json_object:
             prompt += "{"
         kwargs: dict[str, Any] = {}
@@ -575,8 +587,12 @@ class LocalBrain:
         slot: int | None = None,
         reasoning_effort: str | None = None,
         on_text: Callable[[str], None] | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> str | None:
-        """The model's answer. `on_text` gets all of it so far each time it grows, from whichever thread reads it."""
+        """
+        The model's answer. `on_text` gets all of it so far each time it grows, from whichever thread reads it. `tools` are
+        JSON schemas for the tools model, which answers with `<tool_call>` blocks; llama-server takes none and answers "".
+        """
         if not self.warmup():
             return None
         with self._in_use(slot) as ready:
@@ -593,7 +609,34 @@ class LocalBrain:
                 slot=slot,
                 reasoning_effort=reasoning_effort,
                 on_text=on_text,
+                tools=tools,
             )
+
+    def warm(
+        self, system_prompt: str, *, cache_key: str, stop: Callable[[], bool], tools: list[dict[str, Any]] | None = None
+    ) -> None:
+        """
+        Read a prompt into the tools model's cache ahead of its first use, in slices, so a request that comes meanwhile waits
+        for one slice and not for all of it. Ends early once `stop` says so.
+        """
+        if self._util_model is None or self._has_read(system_prompt, cache_key, tools):
+            return
+        for end in (*range(WARM_SLICE_CHARS, len(system_prompt), WARM_SLICE_CHARS), len(system_prompt)):
+            if stop():
+                return
+            self.chat(
+                _first_turn(system_prompt[:end]), max_tokens=1, temperature=0.0, cache_key=cache_key, slot=CLASSIFIER_SLOT,
+                tools=tools if end == len(system_prompt) else None,
+            )
+            time.sleep(0.01)  # a waiting request takes the lock here; without a pause this thread could take it right back
+
+    def _has_read(self, system_prompt: str, cache_key: str, tools: list[dict[str, Any]] | None) -> bool:
+        state, tokenizer = self._util_prompt_states.get(cache_key), self._util_tokenizer
+        if state is None or tokenizer is None:
+            return False
+        prompt = tokenizer.apply_chat_template(_first_turn(system_prompt), tools=tools, tokenize=False, add_generation_prompt=True)
+        tokens = tokenizer.encode(prompt, add_special_tokens=False)
+        return len(tokens) - state.find_prefix_length(tokens) <= _FIRST_TURN_TOKENS
 
     def plan_actions(self, system_prompt: str, user_prompt: str) -> str | None:
         # Not `json_object`: it starts the answer with "{", and Qwen then invents an action instead of closing an empty "{}".
