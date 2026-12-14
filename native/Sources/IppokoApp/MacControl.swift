@@ -1,0 +1,397 @@
+import AppKit
+import ApplicationServices
+
+/// src/ippoko/mac/link.py says what each error, request and reply means.
+enum MacError: String {
+    case noPermission = "no_permission", noWindow = "no_window", noField = "no_field", notFound = "not_found", stillOpen = "still_open"
+    case changed, covered, failed
+}
+
+struct MacFailure: Error {
+    let error: MacError
+    var detail = ""
+}
+
+enum ClickKind: String {
+    case click, double, right
+}
+
+enum MacRequest: Equatable {
+    case readScreen, apps
+    case click(snapshot: Int, control: Int, ClickKind)
+    case scroll(ScrollDirection)
+    case pressKeys(KeyPress)
+    case typeText(String)
+    case openApp(bundle: String), quitApp(bundle: String)
+    case openURL(URL)
+    case media(MediaKey)
+
+    init(_ fields: [String: Any]) throws {
+        func get<T>(_ name: String) throws -> T {
+            guard let value = fields[name] as? T else { throw MacFailure(error: .failed, detail: "the request has no usable \(name)") }
+            return value
+        }
+        func known<T>(_ value: T?, _ what: String) throws -> T {
+            guard let value else { throw MacFailure(error: .notFound, detail: "no such \(what)") }
+            return value
+        }
+        switch try get("op") as String {
+        case "read_screen": self = .readScreen
+        case "apps": self = .apps
+        case "click":
+            guard let kind = ClickKind(rawValue: try get("kind")) else { throw MacFailure(error: .failed, detail: "no such kind of click") }
+            self = .click(snapshot: try get("snapshot"), control: try get("control"), kind)
+        case "scroll": self = .scroll(try known(ScrollDirection(rawValue: try get("direction")), "direction"))
+        case "press_keys": self = .pressKeys(try known(KeyPress(try get("combo")), "key"))
+        case "type_text": self = .typeText(try get("text"))
+        case "open_app": self = .openApp(bundle: try get("bundle"))
+        case "quit_app": self = .quitApp(bundle: try get("bundle"))
+        case "open_url":
+            guard let url = URL(string: try get("url")), ["http", "https"].contains(url.scheme?.lowercased()), url.host?.nonEmpty != nil else {
+                throw MacFailure(error: .failed, detail: "only web addresses can be opened")
+            }
+            self = .openURL(url)
+        case "media": self = .media(try known(MediaKey(rawValue: try get("action")), "media key"))
+        default: throw MacFailure(error: .failed, detail: "this version of Ippoko.app doesn't know that request")
+        }
+    }
+
+    var needsPermission: Bool {
+        switch self {
+        case .apps, .openApp, .quitApp, .openURL: false
+        case .readScreen, .click, .scroll, .pressKeys, .typeText, .media: true
+        }
+    }
+}
+
+struct MacScreen {
+    let snapshot: Int, app: String, bundle: String, window: String, labelled: Bool
+    let controls: [(kind: ControlKind, name: String, box: Box)], texts: [ScreenText]
+}
+
+enum MacReply {
+    case done, failure(MacFailure)
+    case screen(MacScreen)
+    case apps(front: String, running: [MacApp], installed: [MacApp])
+
+    func message(id: String) -> [String: Any] {
+        var fields: [String: Any] = ["type": "mac_reply", "id": id, "error": "", "detail": ""]
+        switch self {
+        case .done: break
+        case .failure(let failure): fields.merge(["error": failure.error.rawValue, "detail": failure.detail]) { $1 }
+        case .screen(let s):
+            let controls = s.controls.enumerated().map { ["id": $0, "kind": $1.kind.rawValue, "name": $1.name, "box": $1.box.list] as [String: Any] }
+            let texts = s.texts.map { ["text": $0.text, "box": $0.box.list] as [String: Any] }
+            fields.merge(["snapshot": s.snapshot, "app": s.app, "bundle": s.bundle, "window": s.window, "labelled": s.labelled,
+                          "controls": controls, "texts": texts]) { $1 }
+        case .apps(let front, let running, let installed):
+            fields.merge(["front": front, "running": running.map(\.fields), "installed": installed.map(\.fields)]) { $1 }
+        }
+        return fields
+    }
+}
+
+enum MacPermission {
+    static func name(macOS major: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion) -> String {
+        major >= 27 ? "Device Control and Data Access" : "Accessibility"
+    }
+
+    static let settingsPane = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+    static var isOn: Bool { AXIsProcessTrusted() }
+
+    /// Has macOS show its own prompt, once per launch.
+    static let ask: Void = {
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+    }()
+}
+
+/// Carries out what the brain asks, one request at a time and off the main thread: an app that hangs holds up each
+/// Accessibility call until it times out.
+final class MacControl {
+    private static let ownBundle = "com.ippoko.assistant.app"
+
+    private let queue = DispatchQueue(label: "com.ippoko.mac-control", qos: .userInitiated)
+    private let labels = LabelSwitch()
+    private let installed = InstalledApps()
+    private var observers: [NSObjectProtocol] = []
+    /// The app the user was in before Ippoko's own window or orb took the front.
+    private var lastFront: NSRunningApplication?
+    private var askedForLabels: [pid_t: Date] = [:]
+    private var snapshots: [(id: Int, controls: [ScreenWalk<AXUIElement>.Control])] = []
+    private var lastSnapshot: Int
+
+    /// Snapshot numbers start from the clock, so one the brain kept from before a restart can't match a new one.
+    init(lastSnapshot: Int = Int(Date().timeIntervalSince1970)) { self.lastSnapshot = lastSnapshot }
+
+    func start() {
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
+        func observe(_ name: Notification.Name, _ handler: @escaping (MacControl, NSRunningApplication) -> Void) {
+            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                self.queue.async { handler(self, app) }
+            })
+        }
+        observe(NSWorkspace.didActivateApplicationNotification) { $0.cameToFront($1) }
+        observe(NSWorkspace.didTerminateApplicationNotification) {
+            $0.labels.forget($1.processIdentifier)
+            $0.askedForLabels[$1.processIdentifier] = nil
+        }
+        if let app = NSWorkspace.shared.frontmostApplication { queue.async { self.cameToFront(app) } }
+    }
+
+    /// Labels are switched on ahead of time only while computer use is on, and put back when it goes off.
+    func setComputerUse(_ on: Bool) {
+        queue.async {
+            guard on else { return self.labels.stop() }
+            self.labels.start()
+            if let app = self.frontApp { self.askAhead(app) }
+        }
+    }
+
+    /// Puts the labels back before the app exits, without waiting long for an app that hangs.
+    func stop() {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async { [labels] in
+            labels.stop()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 2)
+    }
+
+    func handle(_ message: Data, reply: @escaping ([String: Any]) -> Void) {
+        guard let fields = try? JSONSerialization.jsonObject(with: message) as? [String: Any] else { return }
+        queue.async { reply(self.answer(fields)) }
+    }
+
+    private func answer(_ fields: [String: Any]) -> [String: Any] {
+        let started = Date(), result: MacReply
+        do {
+            let request = try MacRequest(fields)
+            if request.needsPermission, !MacPermission.isOn {
+                MacPermission.ask
+                throw MacFailure(error: .noPermission, detail: MacPermission.name())
+            }
+            result = try perform(request)
+        } catch {
+            result = .failure(error as? MacFailure ?? MacFailure(error: .failed, detail: "error \((error as NSError).code)"))
+        }
+        let message = result.message(id: fields["id"] as? String ?? "")
+        NSLog("[IppokoMac] %@: %@ in %d ms", fields["op"] as? String ?? "?", (message["error"] as? String)?.nonEmpty ?? "ok",
+              Int(Date().timeIntervalSince(started) * 1000))
+        return message
+    }
+
+    private func perform(_ request: MacRequest) throws -> MacReply {
+        switch request {
+        case .readScreen: return .screen(try readScreen())
+        case .click(let snapshot, let control, let kind): try click(snapshot, control, kind)
+        case .scroll(let direction): try scroll(direction)
+        case .pressKeys(let key):
+            try bringForward()
+            Input.press(key)
+        case .typeText(let text): try type(text)
+        case .media(let key): Input.press(key)
+        case .apps:
+            let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+            return .apps(front: frontApp?.localizedName ?? "", running: running.compactMap(Self.listed), installed: installed.list())
+        case .openApp(let bundle): try open(bundle)
+        case .quitApp(let bundle): try quit(bundle)
+        case .openURL(let url): try wait { NSWorkspace.shared.open(url, configuration: .init(), completionHandler: $0) }
+        }
+        return .done
+    }
+
+    // MARK: The front app
+
+    private var frontApp: NSRunningApplication? {
+        let front = NSWorkspace.shared.frontmostApplication
+        return front?.bundleIdentifier == Self.ownBundle ? lastFront.flatMap { $0.isTerminated ? nil : $0 } : front
+    }
+
+    private func cameToFront(_ app: NSRunningApplication) {
+        guard app.bundleIdentifier != Self.ownBundle else { return }
+        lastFront = app
+        askAhead(app)
+    }
+
+    private func askAhead(_ app: NSRunningApplication) {
+        guard labels.isOn, MacPermission.isOn else { return }
+        let pid = app.processIdentifier
+        if labels.isChromeBased(pid, bundle: app.bundleURL) {
+            if let shown = AX.look(AXUIElementCreateApplication(pid)), shown.walk.web > 0 { return }
+            if labels.ask(pid) { return askedForLabels[pid] = Date() }
+        }
+        // An app that is still starting doesn't answer yet.
+        guard Date().timeIntervalSince(app.launchDate ?? .distantPast) < 15 else { return }
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            if let self, self.lastFront == app, !app.isTerminated { self.askAhead(app) }
+        }
+    }
+
+    /// Keys go to whatever is in front, so Ippoko's own window hands the front back first.
+    private func bringForward() throws {
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.ownBundle else { return }
+        guard let app = frontApp else { throw MacFailure(error: .noWindow) }
+        DispatchQueue.main.async {
+            NSApp.yieldActivation(to: app)
+            app.activate()
+        }
+        guard Self.poll(for: 1, until: { NSWorkspace.shared.frontmostApplication == app }) else {
+            throw MacFailure(error: .failed, detail: "Ippoko's own window stayed in front")
+        }
+    }
+
+    /// Checks every 50 ms; false when `seconds` passed first.
+    private static func poll(for seconds: TimeInterval, until done: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while !done() {
+            if Date() > end { return false }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return true
+    }
+
+    // MARK: Reading
+
+    private func readScreen() throws -> MacScreen {
+        guard let app = frontApp, let (window, walk) = look(app) else { throw MacFailure(error: .noWindow) }
+        lastSnapshot += 1
+        snapshots = snapshots.suffix(3) + [(lastSnapshot, walk.controls)]
+        NSLog("[IppokoMac] %@: %d elements, %d controls, %d texts%@", app.localizedName ?? "?", walk.read, walk.controls.count, walk.texts.count,
+              walk.cut ? ", cut short" : "")
+        return MacScreen(snapshot: lastSnapshot, app: app.localizedName ?? "", bundle: app.bundleIdentifier ?? "", window: window.title.oneLine(160),
+                         labelled: walk.labelled, controls: walk.controls.map { ($0.kind, $0.name, Box($0.box)) }, texts: walk.texts)
+    }
+
+    /// Reads the window. A Chrome-based app takes up to about 2 s to build its labels after being asked, and then they
+    /// come in parts, so they are read until two looks in a row agree.
+    private func look(_ app: NSRunningApplication) -> (ElementInfo<AXUIElement>, ScreenWalk<AXUIElement>)? {
+        let pid = app.processIdentifier, element = AXUIElementCreateApplication(pid)
+        guard var shown = AX.look(element) else { return nil }
+        guard labels.isChromeBased(pid, bundle: app.bundleURL) else { return shown }
+        // A window without web content, such as an Open dialog, would otherwise cost the full wait on every read.
+        if shown.walk.web == 0, Date().timeIntervalSince(askedForLabels[pid] ?? .distantPast) > 30, labels.ask(pid) { askedForLabels[pid] = Date() }
+        let end = (askedForLabels[pid] ?? .distantPast).addingTimeInterval(3)
+        var before = -1
+        while Date() < end, shown.walk.web == 0 || shown.walk.web != before {
+            before = shown.walk.web
+            Thread.sleep(forTimeInterval: 0.1)
+            shown = AX.look(element) ?? shown
+        }
+        return shown
+    }
+
+    // MARK: Acting
+
+    private func click(_ snapshot: Int, _ control: Int, _ kind: ClickKind) throws {
+        guard let shot = snapshots.first(where: { $0.id == snapshot }), shot.controls.indices.contains(control) else {
+            throw MacFailure(error: .changed, detail: "that screen is no longer remembered")
+        }
+        let was = shot.controls[control]
+        var walk = AX.walk()
+        guard let now = walk.again(was) else { throw MacFailure(error: .changed, detail: "the control is gone or is something else now") }
+        let everywhere = AXUIElementCreateSystemWide()
+        let point = ClickPoint.choose(now.box, target: now.element, at: { point in
+            var hit: AXUIElement?
+            AXUIElementCopyElementAtPosition(everywhere, Float(point.x), Float(point.y), &hit)
+            return hit
+        }, parent: { AX.element($0, kAXParentAttribute) }, isControl: { element in
+            let info = AX.info(element)
+            return ControlKind(role: info.role, subrole: info.subrole, web: now.place.web) != nil && !info.isText(row: now.kind == .row, focused: false)
+        })
+        if let point { return Input.click(point, kind) }
+        var actions: CFArray?
+        AXUIElementCopyActionNames(now.element, &actions)
+        // Pressing a field doesn't put the cursor in it.
+        guard kind == .click, now.kind != .field, (actions as? [String])?.contains(kAXPressAction) == true else { throw MacFailure(error: .covered) }
+        let error = AXUIElementPerformAction(now.element, kAXPressAction as CFString)
+        // A button that opens a menu answers only after the menu closes, so no answer in time is not a failure.
+        guard error == .success || error == .cannotComplete else { throw MacFailure(error: .failed, detail: "press error \(error.rawValue)") }
+    }
+
+    private func scroll(_ direction: ScrollDirection) throws {
+        try bringForward()
+        guard let app = frontApp, let (window, walk) = AX.look(AXUIElementCreateApplication(app.processIdentifier)) else {
+            throw MacFailure(error: .noWindow)
+        }
+        let area = walk.scrollAreas.max { $0.width * $0.height < $1.width * $1.height } ?? window.box
+        Input.scroll(over: CGPoint(x: area.midX, y: area.midY), direction.steps(height: area.height))
+    }
+
+    private func type(_ text: String) throws {
+        try bringForward()
+        guard let app = frontApp else { throw MacFailure(error: .noField) }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        // Right after a click the app can take a moment to move the cursor. Loose letters are shortcuts in many apps.
+        guard Self.poll(for: 0.6, until: { AX.element(element, kAXFocusedUIElementAttribute).map(AX.isEditableField) ?? false }) else {
+            throw MacFailure(error: .noField)
+        }
+        Input.type(text)
+    }
+
+    // MARK: Apps
+
+    private static func listed(_ app: NSRunningApplication) -> MacApp? {
+        guard let name = app.localizedName, let bundle = app.bundleIdentifier, bundle != ownBundle else { return nil }
+        return MacApp(name: name, bundle: bundle)
+    }
+
+    private func open(_ bundle: String) throws {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { throw MacFailure(error: .notFound, detail: "no such app") }
+        try wait { NSWorkspace.shared.openApplication(at: url, configuration: .init(), completionHandler: $0) }
+        _ = Self.poll(for: 1.5) { NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundle }  // keys may come next
+    }
+
+    /// An app that takes longer than this to start is on its way, which is all that was asked.
+    private func wait(_ start: (@escaping (NSRunningApplication?, Error?) -> Void) -> Void) throws {
+        let done = DispatchSemaphore(value: 0)
+        var failure: NSError?
+        start {
+            failure = $1 as NSError?
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 8) == .success, let failure else { return }
+        throw MacFailure(error: .failed, detail: "\(failure.domain) \(failure.code)")  // its text can hold the address
+    }
+
+    static func canQuit(_ bundle: String) -> Bool { ![ownBundle, "com.apple.finder"].contains(bundle) }
+
+    private func quit(_ bundle: String) throws {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+        guard Self.canQuit(bundle), !running.isEmpty else { throw MacFailure(error: .notFound, detail: "no such app to quit") }
+        running.forEach { $0.terminate() }
+        guard Self.poll(for: 2, until: { running.allSatisfy(\.isTerminated) }) else { throw MacFailure(error: .stillOpen) }
+    }
+}
+
+extension MacControl {
+    /// `--mac-request REQUESTS.json REPLIES.json`: carries out a list of requests for real, without the bridge, orb,
+    /// audio or brain, and writes all replies. Snapshots count from 1. `{"op": "wait", "seconds": 1.5}` pauses.
+    static func run(requests: String, replies: String) -> Never {
+        guard let data = FileManager.default.contents(atPath: requests),
+              let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            print("\(requests) is not a JSON list of requests")
+            exit(2)
+        }
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let control = MacControl(lastSnapshot: 0)
+        control.start()
+        control.setComputerUse(true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var answers: [[String: Any]] = []
+            for request in list {
+                if request["op"] as? String == "wait" {
+                    Thread.sleep(forTimeInterval: request["seconds"] as? Double ?? 1)
+                } else {
+                    answers.append(control.queue.sync { control.answer(request) })
+                }
+            }
+            control.stop()
+            let out = try? JSONSerialization.data(withJSONObject: answers, options: [.prettyPrinted, .sortedKeys])
+            let written = FileManager.default.createFile(atPath: replies, contents: out, attributes: [.posixPermissions: 0o600])  // holds labels
+            exit(out != nil && written ? 0 : 1)
+        }
+        NSApplication.shared.run()  // the front app is only kept current while the main thread runs
+        exit(0)
+    }
+}

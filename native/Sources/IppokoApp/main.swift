@@ -63,6 +63,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     private var activityWindow: ActivityWindowController!
     private var whatsNewWindow: WhatsNewWindowController!
     private(set) var bridge: BridgeServer!
+    private let macControl = MacControl()
     private var hotkeys: HotkeyManager?
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
@@ -181,6 +182,9 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                 self.appState.forgetBackendWork()
             }
         }
+        macControl.start()
+        // The first value is only the default; the next one is what the user chose.
+        s.$computerUse.dropFirst().map(\.enabled).removeDuplicates().sink { [macControl] in macControl.setComputerUse($0) }.store(in: &cancellables)
         bridge.onControlMessage = { [weak self] data in self?.handleBackendMessage(data) }
         bridge.onBackendExited = { UpdateWatchdog.backendExited() }
 
@@ -274,6 +278,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     /// Quit cleanup. A relaunch that is underway hands the mic straight over: flipping the system default input back and
     /// forth within a second upsets Core Audio. Quitting during the rebuild before it still restores the input.
     func cleanupForExit() {
+        macControl.stop()
         hotkeys?.stop()
         audioEngine?.stopSync()
         bridge?.stop()
@@ -614,6 +619,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                 self?.appState.avatarSpeech.send(.stopped)
                 self?.appState.updateTranscript(at: now) { $0.stopAll(at: now) }
             }
+        case "mac_request": macControl.handle(data) { [weak self] in self?.bridge.sendControl($0) }
         default:
             DispatchQueue.main.async { [weak self] in self?.apply(msg) }
         }
@@ -1102,6 +1108,9 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-ui"), idx + 1 < Comm
 }
 if let idx = CommandLine.arguments.firstIndex(of: "--render-avatar"), idx + 1 < CommandLine.arguments.count {
     AvatarRenderCheck.run(to: CommandLine.arguments[idx + 1])
+}
+if let idx = CommandLine.arguments.firstIndex(of: "--mac-request"), idx + 2 < CommandLine.arguments.count {
+    MacControl.run(requests: CommandLine.arguments[idx + 1], replies: CommandLine.arguments[idx + 2])
 }
 let delegate = IppokoAppDelegate()
 NSApplication.shared.delegate = delegate
