@@ -75,6 +75,88 @@ struct SpeechModelOption: Identifiable, Equatable, Decodable {
     }
 }
 
+/// One training depth for the fast wake word, as the backend's `wake_model.tiers` lists it.
+struct WakeTrainTierOption: Identifiable, Equatable, Decodable {
+    let id: String, label: String, summary: String
+    let downloadMb: Int
+    let cached: Bool
+    let estMinutes: String
+
+    var downloadLabel: String {
+        cached ? "Already downloaded" : downloadMb >= 1000 ? String(format: "~%.1f GB download", Double(downloadMb) / 1000) : "~\(downloadMb) MB download"
+    }
+
+    /// Mirrors `WAKE_TRAIN_TIERS` in wake_train.py, for a backend that hasn't sent its tiers yet.
+    static let defaults = [
+        WakeTrainTierOption(id: "basic", label: "Basic", summary: "Trained against ~11 hrs of real speech & music; fast to try",
+                            downloadMb: 185, cached: false, estMinutes: "2–3 min"),
+        WakeTrainTierOption(id: "full", label: "Full", summary: "Trained against 2,000 hrs of background audio; fewest false wakes around TV & chatter",
+                            downloadMb: 17465, cached: false, estMinutes: "6–12 min + download"),
+    ]
+}
+
+/// A running fast wake word training; `progress` is 0...1 within `stage`.
+struct WakeTrainingProgress: Equatable, Decodable {
+    let tier: String, name: String, stage: String, detail: String
+    let progress: Double
+
+    var stageTitle: String { stage.prefix(1).uppercased() + stage.dropFirst() }
+}
+
+/// The backend's `wake_model`: which "Hey <name>" detector is in use, and any training in progress.
+struct WakeModelStatus: Equatable, Decodable {
+    enum Kind: String, Decodable {
+        case custom, builtin, none
+
+        init(from decoder: Decoder) throws {
+            self = Kind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .none  // a newer backend's status
+        }
+    }
+
+    let name: String
+    let status: Kind
+    let tier: String
+    let trainedAt: String
+    let holdoutFpPerHr: Double?
+    let sizeKb: Int
+    let tiers: [WakeTrainTierOption]
+    let training: WakeTrainingProgress?
+    /// Cached training features on disk (`models/wake/features/`); deleting them keeps the trained model.
+    let trainingDataBytes: Int64
+
+    private enum CodingKeys: String, CodingKey { case name, status, tier, trainedAt, holdoutFpPerHr, sizeKb, tiers, training, trainingDataBytes }
+
+    init(name: String, status: Kind, tier: String, trainedAt: String, holdoutFpPerHr: Double?, sizeKb: Int, tiers: [WakeTrainTierOption],
+         training: WakeTrainingProgress?, trainingDataBytes: Int64 = 0) {
+        (self.name, self.status, self.tier, self.trainedAt, self.holdoutFpPerHr) = (name, status, tier, trainedAt, holdoutFpPerHr)
+        (self.sizeKb, self.tiers, self.training, self.trainingDataBytes) = (sizeKb, tiers, training, trainingDataBytes)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        status = try c.decode(Kind.self, forKey: .status)
+        tier = try c.decode(String.self, forKey: .tier)
+        trainedAt = try c.decode(String.self, forKey: .trainedAt)
+        holdoutFpPerHr = try c.decodeIfPresent(Double.self, forKey: .holdoutFpPerHr)
+        sizeKb = try c.decode(Int.self, forKey: .sizeKb)
+        tiers = try c.decode([WakeTrainTierOption].self, forKey: .tiers)
+        training = try c.decodeIfPresent(WakeTrainingProgress.self, forKey: .training)
+        trainingDataBytes = try c.decodeIfPresent(Int64.self, forKey: .trainingDataBytes) ?? 0  // a backend from before data deletion
+    }
+
+    var trainingDataLabel: String { LocalModelOption.formatBytes(trainingDataBytes) }
+
+    var tierLabel: String { tiers.first { $0.id == tier }?.label ?? tier.capitalized }
+
+    /// "Basic · 402 KB · <1 ms CPU · 0.93 false wakes/hr"
+    var customDetail: String {
+        var parts = [tierLabel, "\(sizeKb) KB", "<1 ms CPU"].filter { !$0.isEmpty }
+        if let holdoutFpPerHr { parts.append(String(format: "%.2f false wakes/hr", holdoutFpPerHr)) }
+        return parts.joined(separator: " · ")
+    }
+}
+
 struct DownloadedModelPrompt: Identifiable, Equatable {
     let kind: String, id: String, label: String
 }
@@ -156,6 +238,8 @@ final class AppState: ObservableObject {
     @Published var speechModels: [SpeechModelOption] = []
     @Published var speechModelId = ""
     @Published var speechDownloadingIds: Set<String> = []
+    /// nil from a backend without fast wake word training.
+    @Published var wakeModel: WakeModelStatus?
     @Published var pendingModelSwitch: DownloadedModelPrompt?
     @Published var deletingLocalModelIds: Set<String> = []
     @Published var micOptions: [AudioDeviceInfo] = []

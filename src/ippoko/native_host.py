@@ -50,6 +50,7 @@ from ippoko.tts import VOICE_PRESETS, extract_emojis
 from ippoko.updater import UpdateError, Updater
 from ippoko.voice_settings import MODES, focus_label, next_in, set_voice_preset
 from ippoko.wake_schedule import clear_wake_once, set_wake_enabled, set_wake_time, wake_summary
+from ippoko.wake_train import WAKE_TRAIN_TIERS, wake_model_status
 
 log = logging.getLogger("ippoko.native")
 
@@ -99,6 +100,10 @@ class NativeHost:
                                "auto_update": cfg.updates.enabled,
                                "work_hours": {"enabled": bool(cfg.nudges.enabled and cfg.checkin.enabled),
                                               "start": cfg.nudges.work_start, "end": cfg.nudges.work_end}}
+        try:
+            out["wake_model"] = d.wake_model_info() if d is not None else wake_model_status(cfg.models_dir, cfg.assistant.name)
+        except Exception as exc:
+            log.debug("Wake model status failed: %s", exc)
         if d is None:
             return out
         out.update(listening=d.listening_enabled, muted=d.muted, pomodoro=d.pomodoro.snapshot().to_dict())
@@ -352,6 +357,11 @@ class NativeHost:
         self.bridge.send({"type": "releases", "current": self.updater.status.current, "items": items, "error": error,
                           "failed": self.updater.home.failed()})
 
+    def _train_wake_model(self, d: IppokoDaemon, msg: dict[str, Any]) -> None:
+        tier = str(msg.get("tier", "basic"))
+        if not d.start_wake_training(tier if tier in WAKE_TRAIN_TIERS else "basic"):
+            log.info("Fast wake word training is already running")
+
     _HANDLERS: dict[str, Callable[[NativeHost, IppokoDaemon, dict[str, Any]], None]] = {
         "trace_history": lambda h, d, m: h.trace.send_history(lambda events: h.bridge.send({"type": "trace_history", "events": events})),
         "talk_now": lambda h, d, m: d.trigger_manual_listen(str(m.get("from") or "the app")),
@@ -380,6 +390,10 @@ class NativeHost:
         "set_personality": _set_personality,
         "set_custom_persona": _set_custom_persona,
         "set_wake_time": _set_wake_time,
+        "train_wake_model": _train_wake_model,
+        "cancel_wake_training": lambda h, d, m: d.cancel_wake_training(),
+        "delete_wake_model": lambda h, d, m: _bg(d.delete_wake_model),
+        "delete_wake_training_data": lambda h, d, m: _bg(d.delete_wake_training_data),
         "set_wake_enabled": lambda h, d, m: set_wake_enabled(h.config, bool(m.get("enabled", True))),
         "clear_wake_once": lambda h, d, m: clear_wake_once(d.memory),
         "confirm_awake": lambda h, d, m: d.confirm_awake(),

@@ -541,6 +541,12 @@ def speakable(text: str) -> str:
     return _LOST_REPLY if not text or text.startswith("{") else text
 
 
+# A fence line with its language tag ("```json", "``` json-ld"), or a fence mark inside a line
+_FENCE = re.compile(r"^[ \t]*```[ \t]*[\w+.-]*[ \t]*$|```", re.MULTILINE)
+# A line that opens more JSON, with the bare language label some models write above it
+_JSON_START = re.compile(r"^[ \t]*(?:json[ \t]*\n[ \t]*)?[\[{]", re.MULTILINE | re.IGNORECASE)
+
+
 def dropped_prose(raw: str, out: dict[str, Any]) -> str:
     """
     Words a model wrote outside `speak`: under a key it made up ("scenario", "story"), or after the JSON closed. Roleplay
@@ -549,8 +555,9 @@ def dropped_prose(raw: str, out: dict[str, Any]) -> str:
     extra = [v.strip() for k, v in out.items() if k not in _REPLY_KEYS and isinstance(v, str) and len(v.split()) > 5]
     text = _before_control_tokens(raw)
     if (obj := _extract_balanced_object(text)) is not None:
-        tail = re.sub(r"^```\s*|\s*```$", "", text[text.find(obj) + len(obj) :].strip()).strip()
-        if len(tail.split()) > 5 and not tail.startswith("{"):
+        tail = _FENCE.sub("", text[text.find(obj) + len(obj) :])
+        tail = _JSON_START.split(tail, 1)[0].strip()
+        if len(tail.split()) > 5:
             extra.append(tail)
     return "\n\n".join(extra)
 

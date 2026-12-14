@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import Progress
+from rich.prompt import Confirm
 from rich.table import Table
 
 from ippoko import CODE_ROOT
@@ -30,6 +32,14 @@ from ippoko.t3_client import PERSONALITY_PROMPTS, T3CodeClient
 from ippoko.tts import VOICE_PRESETS, SpeechSynthesizer, resolve_voice_settings
 from ippoko.updater import APP_HOME_ENV, CURRENT, Phase, UpdateError, Updater, UpdateStatus, app_home
 from ippoko.voice_settings import MODES, apply_setting, parse_settings, switch_model
+from ippoko.wake_train import (
+    WAKE_TRAIN_TIERS,
+    TrainingCancelled,
+    delete_training_data,
+    delete_wake_model,
+    train_wake_model,
+    wake_model_status,
+)
 from ippoko.watcher import ThreadWatcher
 
 console = Console()
@@ -444,6 +454,48 @@ def _cmd_update(config: IppokoConfig, args: argparse.Namespace) -> int | None:
     return 1 if updater.status.phase in (Phase.FAILED, Phase.UNSUPPORTED) else 0
 
 
+def _cmd_train_wake(config: IppokoConfig, args: argparse.Namespace) -> int | None:
+    name = (args.name or config.assistant.name).strip() or "Dopa"
+    if args.delete_data:
+        freed = delete_training_data(config.models_dir)
+        size = f"{freed / 1e9:.1f} GB" if freed >= 1e9 else f"{freed / 1e6:.0f} MB"
+        console.print(f"[green]Freed {size} of cached wake word training data. Trained wake words keep working.[/green]" if freed
+                      else "[yellow]No cached wake word training data.[/yellow]")
+        return 0
+    if args.delete:
+        removed = delete_wake_model(config.models_dir, name)
+        console.print(f"[green]Deleted the fast wake word for “Hey {name}”.[/green]" if removed else f"[yellow]No trained wake word for “Hey {name}”.[/yellow]")
+        return 0
+    spec = WAKE_TRAIN_TIERS[args.tier]
+    status = wake_model_status(config.models_dir, name)
+    cached = next(t["cached"] for t in status["tiers"] if t["id"] == spec.id)
+    download = "already downloaded" if cached else f"{spec.download_mb:,} MB download"
+    _panel(_kv(
+        ("Wake word", f"Hey {name} / Okay {name}"),
+        ("Why", "Wakes on-device without running Whisper, so Transcribe 2 and always-on mode get a fast wake word"),
+        ("Tier", f"{spec.label}: {spec.summary}"),
+        ("Negatives", download),
+        ("Time", spec.est_minutes),
+        ("Replaces", "your current trained model" if status["status"] == "custom" else "nothing (first trained model)"),
+    ), "Train a Fast Wake Word", "cyan")
+    if not args.yes and not Confirm.ask("Start training?", default=True):
+        return 1
+    with Progress(console=console) as bar:
+        task = bar.add_task("Starting...", total=1.0)
+        try:
+            meta = train_wake_model(config.models_dir, name, args.tier,
+                                    on_progress=lambda stage, detail, frac: bar.update(task, description=detail, completed=frac))
+        except (TrainingCancelled, KeyboardInterrupt):
+            console.print("[yellow]Training cancelled; nothing was written.[/yellow]")
+            return 1
+        except RuntimeError as exc:
+            console.print(f"[red]{exc}[/red]")
+            return 1
+    console.print(f"[green]Trained “Hey {name}” ({meta.holdout_fp_per_hr:.2f} false wakes/hr on held-out audio, "
+                  f"{meta.onnx_bytes // 1024} KB). A running Ippoko picks it up the next time it starts.[/green]")
+    return 0
+
+
 def _cmd_devices(config: IppokoConfig, _args: argparse.Namespace) -> int | None:
     selected = select_input_device(config.audio.input_device)[0]
     _table("macOS Input Devices (Microphones)", [("Idx", {"style": "cyan"}), "Name", "Rate", "Type"],
@@ -649,6 +701,12 @@ COMMANDS: list[tuple[str, Callable[[IppokoConfig, argparse.Namespace], int | Non
     ("stats", _cmd_stats, "Show local / low / high token routing efficiency", []),
     ("say", _cmd_say, "Test local TTS voice", [_a("text", nargs="+")]),
     ("model", _cmd_model, "List AI models or switch (e.g. `ippoko model sonnet`)", [_a("name", nargs="*")]),
+    ("train-wake", _cmd_train_wake, "Train a fast on-device wake word for your assistant's name", [
+        _a("--tier", choices=list(WAKE_TRAIN_TIERS), default="basic", help="basic: ~185 MB background audio; full: ~17.5 GB, fewest false wakes"),
+        _a("--name", default=None, help="Assistant name to train (default: the configured name)"),
+        _a("--delete", **_FLAG, help="Delete the trained wake word for that name"),
+        _a("--delete-data", **_FLAG, help="Delete cached wake-word training data to free disk space"),
+        _a("-y", "--yes", **_FLAG, help="Skip the confirmation prompt")]),
     ("devices", _cmd_devices, "List macOS microphones and speakers", []),
     ("status", _cmd_status, "Show assistant status, mode, voice, and active threads", []),
     ("awake", _cmd_awake, "Confirm you are awake today (stops morning pestering)", [_a("--reset", **_FLAG)]),

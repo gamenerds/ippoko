@@ -13,6 +13,9 @@ struct SettingsView: View, AppControls {
     @State private var modelToDelete: LocalModelOption?
     @State private var confirmingDelete = false
     @State private var lowRamPrompt: LowRamSwitchPrompt?
+    @State private var showingWakeTrain = false
+    @State private var confirmingWakeRemove = false
+    @State private var confirmingWakeDataDelete = false
 
     private static let personaLimit = 600
 
@@ -54,6 +57,7 @@ struct SettingsView: View, AppControls {
                     TextField("Name", text: $nameDraft).textFieldStyle(.roundedBorder).onSubmit(applyName)
                     Button("Apply", action: applyName).disabled(trimmedDraft.isEmpty || trimmedDraft == name)
                 }
+                fastWakeWordRow
                 HStack {
                     voicePicker("Voice")
                     Button { app.send("preview_voice") } label: { Label("Preview", systemImage: "play.fill") }.disabled(!state.backendConnected)
@@ -161,6 +165,69 @@ struct SettingsView: View, AppControls {
             Button("Cancel", role: .cancel) {}
         } message: { prompt in
             Text("Switching to \(prompt.model.label) needs ~\(prompt.additionalGb) GB more RAM, and only ~\(String(format: "%.1f", prompt.availableGb)) GB is available right now. Close other apps first, or switch anyway (your Mac may slow down or fail to load the model).")
+        }
+        .alert("Remove the fast wake word for “Hey \(state.wakeModel?.name ?? name)”?", isPresented: $confirmingWakeRemove) {
+            Button("Remove", role: .destructive) { app.deleteWakeModel() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("\(name) goes back to the speech model for wake detection. Training again takes a few minutes.")
+        }
+        .alert("Delete wake word training data?", isPresented: $confirmingWakeDataDelete) {
+            Button("Delete Training Data", role: .destructive) { app.deleteWakeTrainingData() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let size = state.wakeModel?.trainingDataLabel ?? ""
+            Text(state.wakeModel?.status == .custom
+                 ? "Frees \(size) of cached training audio. Your trained fast wake word keeps working — you'll only re-download it if you train again."
+                 : "Frees \(size) of cached training audio. Training a fast wake word later downloads it again.")
+        }
+        .sheet(isPresented: $showingWakeTrain) {
+            WakeTrainSheet(name: state.wakeModel?.name ?? name, tiers: state.wakeModel?.tiers ?? WakeTrainTierOption.defaults,
+                           initialTier: state.wakeModel?.tier.nonEmpty ?? "basic") { app.trainWakeModel(tier: $0) }
+        }
+    }
+
+    private var fastWakeWordRow: some View {
+        let wake = state.wakeModel, name = wake?.name ?? state.assistantName
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("Fast Wake Word")
+                if wake?.training == nil {
+                    if wake?.status == .custom { badge("Active", .green) }
+                    if wake?.status == .builtin { badge("Built-in", .blue) }
+                }
+                Spacer()
+                if let training = wake?.training {
+                    Button("Cancel") { app.cancelWakeTraining() }.controlSize(.small).disabled(!state.backendConnected)
+                        .accessibilityLabel("Cancel \(training.stage) for “Hey \(training.name)”")
+                } else if wake?.status == .custom {
+                    Button("Retrain…") { showingWakeTrain = true }.controlSize(.small).disabled(!state.backendConnected)
+                    Button("Remove") { confirmingWakeRemove = true }.controlSize(.small).disabled(!state.backendConnected)
+                } else {
+                    Button(wake?.status == .builtin ? "Train Custom…" : "Train Fast Wake Word…") { showingWakeTrain = true }
+                        .controlSize(.small).disabled(!state.backendConnected)
+                }
+            }
+            if let training = wake?.training {
+                HStack(spacing: 6) {
+                    Text("\(training.stageTitle) “Hey \(training.name)”").font(.caption.weight(.medium))
+                    Text(training.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                ProgressView(value: training.progress, total: 1.0).controlSize(.small)
+            } else {
+                Group {
+                    switch wake?.status {
+                    case .custom?: Text("Trained for “Hey \(name)” · \(wake?.customDetail ?? "")")
+                    case .builtin?: Text("Pretrained trigger for “Hey \(name)”")
+                    default: Text("Uses speech model for wake detection")
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                if let wake, wake.trainingDataBytes > 0 {
+                    Button("Delete Training Data (\(wake.trainingDataLabel))") { confirmingWakeDataDelete = true }
+                        .controlSize(.small).disabled(!state.backendConnected).padding(.top, 2)
+                }
+            }
         }
     }
 
@@ -311,6 +378,8 @@ struct SettingsView: View, AppControls {
             }
             .font(.caption).foregroundStyle(.secondary)
             ForEach(state.speechModels) { speechModelRow($0) }
+            Text("Whisper handles wake words best (including unusual names like Dopa). Transcribe 2 is much faster and cleaner in noise, but ignores wake hints — best for always-on mode, push-to-talk, common names, or with a trained fast wake word.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -383,6 +452,80 @@ struct SettingsView: View, AppControls {
     private func applyName() {
         let newName = trimmedDraft
         if !newName.isEmpty && newName != state.assistantName { update(\.assistantName, newName, "set_name", ["name": newName]) }
+    }
+}
+
+/// Confirms a fast wake word training run and picks its depth.
+struct WakeTrainSheet: View {
+    let name: String
+    let tiers: [WakeTrainTierOption]
+    let onStart: (String) -> Void
+    @State private var tier: String
+    @Environment(\.dismiss) private var dismiss
+
+    init(name: String, tiers: [WakeTrainTierOption], initialTier: String, onStart: @escaping (String) -> Void) {
+        (self.name, self.tiers, self.onStart) = (name, tiers, onStart)
+        _tier = State(initialValue: tiers.contains { $0.id == initialTier } ? initialTier : tiers.first?.id ?? "basic")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Fast Wake Word for “Hey \(name)”").font(.title3.weight(.semibold))
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Benefits").font(.callout.weight(.medium))
+                benefit("bolt.fill", "Instant <1 ms CPU wake trigger (0 GPU RAM, no silence pause)")
+                benefit("waveform", "Lets you use **Cohere Transcribe 2** even with unusual names like Dopa")
+                benefit("checkmark.shield", "Eliminates Whisper prompt-echo false wakes in standby")
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Training depth").font(.callout.weight(.medium))
+                ForEach(tiers) { tierCard($0) }
+            }
+            Text("Trains locally on this Mac using your voice models. Renaming later requires training again for the new name.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Start Training") {
+                    onStart(tier)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+
+    private func benefit(_ icon: String, _ text: LocalizedStringKey) -> some View {
+        Label { Text(text).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: icon).foregroundStyle(.tint).frame(width: 16) }
+            .font(.callout)
+    }
+
+    private func tierCard(_ t: WakeTrainTierOption) -> some View {
+        let selected = t.id == tier
+        return Button { tier = t.id } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(t.label).font(.callout.weight(.medium))
+                    Text(t.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 12) {
+                        Label(t.downloadLabel, systemImage: t.cached ? "checkmark.circle" : "arrow.down.circle")
+                        Label(t.estMinutes, systemImage: "clock")
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .contentShape(Rectangle())
+            .background(selected ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.12)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

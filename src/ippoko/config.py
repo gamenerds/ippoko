@@ -31,6 +31,7 @@ def _default_root() -> Path:
 
 
 DEFAULT_VOICE_PRESET = "playful"
+DEFAULT_SPEECH_MODEL = "mlx-community/whisper-small.en-mlx"
 
 _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
     "assistant": ("AssistantConfig", dict(name="Dopa", personality="blunt_friend", custom_persona="")),
@@ -67,7 +68,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
     )),
     "wake": ("WakeConfig", dict(oww_threshold=0.45, vad_threshold=0.45, detect_bare_ippoko=True, cooldown_seconds=1.8)),
     "stt": ("SttConfig", dict(
-        model="mlx-community/whisper-small.en-mlx",
+        model=DEFAULT_SPEECH_MODEL,
         initial_silence_timeout=12.0, stop_phrase="over and out",
     )),
     "tts": ("TtsConfig", dict(

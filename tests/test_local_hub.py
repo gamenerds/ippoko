@@ -575,6 +575,34 @@ def test_a_story_written_outside_speak_is_still_spoken(tmp_path: Path, raw: str)
     assert reply.startswith("Since you insist...") and "take your hands." in reply
 
 
+_SAID = "Got it. Job search documentation or portfolio building, solid work."
+_REPLY = json.dumps({"speak": _SAID, "listen_mode": "standby"})
+_SETTINGS = json.dumps({"listen_mode": "standby", "session_timeout_sec": 150, "checkin_phrase": "Another push?"}, indent=2)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"{_REPLY}\n```json\n{_SETTINGS}\n```",
+        f"```json\n{_REPLY}\n```\n\n```JSON\n{_SETTINGS}\n```",
+        f"```json\n{_REPLY}\n```\n\n```json\n{{\"speak\": \"Okay, stepping back now.\", \"listen_mode\": \"standby\"}}\n```",
+        f"{_REPLY}\n``` json\n{_SETTINGS}\n```",
+        f"{_REPLY}\n```json-ld\n{_SETTINGS}\n```",
+        f"{_REPLY}\n\njson\n{_SETTINGS}",
+        f'{_REPLY}\n```json\n[{{"file": "goals", "action": "add", "text": "Call Ana about the lease"}}]\n```',
+    ],
+)
+def test_json_after_the_reply_is_not_spoken(tmp_path: Path, raw: str) -> None:
+    hub, _ = _hub(tmp_path, [raw])
+    assert hub.send("I'm taking screenshots", now=NOW).reply == _SAID
+
+
+@pytest.mark.parametrize("fenced", ["```Once upon a time a dragon slept in the hills.```", "```markdown\nOnce upon a time a dragon slept in the hills.\n```"])
+def test_a_story_in_a_fence_after_the_reply_is_spoken_whole(tmp_path: Path, fenced: str) -> None:
+    hub, _ = _hub(tmp_path, [f"{_REPLY}\n{fenced}"])
+    assert hub.send("tell me a story", now=NOW).reply == f"{_SAID}\n\nOnce upon a time a dragon slept in the hills."
+
+
 def test_a_restart_keeps_the_conversation_and_its_rules(tmp_path: Path) -> None:
     hub, _ = _hub(tmp_path, ['{"speak":"Two of me, coming right up.","listen_mode":"conversation"}'])
     hub.send("tell me the scenario with two of you", now=NOW)

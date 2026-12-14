@@ -140,12 +140,18 @@ detect_bare_ippoko = true
 cooldown_seconds = 1.8
 
 [stt]
-# The speech-recognition model (MLX Whisper). Pick one (also switchable live from Settings → AI Model → Speech Model,
-# or set any Hugging Face MLX Whisper repo ID):
-#   "mlx-community/whisper-base.en-mlx"        Fastest, for older or 8 GB Macs (~150 MB RAM)
-#   "mlx-community/whisper-small.en-mlx"       Fast (~480 MB RAM)
-#   "mlx-community/whisper-medium.en-mlx-4bit" Accurate, about half the mistakes in noise (~520 MB RAM)
-#   "mlx-community/whisper-large-v3-turbo"     Most accurate (~1.6 GB RAM)
+# The speech-recognition model (MLX Whisper by default, or opt-in Cohere Transcribe 2 on mlx-audio). Pick one (also
+# switchable live from Settings → AI Model → Speech Model, or set any Hugging Face MLX Whisper or mlx-audio Cohere
+# Transcribe repo ID):
+#   "mlx-community/whisper-base.en-mlx"                Lightest; setup default on 8 GB Macs (~150 MB RAM)
+#   "mlx-community/whisper-small.en-mlx"               Fast; the default (~480 MB RAM)
+#   "mlx-community/whisper-medium.en-mlx-4bit"         Accurate, about half the mistakes in noise (~520 MB RAM)
+#   "mlx-community/whisper-large-v3-turbo"             Whisper multilingual, accurate (~1.6 GB RAM)
+# Opt-in Cohere Transcribe 2 models. They ignore the wake prompt, so they work best with always-on mode or an assistant
+# name they hear unprompted:
+#   "nativ-community/cohere-transcribe-2.0-nano-4bit"  Very fast, low RAM (~370 MB RAM)
+#   "nativ-community/cohere-transcribe-2.0-nano-8bit"  Very fast, accurate in noise (~570 MB RAM)
+#   "nativ-community/cohere-transcribe-2.0-4bit"       Highest accuracy in noise and accents (~1.6 GB RAM)
 model = "mlx-community/whisper-small.en-mlx"
 initial_silence_timeout = 12.0
 silence_timeout = 2.8

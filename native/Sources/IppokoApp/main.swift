@@ -22,6 +22,7 @@ private struct BackendMessage: Decodable {
     var localModels: [LocalModelOption]?
     var speechModels: [SpeechModelOption]?
     var speechDownloading: [String]?
+    var wakeModel: WakeModelStatus?
     var sizeBytes: Int64?, totalBytes: Int64?
     var state, detail, assistantName, mode, liveMode, liveLabel, voice, focus, music, model, localModel, speechModel: String?
     var kind, label: String?
@@ -431,6 +432,26 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         appState.flash("Downloading \(m.label)…", seconds: 3)
     }
 
+    func trainWakeModel(tier: String) {
+        send("train_wake_model", ["tier": tier])
+        appState.flash("Training fast wake word…", seconds: 3)
+    }
+
+    func cancelWakeTraining() {
+        send("cancel_wake_training")
+        appState.flash("Cancelling wake word training…")
+    }
+
+    func deleteWakeModel() {
+        send("delete_wake_model")
+        appState.flash("Removing fast wake word…")
+    }
+
+    func deleteWakeTrainingData() {
+        send("delete_wake_training_data")
+        appState.flash("Deleted wake training data")
+    }
+
     func switchToDownloadedModel(_ prompt: DownloadedModelPrompt) {
         appState.pendingModelSwitch = nil
         if prompt.kind == "local" {
@@ -689,6 +710,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             if let pomodoro = msg.pomodoro { s.pomodoro = pomodoro }
             if let speechModels = msg.speechModels { s.speechModels = speechModels }
             if let downloading = msg.speechDownloading { s.speechDownloadingIds = Set(downloading) }
+            if let wakeModel = msg.wakeModel { s.wakeModel = wakeModel }
             if let update = msg.update { s.update = update }
         case "releases":
             s.releases.items = msg.items ?? []
@@ -938,12 +960,19 @@ func renderUISnapshots(to dir: String) {
         $0.localModelId = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
         $0.totalRamBytes = 36 * 1_073_741_824
         $0.speechModels = [
-            SpeechModelOption(id: "mlx-community/whisper-base.en-mlx", label: "Whisper Base", note: "fastest, for older or 8 GB Macs", ramMb: 146, downloaded: false),
+            SpeechModelOption(id: "mlx-community/whisper-base.en-mlx", label: "Whisper Base", note: "lightest, default on 8 GB Macs", ramMb: 146, downloaded: false),
             SpeechModelOption(id: "mlx-community/whisper-small.en-mlx", label: "Whisper Small", note: "fast", ramMb: 484, downloaded: true),
             SpeechModelOption(id: "mlx-community/whisper-medium.en-mlx-4bit", label: "Whisper Medium", note: "accurate, half the mistakes in noise", ramMb: 515, downloaded: true),
-            SpeechModelOption(id: "mlx-community/whisper-large-v3-turbo", label: "Whisper Large Turbo", note: "most accurate", ramMb: 1618, downloaded: false),
+            SpeechModelOption(id: "mlx-community/whisper-large-v3-turbo", label: "Whisper Large Turbo", note: "Whisper multilingual, accurate", ramMb: 1618, downloaded: false),
+            SpeechModelOption(id: "nativ-community/cohere-transcribe-2.0-nano-4bit", label: "Transcribe 2 Nano 4-bit", note: "opt-in, very fast & low RAM", ramMb: 365, downloaded: false),
+            SpeechModelOption(id: "nativ-community/cohere-transcribe-2.0-nano-8bit", label: "Transcribe 2 Nano", note: "opt-in, very fast & accurate in noise", ramMb: 565, downloaded: true),
+            SpeechModelOption(id: "nativ-community/cohere-transcribe-2.0-4bit", label: "Transcribe 2 (2B)", note: "opt-in, highest accuracy in noise & accents", ramMb: 1624, downloaded: false),
         ]
         $0.speechModelId = "mlx-community/whisper-small.en-mlx"
+        $0.wakeModel = WakeModelStatus(name: "Dopa", status: .none, tier: "", trainedAt: "", holdoutFpPerHr: nil, sizeKb: 0,
+                                       tiers: WakeTrainTierOption.defaults,
+                                       training: WakeTrainingProgress(tier: "basic", name: "Dopa", stage: "synthesizing",
+                                                                      detail: "Synthesizing voices (212/480)", progress: 0.42))
         $0.micOptions = CoreAudioHelper.physicalInputs()
         $0.lastTranscript = "Make up a long reply, I want to see the tooltip scroll."
         $0.lastReply = "Oh! Testing out the UI elements? Cute. Let me give you something worth watching scroll by..."
@@ -992,7 +1021,13 @@ func renderUISnapshots(to dir: String) {
     let hk = app.hotkeySettings
     render("settings", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2800))
     render("menu", MenuBarView(state: main, hotkeys: hk, app: app))
+    render("wake_train_sheet", WakeTrainSheet(name: "Dopa", tiers: WakeTrainTierOption.defaults, initialTier: "basic", onStart: { _ in }))
     main.totalRamBytes = 24 * 1_073_741_824  // a smaller Mac: the 30B model can't be used, only deleted
+    let cachedTiers = WakeTrainTierOption.defaults.map {
+        WakeTrainTierOption(id: $0.id, label: $0.label, summary: $0.summary, downloadMb: $0.downloadMb, cached: true, estMinutes: $0.estMinutes)
+    }
+    main.wakeModel = WakeModelStatus(name: "Dopa", status: .custom, tier: "basic", trainedAt: "2026-12-07T13:45:00", holdoutFpPerHr: 0.93,
+                                     sizeKb: 402, tiers: cachedTiers, training: nil, trainingDataBytes: 17_465_000_000)
     render("settings_24gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2800))
     render("orb", FloatingOrbView(state: speaking(), onTap: {}))
     render("orb_tooltip", OrbTooltipView(state: speaking()))

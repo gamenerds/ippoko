@@ -9,7 +9,7 @@ import pytest
 from rich.console import Console
 
 from ippoko import CODE_ROOT
-from ippoko.config import IppokoConfig, ensure_config_file, load_config
+from ippoko.config import DEFAULT_SPEECH_MODEL, IppokoConfig, ensure_config_file, load_config
 from ippoko.models import LOCAL_CATALOG, UTILITY_MODEL
 from ippoko.ram import BYTES_PER_GIB, SystemMemory
 from ippoko.setup_wizard import run_setup
@@ -100,6 +100,7 @@ def test_setup_skips_already_cached_assets_and_accepts_custom_repo(tmp_path: Pat
         confirm_fn=lambda msg, **_kw: confirm_prompts.append(msg) or True,
         build_native=False,
         cache_dir=cache,
+        system_memory=SystemMemory(32 * BYTES_PER_GIB),  # keeps the cached default speech model on 7 GB CI runners
         download_kokoro_fn=lambda c: kokoro_calls.append(c.models_dir),
         download_smart_turn_fn=lambda c: smart_turn_calls.append(c.models_dir),
         download_hf_fn=hf_calls.append,
@@ -141,3 +142,33 @@ def test_setup_enter_keeps_a_custom_model(tmp_path: Path) -> None:
     assert load_config(tmp_path / "config.toml").local_llm.model == "someone/My-Chat-Model-4bit"
     row = next(line for line in buf.getvalue().splitlines() if "My Model" in line)
     assert "current" in row and "0.00 GB" not in row
+
+
+def _setup_speech(tmp_path: Path, mac_gb: int) -> tuple[str, list[str]]:
+    cfg = IppokoConfig(root_dir=tmp_path, config_file=tmp_path / "config.toml")
+    hf_calls: list[str] = []
+    rc = run_setup(
+        cfg, console=Console(file=StringIO(), force_terminal=False, width=160), model="4b", yes=True, build_native=False,
+        cache_dir=tmp_path / "hf-cache", system_memory=SystemMemory(mac_gb * BYTES_PER_GIB),
+        download_kokoro_fn=lambda _c: None, download_smart_turn_fn=lambda _c: None, download_hf_fn=hf_calls.append,
+    )
+    assert rc == 0
+    return load_config(tmp_path / "config.toml").stt.model, hf_calls
+
+
+@pytest.mark.parametrize(("mac_gb", "speech"), [
+    (8, "mlx-community/whisper-base.en-mlx"),
+    (16, DEFAULT_SPEECH_MODEL),
+    (32, DEFAULT_SPEECH_MODEL),
+])
+def test_fresh_setup_writes_and_downloads_the_speech_model_for_this_macs_ram(tmp_path: Path, mac_gb: int, speech: str) -> None:
+    written, hf_calls = _setup_speech(tmp_path, mac_gb)
+    assert written == speech
+    assert hf_calls == [speech, UTILITY_MODEL]
+
+
+def test_setup_keeps_the_speech_model_of_an_existing_config(tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text((CODE_ROOT / "config.example.toml").read_text(), encoding="utf-8")
+    written, hf_calls = _setup_speech(tmp_path, 8)
+    assert written == DEFAULT_SPEECH_MODEL
+    assert hf_calls == [DEFAULT_SPEECH_MODEL, UTILITY_MODEL]

@@ -15,13 +15,14 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from ippoko import CODE_ROOT
-from ippoko.config import IppokoConfig, ensure_config_file, update_toml_value
+from ippoko.config import DEFAULT_SPEECH_MODEL, IppokoConfig, ensure_config_file, update_toml_value
 from ippoko.local_llm import cached_mlx_snapshot
 from ippoko.models import (
     UTILITY_MODEL,
     LocalModelChoice,
     current_local_model,
     find_local_model,
+    is_speech_model_downloaded,
     local_catalog,
     repo_disk_size,
     resolve_local_model,
@@ -31,6 +32,7 @@ from ippoko.ram import (
     LocalModelFit,
     SystemMemory,
     assess_local_model_fit,
+    default_speech_model,
     effective_ram_gb,
     read_system_memory,
     speech_ram_mb_for,
@@ -40,7 +42,6 @@ from ippoko.smart_turn import SMART_TURN_EST_GB, download_smart_turn_model, smar
 from ippoko.tts import KOKORO_MODEL_URL, KOKORO_VOICES_URL
 
 KOKORO_EST_GB = 0.34
-WHISPER_EST_GB = 0.48
 UTILITY_EST_GB = 3.11
 
 
@@ -83,6 +84,13 @@ def _hf_cached_bytes(repo: str, cache_dir: Path | str | None = None) -> int:
     return repo_disk_size(repo, cache_dir=cache_dir)
 
 
+def _speech_cached_bytes(repo: str, cache_dir: Path | str | None = None) -> int:
+    """Whisper snapshots hold `weights.*`, not the `*.safetensors` that `cached_mlx_snapshot` looks for."""
+    if cache_dir is None and not is_speech_model_downloaded(repo):
+        return 0
+    return repo_disk_size(repo, cache_dir=cache_dir)
+
+
 def base_assets(config: IppokoConfig, *, cache_dir: Path | str | None = None) -> list[AssetStatus]:
     stt_repo = config.stt.model
     assets = [
@@ -99,7 +107,9 @@ def base_assets(config: IppokoConfig, *, cache_dir: Path | str | None = None) ->
             )
         )
     assets.extend([
-        AssetStatus(f"MLX Whisper STT ({stt_repo.split('/')[-1]})", "hf", stt_repo, WHISPER_EST_GB, _hf_cached_bytes(stt_repo, cache_dir)),
+        AssetStatus(
+            f"Speech STT ({stt_repo.split('/')[-1]})", "hf", stt_repo, speech_ram_mb_for(stt_repo) / 1000.0, _speech_cached_bytes(stt_repo, cache_dir)
+        ),
         AssetStatus("Qwen3-VL 4B (turn-gate, tools & vision)", "hf", UTILITY_MODEL, UTILITY_EST_GB, _hf_cached_bytes(UTILITY_MODEL, cache_dir)),
     ])
     return assets
@@ -231,6 +241,11 @@ def run_setup(
     out = console or Console()
     memory = system_memory or read_system_memory()
     cfg_path, created = ensure_config_file(config)
+    if created and config.stt.model == DEFAULT_SPEECH_MODEL:
+        recommended_stt = default_speech_model(memory)
+        if recommended_stt != config.stt.model:
+            config.stt.model = recommended_stt
+            update_toml_value(cfg_path, "stt", "model", recommended_stt)
     out.print(
         Panel(
             f"[bold]Config:[/bold] {cfg_path} ({'created from config.example.toml' if created else 'existing'})\n"

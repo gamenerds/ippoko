@@ -26,7 +26,7 @@ An always-on, natural-conversation macOS voice assistant and ADHD accountability
    uv run ippoko setup
    ```
 
-   `ippoko setup` creates `config.toml` from `config.example.toml`, checks which base models are already cached on your Mac (Kokoro TTS ~0.34 GB, Smart Turn v3 ~9 MB, MLX Whisper ~0.48 GB, Qwen3-VL 4B ~3.1 GB), lets you pick a conversational MLX model with total disk usage shown up front, downloads only what is missing, and optionally builds `native/Ippoko.app`.
+   `ippoko setup` creates `config.toml` from `config.example.toml`, checks which base models are already cached on your Mac (Kokoro TTS ~0.34 GB, Smart Turn v3 ~9 MB, MLX Whisper ~0.48 GB, Qwen3-VL 4B ~3.1 GB), lets you pick a conversational MLX model with total disk usage shown up front, downloads only what is missing, and optionally builds `native/Ippoko.app`. On a fresh `config.toml` on an 8 GB Mac it picks the lighter Whisper Base. Optional Cohere Transcribe 2 models (Nano 4-bit, Nano 8-bit, 2B) are more accurate in noise and with accents but ignore the wake prompt. Switch any time in Settings → AI Model → Speech Model.
 
 3. **Start Ippoko:**
 
@@ -68,7 +68,7 @@ Any compatible Hugging Face MLX repo ID can also be set directly in `config.toml
 
 - **Natural always-on conversation (`mode = "always_on"`):**
   - No wake word or stop phrase required (also supports `"session"` and `"wake_word"` modes via the menu bar or `uv run ippoko mode session`).
-  - **Smart Turn v3** (~9 MB int8 ONNX, ~12 ms on CPU) detects acoustic turn ends directly on raw 16 kHz audio — skipping Whisper and the LLM on mid-thought pauses and sending confident quiet in-session replies immediately, while **Qwen3-VL 4B** handles ambient chatter, music lyrics, noisy rooms, ambiguous pauses, and `BACKCHANNEL` clips (`"Right..."`, `"Go on."`) during long thoughts.
+  - **Smart Turn v3** (~9 MB int8 ONNX, ~12 ms on CPU) detects acoustic turn ends directly on raw 16 kHz audio — skipping speech recognition and the LLM on mid-thought pauses and sending confident quiet in-session replies immediately, while **Qwen3-VL 4B** handles ambient chatter, music lyrics, noisy rooms, ambiguous pauses, and `BACKCHANNEL` clips (`"Right..."`, `"Go on."`) during long thoughts.
 - **Model-directed listening control:**
   - Every Voice Hub reply returns structured `listen_mode` (`conversation`, `extended_think`, `confirm`, `standby`), `session_timeout_sec`, `pause_tolerance_sec`, and `checkin_phrase`.
   - Local-hub replies are spoken from their first finished sentence, while the model still writes the rest. Interrupting the speech also stops the model. Replies that start a build are spoken once they are complete.
@@ -76,7 +76,7 @@ Any compatible Hugging Face MLX repo ID can also be set directly in `config.toml
 - **Music awareness (`src/ippoko/music.py`):**
   - Reads live macOS Now Playing from Spotify and Apple Music so song lyrics are ignored and Ippoko can drop an occasional 1-sentence comment on a new track.
 - **Renameable + expressive voices (`src/ippoko/tts.py`):**
-  - Ships with **Dopa** as the default assistant and wake word (chosen for reliable Whisper wake detection), and can be renamed to anything (`uv run ippoko rename Nova --personality cozy_pal --voice cozy`).
+  - Ships with **Dopa** as the default assistant and wake word (chosen for reliable wake detection), and can be renamed to anything (`uv run ippoko rename Nova --personality cozy_pal --voice cozy`).
   - Built-in Kokoro voice presets and blends (`ippoko`, `anime`, `anime_warm`, `anime_soft`, `cozy`, `playful`, `bro`). `playful` is the default.
 - **3-tier routing & optional T3 Code build workers:**
   - Tier 0 local fast-path (0 tokens), Tier 1 local Voice Hub (or optional low-reasoning cloud hub), Tier 2 async high-reasoning T3 Code build workers watched by `ThreadWatcher`.
@@ -96,6 +96,9 @@ uv run ippoko voice cozy --preview
 uv run ippoko mode always_on
 uv run ippoko mode session
 uv run ippoko mode wake_word
+
+# Train a fast on-device wake word for your assistant's name (basic ~185 MB, or --tier full)
+uv run ippoko train-wake
 
 # Dry-run the local turn-gate, Now Playing, router, threads, and stats
 uv run ippoko gate "The first thing is" --in-session
@@ -136,7 +139,20 @@ Ippoko enters **standby** only when you ask or imply it (`"go to standby"`, `"go
 
 - User-requested standby is **sticky** (`standby_sticky` in `state.json`): scheduled check-ins still speak and open a follow-up window, then return to standby until you say the wake word, use push-to-talk, or explicitly resume conversation (`"you can listen again"`).
 - Saying goodbye, good night, or stepping away ends the session without locking into standby, and pauses check-ins for `standby_quiet_minutes` (30 by default).
-- Wake candidates are verified with an unprompted second Whisper pass so prompt echo or ambient noise does not false-wake, and logged to `data/wake_log.jsonl` (last 300 entries, git-ignored).
+- Wake candidates are judged on an unprompted transcript so prompt echo or ambient noise does not false-wake. With a Whisper speech model, near matches get a second, name-prompted pass. Candidates are logged to `data/wake_log.jsonl` (last 300 entries, git-ignored).
+
+### Fast wake word
+
+Whisper handles wake words best, including unusual names like Dopa. Transcribe 2 is much faster and cleaner in noise, but ignores wake hints, so it suits always-on mode, push-to-talk, common names, or a trained fast wake word.
+
+A fast wake word is a small openWakeWord model trained on your Mac for "Hey <name>" and "Okay <name>", in any assistant name. It scores every 80 ms of audio without running speech recognition. Train it with `uv run ippoko train-wake` or **Settings → Assistant → Fast Wake Word**:
+
+| Tier | Download | Time | Background audio |
+|---|---|---|---|
+| Basic | ~185 MB | 2–3 min | ~11 hrs of real speech and music |
+| Full | ~17.5 GB | 6–12 min + download | 2,000 hrs (ACAV100M); fewest false wakes around TV and chatter |
+
+Kokoro and the built-in macOS voices speak the wake word and look-alike phrases. Real speech and music features from [openwakeword_features](https://huggingface.co/datasets/davidscripka/openwakeword_features) teach it what to ignore, cached in `models/wake/features/` so retraining skips the download. The model is written to `models/wake/hey_<name>.onnx` and is used ahead of any pretrained openWakeWord model. `uv run ippoko train-wake --delete` removes it. `uv run ippoko train-wake --delete-data`, or **Delete Training Data** in Settings, frees the cached features (~185 MB Basic, ~17.5 GB Full) and keeps the trained model working.
 
 ## Daytime accountability nudges
 

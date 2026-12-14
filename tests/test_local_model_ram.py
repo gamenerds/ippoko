@@ -13,7 +13,15 @@ from rich.console import Console
 from helpers import make_host, wait_for
 from ippoko.config import IppokoConfig, load_config
 from ippoko.models import UTILITY_MODEL, find_local_model
-from ippoko.ram import BYTES_PER_GIB, FitStatus, SystemMemory, assess_local_model_fit, speech_ram_mb_for, utility_model_ram_gb
+from ippoko.ram import (
+    BYTES_PER_GIB,
+    FitStatus,
+    SystemMemory,
+    assess_local_model_fit,
+    default_speech_model,
+    speech_ram_mb_for,
+    utility_model_ram_gb,
+)
 from ippoko.setup_wizard import run_setup
 
 QWEN4 = UTILITY_MODEL
@@ -62,6 +70,20 @@ def test_a_bigger_speech_model_needs_a_bigger_mac() -> None:
     assert fit(QWEN14, total_gb=24, speech=WHISPER_SMALL).status == FitStatus.OK
     blocked = fit(QWEN14, total_gb=24, speech=WHISPER_LARGE)
     assert blocked.status == FitStatus.BLOCKED_TOTAL_RAM and blocked.min_total_gb == 25
+
+
+@pytest.mark.parametrize(("mac_gb", "speech"), [
+    (8, "mlx-community/whisper-base.en-mlx"),
+    (16, WHISPER_SMALL),
+    (32, WHISPER_SMALL),
+    (0, WHISPER_SMALL),
+])
+def test_setup_picks_the_speech_model_this_mac_can_spare(mac_gb: int, speech: str) -> None:
+    assert default_speech_model(SystemMemory(gib(mac_gb))) == speech
+
+
+def test_unknown_ram_keeps_the_default_speech_model() -> None:
+    assert default_speech_model() == WHISPER_SMALL == IppokoConfig().stt.model
 
 
 def test_always_on_utility_model_size_is_not_hardcoded() -> None:

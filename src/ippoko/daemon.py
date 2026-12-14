@@ -76,6 +76,15 @@ from ippoko.updater import mark_good
 from ippoko.voice_settings import MODES, SettingCommand, apply_setting, parse_settings, switch_model
 from ippoko.wake import FRAME_SAMPLES, FRAME_SECONDS, PREROLL_FRAMES, SAMPLE_RATE, HybridWakeDetector, WakeLog, wake_prompt
 from ippoko.wake_schedule import wake_active
+from ippoko.wake_train import (
+    TrainingCancelled,
+    WakeTrainStage,
+    WakeTrainTier,
+    delete_training_data,
+    delete_wake_model,
+    train_wake_model,
+    wake_model_status,
+)
 from ippoko.watcher import ThreadWatcher, _is_sleep_hours
 
 log = logging.getLogger("ippoko.daemon")
@@ -160,7 +169,6 @@ class IppokoDaemon:
     _wake_alarm_session = False
     _wake_alarm_pending_seq: int | None = None
     _active_wake_cancel: threading.Event | None = None
-
     def __init__(
         self,
         config: IppokoConfig,
@@ -208,6 +216,9 @@ class IppokoDaemon:
         self._wake_alarm_session = False
         self._wake_alarm_pending_seq: int | None = None
         self._active_wake_cancel: threading.Event | None = None
+        self._wake_train_lock = threading.Lock()
+        self._wake_train_cancel: threading.Event | None = None
+        self._wake_train_state: dict[str, Any] | None = None
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
         self._turn_end_request: str | None = None
         self._proactive_queue: queue.Queue[tuple[str, bool, str | None]] = queue.Queue()
@@ -605,7 +616,88 @@ class IppokoDaemon:
             "followup_window": self._in_session,
             "ambient_rms": round(tracker.floor, 4) if tracker is not None else 0.0,
         })
-        return HybridWakeDetector(self.config.wake, self.whisper, assistant_name=name, wake_log=wake_log, noise_floor=tracker)
+        return HybridWakeDetector(self.config.wake, self.whisper, assistant_name=name, wake_log=wake_log, noise_floor=tracker,
+                                  models_dir=self.config.models_dir)
+
+    def wake_model_info(self) -> dict[str, Any]:
+        with self._wake_train_lock:
+            training = dict(self._wake_train_state) if self._wake_train_state else None
+        return wake_model_status(self.config.models_dir, self.assistant_name, active_training=training)
+
+    def start_wake_training(self, tier: WakeTrainTier = "basic", *, on_done: Callable[[bool], None] | None = None) -> bool:
+        """Trains "Hey <name>" in the background, then switches the wake detector to it; False when a run is already going.
+        `on_done` gets whether a model was written."""
+        name = self.assistant_name
+        with self._wake_train_lock:
+            if self._wake_train_state is not None:
+                return False
+            cancel = self._wake_train_cancel = threading.Event()
+            self._wake_train_state = {"tier": tier, "name": name, "stage": "downloading", "detail": "Starting...", "progress": 0.0}
+        self._notify_changed()
+        pushed: list[tuple[str, float]] = [("", -1.0)]
+
+        def progress(stage: WakeTrainStage, detail: str, fraction: float) -> None:
+            with self._wake_train_lock:
+                if self._wake_train_state is not None:
+                    self._wake_train_state.update(stage=stage, detail=detail, progress=round(fraction, 3))
+            last_stage, last_fraction = pushed[0]
+            if stage != last_stage or abs(fraction - last_fraction) >= 0.02:
+                pushed[0] = (stage, fraction)
+                self._notify_changed()
+
+        def run() -> None:
+            trained = False
+            try:
+                meta = train_wake_model(self.config.models_dir, name, tier, cancel=cancel, on_progress=progress)
+                trained = True
+                log.info("Trained fast wake word 'Hey %s' (%s, %.2f false wakes/hr on held-out audio)", name, tier, meta.holdout_fp_per_hr)
+                send_macos_notification(f"{name} — Fast Wake Word Ready",
+                                        f"“Hey {name}” now wakes me instantly ({meta.holdout_fp_per_hr:.1f} false wakes/hr in testing).")
+            except TrainingCancelled:
+                log.info("Fast wake word training for 'Hey %s' cancelled", name)
+            except Exception as exc:
+                log.error("Fast wake word training for 'Hey %s' failed: %s", name, exc)
+                send_macos_notification(f"{name} — Fast Wake Word Error", f"Training failed: {exc}")
+            finally:
+                if trained:
+                    self.wake = self._wake_detector(self.assistant_name)
+                with self._wake_train_lock:
+                    self._wake_train_state = self._wake_train_cancel = None
+                self._notify_changed()
+            if on_done is not None:
+                on_done(trained)
+
+        threading.Thread(target=run, name="wake-train", daemon=True).start()
+        return True
+
+    def cancel_wake_training(self) -> bool:
+        with self._wake_train_lock:
+            if self._wake_train_cancel is None or self._wake_train_cancel.is_set():
+                return False
+            self._wake_train_cancel.set()
+            if self._wake_train_state is not None:
+                self._wake_train_state["detail"] = "Cancelling..."
+        self._notify_changed()
+        return True
+
+    def delete_wake_model(self) -> bool:
+        removed = delete_wake_model(self.config.models_dir, self.assistant_name)
+        if removed:
+            log.info("Deleted the fast wake word for 'Hey %s'", self.assistant_name)
+            self.wake = self._wake_detector(self.assistant_name)
+        self._notify_changed()
+        return removed
+
+    def delete_wake_training_data(self) -> int:
+        """Frees the cached training features; refuses (0) while a run reads them. Holding the lock keeps a run from starting."""
+        with self._wake_train_lock:
+            if self._wake_train_state is not None:
+                return 0
+            freed = delete_training_data(self.config.models_dir)
+        if freed:
+            log.info("Deleted %.1f MB of cached wake word training data", freed / 1e6)
+        self._notify_changed()
+        return freed
 
     def confirm_awake(self) -> None:
         close_session = False
@@ -1728,7 +1820,7 @@ class IppokoDaemon:
             )
 
             transcript = self.whisper.transcribe(audio, initial_prompt=wake_prompt(name))
-            if not transcript and in_convo and pause_sec >= 1.6 and speech_sec >= 0.6:
+            if not transcript and in_convo and pause_sec >= 1.6 and speech_sec >= 0.6 and getattr(self.whisper, "supports_initial_prompt", True):
                 transcript = self.whisper.transcribe(audio)
             cached_transcript = transcript
             if ended := orb_request(transcript):

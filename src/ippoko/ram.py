@@ -8,6 +8,7 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 
+from ippoko.config import DEFAULT_SPEECH_MODEL
 from ippoko.models import SPEECH_CATALOG, UTILITY_MODEL, LocalModelChoice, find_local_model, known_download_size
 
 BYTES_PER_GIB = 1024**3
@@ -56,6 +57,13 @@ def speech_ram_mb_for(speech_model_id: str, *, disk_bytes: int = 0) -> int:
     if known := next((c.ram_mb for c in SPEECH_CATALOG if c.id == speech_model_id), 0):
         return known
     return round(disk_bytes / 1e6) if disk_bytes > 0 else DEFAULT_SPEECH_RAM_MB
+
+
+def default_speech_model(memory: SystemMemory | None = None) -> str:
+    """The speech model setup picks for this Mac: Whisper Base on 8 GB, Whisper Small otherwise."""
+    if memory is not None and memory.total_bytes > 0 and memory.total_gb <= 8.5:
+        return "mlx-community/whisper-base.en-mlx"
+    return DEFAULT_SPEECH_MODEL
 
 
 def effective_ram_gb(choice: LocalModelChoice, *, disk_bytes: int = 0) -> int:

@@ -15,13 +15,13 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
-import openwakeword
 from openwakeword.model import Model as OWWModel
 from openwakeword.vad import VAD as SileroVAD
 
 from ippoko.audio import AmbientNoiseFloor, f32_to_i16, rms
 from ippoko.config import WakeConfig
 from ippoko.stt import WhisperEngine, contains_wake_word, judge_wake, needs_prompted_wake_check
+from ippoko.wake_train import builtin_wake_model_path, custom_wake_model_path
 
 log = logging.getLogger("ippoko.wake")
 
@@ -63,17 +63,17 @@ class WakeLog:
 class HybridWakeDetector:
     def __init__(
         self, config: WakeConfig, whisper: WhisperEngine, *, assistant_name: str = "Dopa", wake_log: WakeLog | None = None,
-        noise_floor: AmbientNoiseFloor | None = None,
+        noise_floor: AmbientNoiseFloor | None = None, models_dir: Path | None = None,
     ) -> None:
         self.config, self.whisper, self.wake_log, self.noise_floor = config, whisper, wake_log, noise_floor
         self.assistant_name = (assistant_name or "Dopa").strip()
         self._oww: OWWModel | None = None
-        oww_key = f"hey_{self.assistant_name.lower()}"
-        oww_models = [p for p in openwakeword.get_pretrained_model_paths() if oww_key in p]
+        custom = custom_wake_model_path(models_dir, self.assistant_name) if models_dir is not None else None
+        oww_model = str(custom) if custom is not None and custom.exists() else builtin_wake_model_path(self.assistant_name)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            if oww_models:
-                self._oww = OWWModel(wakeword_model_paths=[oww_models[0]])
+            if oww_model:
+                self._oww = OWWModel(wakeword_model_paths=[oww_model])
             self._vad = SileroVAD()
         self._last_trigger_ts = 0.0
         self._preroll: deque[np.ndarray] = deque(maxlen=PREROLL_FRAMES)
@@ -81,6 +81,10 @@ class HybridWakeDetector:
         self._utterance = 0
         self._near_miss: tuple[int, float] | None = None
         self._clear_speech()
+
+    @property
+    def has_oww_model(self) -> bool:
+        return self._oww is not None
 
     def _clear_speech(self) -> None:
         self._in_speech = False
@@ -175,7 +179,8 @@ class HybridWakeDetector:
         prompted = ""
         match = judge_wake("", plain, name)
         if not (match is not None and match.wakes and match.distance == 0):
-            if needs_prompted_wake_check(plain, name):
+            # An engine that ignores initial_prompt would only hear `plain` again: no second pass, no wake.
+            if getattr(self.whisper, "supports_initial_prompt", True) and needs_prompted_wake_check(plain, name):
                 prompted = self._transcribe_prompted(audio, name)
             if not prompted or not contains_wake_word(prompted, name):
                 self._near_miss = None

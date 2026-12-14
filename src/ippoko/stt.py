@@ -3,15 +3,18 @@ from __future__ import annotations
 import logging
 import math
 import re
+import sys
 import threading
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import groupby
+from typing import Any
 
 import numpy as np
 
 from ippoko.config import SttConfig
+from ippoko.models import speech_engine_for
 
 log = logging.getLogger("ippoko.stt")
 
@@ -289,11 +292,34 @@ def judge_wake(prompted: str, plain: str, assistant_name: str = "Dopa") -> NameM
     return NameMatch(best_w, "bare_call" if best_d <= 1 else "near_miss", best_d)
 
 
+def _free_mlx_memory() -> None:
+    try:
+        import mlx.core as mx
+
+        mx.clear_cache()
+    except Exception as exc:
+        log.debug("Could not clear the MLX cache: %s", exc)
+
+
+def _drop_mlx_whisper_model() -> None:
+    """mlx_whisper keeps its last model in a class attribute until another Whisper model replaces it."""
+    holder = getattr(sys.modules.get("mlx_whisper.transcribe"), "ModelHolder", None)
+    if holder is not None:
+        holder.model = holder.model_path = None
+
+
 class WhisperEngine:
+    """Speech to text with the configured model, on mlx-audio (Cohere Transcribe) or mlx-whisper (Whisper)."""
+
     def __init__(self, config: SttConfig) -> None:
         self.config = config
         self._lock = threading.Lock()
         self._warmed = ""
+        self._mlx_audio_model: tuple[str, Any] | None = None
+
+    @property
+    def supports_initial_prompt(self) -> bool:
+        return speech_engine_for(self.config.model) == "mlx_whisper"
 
     def warmup(self) -> None:
         model = self.config.model
@@ -303,14 +329,40 @@ class WhisperEngine:
             self.transcribe(np.zeros(16000, dtype=np.float32))
             self._warmed = model
         except Exception as exc:
-            log.warning("Whisper warmup warning: %s", exc)
+            log.warning("Speech model warmup warning: %s", exc)
 
     def transcribe(self, audio_f32: np.ndarray, *, initial_prompt: str | None = None) -> str:
         if audio_f32.size < 1600:
             return ""
         audio = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
+        model = self.config.model
+        with self._lock:
+            if speech_engine_for(model) == "mlx_audio":
+                return self._transcribe_mlx_audio(model, audio)
+            self._drop_mlx_audio_model()
+            return self._transcribe_mlx_whisper(model, audio, initial_prompt)
+
+    def _drop_mlx_audio_model(self) -> None:
+        if self._mlx_audio_model is not None:
+            self._mlx_audio_model = None
+            _free_mlx_memory()
+
+    def _transcribe_mlx_audio(self, model: str, audio: np.ndarray) -> str:
+        if self._mlx_audio_model is None or self._mlx_audio_model[0] != model:
+            self._mlx_audio_model = None
+            _drop_mlx_whisper_model()
+            _free_mlx_memory()
+            from mlx_audio.stt import load
+
+            self._mlx_audio_model = (model, load(model))
+        # Verbatim keeps trailing "uh"/"um" for the turn gate; a fixed language avoids auto-detection errors on short clips.
+        result = self._mlx_audio_model[1].generate(audio, language="en", transcript_mode="verbatim", word_timestamps=False)
+        text = str(result.text).strip()
+        return "" if is_hallucination(text) else text
+
+    def _transcribe_mlx_whisper(self, model: str, audio: np.ndarray, initial_prompt: str | None) -> str:
         kwargs: dict[str, object] = {
-            "path_or_hf_repo": self.config.model,
+            "path_or_hf_repo": model,
             "language": "en",
             "condition_on_previous_text": False,
             "temperature": _WHISPER_TEMPERATURES,
@@ -318,10 +370,9 @@ class WhisperEngine:
         }
         if initial_prompt:
             kwargs["initial_prompt"] = initial_prompt
-        with self._lock:
-            import mlx_whisper
+        import mlx_whisper
 
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                result = mlx_whisper.transcribe(audio, **kwargs)
-            return clean_whisper_result(result)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = mlx_whisper.transcribe(audio, **kwargs)
+        return clean_whisper_result(result)

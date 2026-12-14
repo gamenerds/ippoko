@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -8,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from ippoko.config import IppokoConfig, set_settings
+from ippoko.config import DEFAULT_SPEECH_MODEL, IppokoConfig, set_settings
 
 log = logging.getLogger("ippoko.models")
 
@@ -327,20 +328,54 @@ def set_local_model(config: IppokoConfig, choice: LocalModelChoice, *, source: s
     return set_settings(config, [("local_llm", "model", choice.id)], source=source)
 
 
+SpeechEngine = Literal["mlx_audio", "mlx_whisper"]
+
+
 @dataclass(frozen=True)
 class SpeechModelChoice:
-    id: str  # Hugging Face repo of an MLX Whisper model
+    id: str  # Hugging Face repo of an MLX speech-recognition model
     label: str
     note: str = ""
     ram_mb: int = 0  # 0 = unknown
+    engine: SpeechEngine = "mlx_whisper"
 
 
 SPEECH_CATALOG: tuple[SpeechModelChoice, ...] = (
-    SpeechModelChoice("mlx-community/whisper-base.en-mlx", "Whisper Base", "fastest, for older or 8 GB Macs", 146),
-    SpeechModelChoice("mlx-community/whisper-small.en-mlx", "Whisper Small", "fast", 484),
-    SpeechModelChoice("mlx-community/whisper-medium.en-mlx-4bit", "Whisper Medium", "accurate, half the mistakes in noise", 515),
-    SpeechModelChoice("mlx-community/whisper-large-v3-turbo", "Whisper Large Turbo", "most accurate", 1618),
+    SpeechModelChoice("mlx-community/whisper-base.en-mlx", "Whisper Base", "lightest, default on 8 GB Macs", 146, engine="mlx_whisper"),
+    SpeechModelChoice(DEFAULT_SPEECH_MODEL, "Whisper Small", "fast", 484, engine="mlx_whisper"),
+    SpeechModelChoice("mlx-community/whisper-medium.en-mlx-4bit", "Whisper Medium", "accurate, half the mistakes in noise", 515, engine="mlx_whisper"),
+    SpeechModelChoice("mlx-community/whisper-large-v3-turbo", "Whisper Large Turbo", "Whisper multilingual, accurate", 1618, engine="mlx_whisper"),
+    SpeechModelChoice(
+        "nativ-community/cohere-transcribe-2.0-nano-4bit", "Transcribe 2 Nano 4-bit", "opt-in, very fast & low RAM", 365, engine="mlx_audio"
+    ),
+    SpeechModelChoice(
+        "nativ-community/cohere-transcribe-2.0-nano-8bit", "Transcribe 2 Nano", "opt-in, very fast & accurate in noise", 565, engine="mlx_audio"
+    ),
+    SpeechModelChoice(
+        "nativ-community/cohere-transcribe-2.0-4bit", "Transcribe 2 (2B)", "opt-in, highest accuracy in noise & accents", 1624, engine="mlx_audio"
+    ),
 )
+_SPEECH_ENGINE_BY_MODEL_TYPE: dict[str, SpeechEngine] = {"cohere_asr_v2": "mlx_audio", "cohere_asr": "mlx_audio", "whisper": "mlx_whisper"}
+
+
+def _speech_snapshots(repo: str, cache_dir: Path | str | None = None) -> list[Path]:
+    if Path(repo).is_dir():
+        return [Path(repo)]
+    return list(_repo_dir(repo, _hf_cache_dir(cache_dir)).glob("snapshots/*"))
+
+
+def speech_engine_for(repo: str, *, cache_dir: Path | str | None = None) -> SpeechEngine:
+    """Which library runs a speech model: its catalog entry, else the `model_type` its cached config names, else its name."""
+    if known := next((c for c in SPEECH_CATALOG if c.id == repo), None):
+        return known.engine
+    for snapshot in _speech_snapshots(repo, cache_dir):
+        try:
+            model_type = json.loads((snapshot / "config.json").read_text()).get("model_type")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if engine := _SPEECH_ENGINE_BY_MODEL_TYPE.get(model_type):
+            return engine
+    return "mlx_audio" if "cohere-transcribe" in repo.lower() else "mlx_whisper"
 
 
 def speech_catalog(config: IppokoConfig) -> tuple[SpeechModelChoice, ...]:
@@ -348,14 +383,17 @@ def speech_catalog(config: IppokoConfig) -> tuple[SpeechModelChoice, ...]:
     current = config.stt.model
     if any(c.id == current for c in SPEECH_CATALOG):
         return SPEECH_CATALOG
-    return (*SPEECH_CATALOG, SpeechModelChoice(current, _repo_name(current)))
+    return (*SPEECH_CATALOG, SpeechModelChoice(current, _repo_name(current), engine=speech_engine_for(current)))
 
 
 def is_speech_model_downloaded(repo: str, cache_dir: Path | str | None = None) -> bool:
+    """An mlx-whisper snapshot (`weights.npz` or `weights.safetensors`) or a complete mlx-audio safetensors snapshot."""
     if Path(repo).is_dir():
         return True
-    snapshots = _repo_dir(repo, _hf_cache_dir(cache_dir)).glob("snapshots/*")
-    return any((p / "config.json").is_file() and any(p.glob("weights.*")) for p in snapshots)
+    return any(
+        ((p / "config.json").is_file() and any(p.glob("weights.*"))) or is_complete_mlx_snapshot(p)
+        for p in _speech_snapshots(repo, cache_dir)
+    )
 
 
 def download_speech_model(repo: str) -> None:
