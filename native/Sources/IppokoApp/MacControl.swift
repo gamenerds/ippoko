@@ -117,7 +117,7 @@ final class MacControl {
     /// The app the user was in before Ippoko's own window or orb took the front.
     private var lastFront: NSRunningApplication?
     private var askedForLabels: [pid_t: Date] = [:]
-    private var snapshots: [(id: Int, controls: [ScreenWalk<AXUIElement>.Control])] = []
+    private var snapshots: [(id: Int, app: pid_t, controls: [ScreenWalk<AXUIElement>.Control])] = []
     private var lastSnapshot: Int
     /// When the brain stops waiting for the request being carried out.
     private var deadline = Date.distantPast
@@ -268,7 +268,7 @@ final class MacControl {
     private func readScreen() throws -> MacScreen {
         guard let app = frontApp, let (window, walk) = look(app) else { throw MacFailure(error: .noWindow) }
         lastSnapshot += 1
-        snapshots = snapshots.suffix(3) + [(lastSnapshot, walk.controls)]
+        snapshots = snapshots.suffix(3) + [(lastSnapshot, app.processIdentifier, walk.controls)]
         NSLog("[IppokoMac] %@: %d elements, %d controls, %d texts%@", app.localizedName ?? "?", walk.read, walk.controls.count, walk.texts.count,
               walk.cut ? ", cut short" : "")
         return MacScreen(snapshot: lastSnapshot, app: app.localizedName ?? "", bundle: app.bundleIdentifier ?? "", window: window.title.oneLine(160),
@@ -312,6 +312,8 @@ final class MacControl {
             return ControlKind(role: info.role, subrole: info.subrole, web: now.place.web) != nil && !info.isText(row: now.kind == .row, focused: false)
         })
         try checkStillWanted()
+        // Pressing a button in an app the user has left can answer "done" while nothing happens.
+        guard frontApp?.processIdentifier == shot.app else { throw MacFailure(error: .changed, detail: "another app is in front now") }
         if let point { return Input.click(point, kind) }
         var actions: CFArray?
         AXUIElementCopyActionNames(now.element, &actions)
