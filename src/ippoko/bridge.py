@@ -4,6 +4,7 @@ import base64
 import contextlib
 import json
 import logging
+import queue
 import socket
 import threading
 import time
@@ -64,6 +65,7 @@ class NativeBridge:
         self._tracked_ids: set[str] = set()
         self._done_ids: set[str] = set()
         self._route_changes = 0
+        self._asked: dict[str, queue.SimpleQueue[dict[str, Any] | None]] = {}  # by request id; None = the link went down
         self.aec_active, self.mic_name, self.output_name = False, "", ""
         self.output_is_headphones: bool | None = None
         self.frames_received, self.peak_rms = 0, 0.0
@@ -101,6 +103,8 @@ class NativeBridge:
             socks = (self._audio, self._ctrl)
             self._audio = self._ctrl = None
             self._link_cv.notify_all()
+            for answer in self._asked.values():
+                answer.put(None)
         for s in socks:
             if s is not None:
                 with contextlib.suppress(OSError):
@@ -215,6 +219,10 @@ class NativeBridge:
                     self._done_ids.add(pid)
                     self._done_cv.notify_all()
             return
+        if kind == "mac_reply":
+            if (answer := self._asked.get(str(msg.get("id", "")))) is not None:
+                answer.put(msg)
+            return
         if kind == "aec_status":
             self.aec_active = bool(msg.get("enabled"))
             self.mic_name = str(msg.get("mic") or self.mic_name)
@@ -243,6 +251,23 @@ class NativeBridge:
                 sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
             except OSError:
                 pass
+
+    def ask(self, payload: dict[str, Any], timeout_s: float) -> dict[str, Any] | None:
+        """Send a `mac_request` and wait for the `mac_reply` to it; None when the app is gone or late."""
+        request_id = uuid.uuid4().hex
+        answer: queue.SimpleQueue[dict[str, Any] | None] = queue.SimpleQueue()
+        with self._link_cv:
+            if not self.connected:
+                return None
+            self._asked[request_id] = answer
+        try:
+            self.send({"type": "mac_request", "id": request_id, **payload})
+            return answer.get(timeout=timeout_s)
+        except queue.Empty:
+            return None
+        finally:
+            with self._link_cv:
+                del self._asked[request_id]
 
     def enqueue_pcm(
         self, samples: np.ndarray, sample_rate: int, *, speech: bool = True, text: str = "", reply_id: str = "", track: bool = True,

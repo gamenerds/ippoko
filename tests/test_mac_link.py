@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import json
+import queue
+import socket
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
-from ippoko.mac.link import App, Box, Control, MacError, Text, decode_apps, decode_screen
+import pytest
+
+from ippoko.bridge import NativeBridge
+from ippoko.mac.bridge_link import BridgeLink
+from ippoko.mac.link import App, Box, ClickKind, Control, MacError, MacLinkError, Text, decode_apps, decode_screen
 
 MESSAGES = json.loads((Path(__file__).parent / "fixtures" / "mac_link.json").read_text(encoding="utf-8"))
 REPLIES = {reply["id"]: reply for reply in MESSAGES["replies"]}
@@ -32,3 +42,118 @@ def test_an_apps_reply_lists_running_and_installed_apps() -> None:
 
 def test_every_error_the_app_sends_is_known() -> None:
     assert {MacError(reply["error"]) for reply in MESSAGES["replies"] if reply["error"]} == {MacError.CHANGED, MacError.STILL_OPEN}
+
+
+# --- The brain's side of the wire -----------------------------------------------------------------
+
+
+class FakeApp:
+    """Ippoko.app's end of both sockets: keeps each request and lets the test answer it."""
+
+    def __init__(self) -> None:
+        folder = Path(tempfile.mkdtemp(prefix="ml", dir="/tmp"))  # AF_UNIX paths must be < 104 bytes
+        servers = []
+        for name in ("a.sock", "c.sock"):
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(folder / name))
+            server.listen(1)
+            servers.append(server)
+        self.bridge = NativeBridge(str(folder / "a.sock"), str(folder / "c.sock"))
+        self.bridge.connect()
+        self._audio, self._ctrl = (server.accept()[0] for server in servers)
+        for server in servers:
+            server.close()
+        self.bridge.reconnect_timeout_sec = 0.1
+        self.requests: queue.Queue[dict] = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        with self._ctrl.makefile() as lines:
+            for line in lines:
+                self.requests.put(json.loads(line))
+
+    def send(self, message: dict) -> None:
+        self._ctrl.sendall(json.dumps(message).encode() + b"\n")
+
+    def answers(self, *replies: dict) -> None:
+        """Answer the next request with each of these; a reply without an id gets the request's."""
+
+        def run() -> None:
+            request = self.requests.get(timeout=3)
+            for reply in replies:
+                self.send({"type": "mac_reply", "id": request["id"], "error": "", "detail": "", **reply})
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def quit(self) -> None:
+        for sock in (self._ctrl, self._audio):
+            sock.shutdown(socket.SHUT_RDWR)
+            sock.close()
+
+
+@pytest.fixture()
+def app() -> Iterator[FakeApp]:
+    made = FakeApp()
+    yield made
+    made.bridge.close()
+
+
+def _error(call: Callable[[], object]) -> MacError:
+    with pytest.raises(MacLinkError) as failed:
+        call()
+    return failed.value.error
+
+
+def test_every_request_goes_out_as_the_file_says(app: FakeApp) -> None:
+    link = BridgeLink(lambda: app.bridge)
+    calls: list[Callable[[], object]] = [
+        link.read_screen,
+        lambda: link.click(7, 1, ClickKind.DOUBLE),
+        lambda: link.scroll("down"),
+        lambda: link.press_keys("cmd+shift+t"),
+        lambda: link.type_text("see you tomorrow"),
+        link.apps,
+        lambda: link.open_app("com.apple.Notes"),
+        lambda: link.quit_app("com.spotify.client"),
+        lambda: link.open_url("https://www.youtube.com"),
+        lambda: link.media("next"),
+    ]
+    for call, wanted in zip(calls, MESSAGES["requests"], strict=True):
+        sent: list[dict] = []
+
+        def answer(sent: list[dict] = sent) -> None:
+            sent.append(app.requests.get(timeout=3))
+            app.send({"type": "mac_reply", "id": sent[0]["id"], "error": "failed", "detail": ""})
+
+        threading.Thread(target=answer, daemon=True).start()
+        assert _error(call) is MacError.FAILED
+        assert {**sent[0], "id": wanted["id"]} == wanted
+
+
+def test_the_answer_to_this_request_is_the_one_that_counts(app: FakeApp) -> None:
+    app.answers({"id": "another", "error": "failed"}, {k: v for k, v in REPLIES["a6"].items() if k != "id"})
+    assert BridgeLink(lambda: app.bridge).apps().front == "Discord"
+
+
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [({"error": "covered"}, MacError.COVERED), ({"error": "gremlins"}, MacError.FAILED), ({"front": "Mail"}, MacError.FAILED)],
+    ids=["a known error", "an error from a newer app", "half an answer"],
+)
+def test_an_answer_that_says_no_is_an_error(app: FakeApp, reply: dict, error: MacError) -> None:
+    app.answers(reply)
+    assert _error(BridgeLink(lambda: app.bridge).apps) is error
+
+
+def test_an_app_that_is_late_gone_or_quits_meanwhile_gives_no_answer(app: FakeApp, monkeypatch: pytest.MonkeyPatch) -> None:
+    link = BridgeLink(lambda: app.bridge)
+    assert _error(BridgeLink(lambda: None).apps) is MacError.NO_ANSWER
+    monkeypatch.setattr("ippoko.mac.bridge_link.READ_TIMEOUT_S", 0.05)
+    assert _error(link.read_screen) is MacError.NO_ANSWER
+
+    app.requests.get(timeout=3)
+    threading.Thread(target=lambda: (app.requests.get(timeout=3), app.quit()), daemon=True).start()
+    began = time.monotonic()
+    assert _error(link.apps) is MacError.NO_ANSWER
+    assert time.monotonic() - began < 2, "it did not wait out the whole timeout"
+    assert _error(link.apps) is MacError.NO_ANSWER
