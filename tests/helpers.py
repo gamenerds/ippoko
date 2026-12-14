@@ -18,6 +18,7 @@ import numpy as np
 from ippoko.config import IppokoConfig, WakeConfig
 from ippoko.daemon import DaemonState, IppokoDaemon
 from ippoko.local_llm import LocalBrain
+from ippoko.mac.link import App, Apps, Box, ClickKind, Control, MacError, MacLinkError, Screen, Text
 from ippoko.native_host import NativeHost
 from ippoko.nudges import NudgeContext
 from ippoko.pomodoro import PomodoroTimer
@@ -205,3 +206,67 @@ def make_scheduler(cfg: IppokoConfig, memory, t3=None, spoken: list | None = Non
     """A ProactiveScheduler whose spoken lines land in `spoken` as (text, listen_after, chime)."""
     kw.setdefault("on_speak_proactive", lambda text, listen, chime: spoken.append((text, listen, chime)))
     return ProactiveScheduler(cfg, memory, t3 or MagicMock(), registry=MagicMock(), is_busy=lambda: False, **kw)
+
+
+# --- The Mac as Ippoko.app shows it ---------------------------------------------------------------
+
+INSTALLED = tuple(App(name, f"test.{name}") for name in ("Calendar", "Discord", "Figma", "Finder", "Google Chrome", "Mail", "Maps",
+                                                         "Notes", "Safari", "Slack", "Spotify", "Visual Studio Code"))
+
+
+def make_screen(*names: str, app: str = "Mail", window: str = "Inbox", snapshot: int = 1, texts: tuple[Text, ...] = ()) -> Screen:
+    """A window with one button per name, one below the other."""
+    controls = tuple(Control(i, "button", name, Box(100, 100 + 40 * i, 80, 24)) for i, name in enumerate(names))
+    return Screen(snapshot, app, f"test.{app}", window, any(names), controls, texts)
+
+
+class FakeLink:
+    """Ippoko.app on a pretend Mac: shows `screen`, notes what it was told to do, and answers an op in `errors` with that error."""
+
+    def __init__(self, screen: Screen | None = None, *, running: tuple[str, ...] = ("Mail", "Spotify"), **errors: MacError) -> None:
+        self.screen = screen or make_screen("Reply", "Send", "Delete")
+        self.running = [app for app in INSTALLED if app.name in running]
+        self.errors = errors
+        self.did: list[tuple[object, ...]] = []
+
+    def _answer(self, op: str) -> None:
+        if op in self.errors:
+            raise MacLinkError(self.errors[op])
+
+    def _do(self, op: str, *what: object) -> None:
+        self._answer(op)
+        self.did.append((op, *what))
+
+    def read_screen(self) -> Screen:
+        self._answer("read_screen")
+        return self.screen
+
+    def apps(self) -> Apps:
+        self._answer("apps")
+        return Apps(self.screen.app, tuple(self.running), INSTALLED)
+
+    def click(self, snapshot: int, control: int, kind: ClickKind) -> None:
+        assert snapshot == self.screen.snapshot
+        self._do("click", self.screen.controls[control].name, kind.value)
+
+    def open_app(self, bundle: str) -> None:
+        self._do("open_app", bundle)
+        self.screen = make_screen("New", app=bundle.removeprefix("test."), window="", snapshot=self.screen.snapshot + 1)
+
+    def quit_app(self, bundle: str) -> None:
+        self._do("quit_app", bundle)
+
+    def scroll(self, direction: str) -> None:
+        self._do("scroll", direction)
+
+    def press_keys(self, combo: str) -> None:
+        self._do("press_keys", combo)
+
+    def type_text(self, text: str) -> None:
+        self._do("type_text", text)
+
+    def open_url(self, url: str) -> None:
+        self._do("open_url", url)
+
+    def media(self, action: str) -> None:
+        self._do("media", action)

@@ -10,12 +10,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ippoko import computer_use
 from ippoko.activity import asks_about_day, timeline_for_local_hub
 from ippoko.audio import adjust_macos_volume
 from ippoko.cancel import TurnCancelled, check_cancelled
+from ippoko.computer_use import NotDone
 from ippoko.config import IppokoConfig, parse_hhmm, read_json, read_memory, write_atomic, write_json_atomic, write_memory
 from ippoko.local_llm import CLASSIFIER_SLOT, HUB_SLOT
+from ippoko.mac.bridge_link import BridgeLink
+from ippoko.mac.control import QUESTION_LASTS_S, MacControl, Report
 from ippoko.memory import MemoryStore
 from ippoko.models import current as current_model
 from ippoko.models import current_local_model
@@ -36,9 +38,11 @@ from ippoko.t3_client import (
     _volume_from_output,
     build_hub_core_prompt,
 )
+from ippoko.wake_schedule import wake_pending
 
 if TYPE_CHECKING:
     from ippoko.local_llm import LocalBrain
+    from ippoko.mac.link import MacLink
 
 log = logging.getLogger("ippoko.local_hub")
 
@@ -657,30 +661,7 @@ User: Speak up, fix the Ippoko menu.
 {{"speak":"On it.","listen_mode":"conversation","volume":"up","escalate_build":{{"task":"Fix menu","project":"ippoko"}}}}"""
 
 
-POINTER_PLANNER_RULE = """pointer: "<one gesture>" ONLY when told to click, double-click, right-click, drag or scroll something on the screen now. Start with Click, Double-click, Right-click, Drag or Scroll, then the target's visible text in double quotes and its kind; a scroll names its direction and the text that should show. Talking about clicking, questions, things already done, typing and jobs with several steps: {}
-"""
-
-POINTER_PLANNER_EXAMPLES = """
-User: click the send button
-{"pointer":"Click the \\"Send\\" button"}
-User: scroll down to the pricing part
-{"pointer":"Scroll down until \\"Pricing\\" is visible"}
-User: right click on the read me file
-{"pointer":"Right-click the \\"README\\" file"}
-User: double click the photos folder
-{"pointer":"Double-click the \\"Photos\\" folder"}
-User: drag the invoice to the trash
-{"pointer":"Drag the \\"Invoice\\" file to the Trash"}
-User: should i click accept
-{}
-User: i clicked it already
-{}
-User: open my calendar and add a meeting at noon
-{}"""
-
-
 def build_tool_planner_prompt(config: IppokoConfig) -> str:
-    pointer_rule, pointer_examples = (POINTER_PLANNER_RULE, POINTER_PLANNER_EXAMPLES) if computer_use.is_on(config) else ("", "")
     return f"""You pick actions for a Mac voice assistant. Another model writes the spoken reply, so never answer, log or describe what the user said. Judge ONLY the last "User:" line (speech recognition, may be garbled).
 Return ONE JSON object with only the actions that line orders. Questions, chat, jokes, stories, roleplay, flirting, feelings, complaints, greetings, thanks and the user's own work need no action: return {{}}.
 
@@ -695,7 +676,7 @@ file_updates: list, ONLY when told to add, save, change, complete or remember so
 "file":"context" add(text)
 "file":"pronunciations" set(word, said), remove(word)
 all, memory_review: remove(match)
-{pointer_rule}
+
 User: What do you think about lizards?
 {{}}
 User: Add a goal to call Ana, say Nguyen as Win.
@@ -740,7 +721,7 @@ User: Tell me a story.
 User: I'm out of bed.
 {{"awake_confirmed":true}}
 User: What's next today?
-{{}}{pointer_examples}"""
+{{}}"""
 
 
 GOAL_ADD_JUDGE_PROMPT = """A voice assistant keeps the user's goal list. Read the assistant's previous line and what the user just said (speech recognition, may be garbled). Did the user ask for a NEW goal on the list?
@@ -807,40 +788,6 @@ User: I love that description -> chat
 User: fix the login bug in Ippoko -> chat"""
 
 
-POINTER_JUDGE_PROMPT = """A voice assistant can move the mouse on the user's Mac. Read what the user just said (speech recognition, may be garbled, no punctuation).
-
-Reply with exactly one word:
-point  the whole message is one order for the assistant to click, double-click, right-click, drag or scroll one thing on the screen
-chat   anything else, including: the user's own clicking or scrolling (done, doing or about to do), questions, asking it to look at or go through something and tell them, typing, two or more steps ("scroll and click", "click and then close"), chat
-
-Examples:
-User: click the send button -> point
-User: scroll down to the weather section -> point
-User: right click the desktop -> point
-User: drag the logo to the top of the slide -> point
-User: should i press accept or not -> chat
-User: i already clicked that link -> chat
-User: ok i'm gonna hit publish now -> chat
-User: my trackpad won't scroll -> chat
-User: open spotify and play my mix -> chat
-User: write hi in the chat box -> chat
-User: that headline is pure clickbait -> chat"""
-
-_POINTER_GESTURES = ("Double-click", "Right-click", "Click", "Drag", "Scroll")
-_GESTURE_WORD_RE = re.compile(r"\b(?:double-click|right-click|click|drag|scroll)\b", re.IGNORECASE)
-
-
-def _pointer_instruction(raw: Any) -> str | None:
-    """The planner's instruction in Dexter's wording, or None unless it is exactly one gesture Dexter knows."""
-    text = str(raw or "").strip().rstrip(".").strip()
-    if len(_GESTURE_WORD_RE.findall(re.sub(r'"[^"]*"', "", text))) != 1:  # quoted screen text may say "Scroll"
-        return None
-    for gesture in _POINTER_GESTURES:
-        if re.match(rf"{gesture}\b", text, re.IGNORECASE) and len(text) > len(gesture):
-            return gesture + text[len(gesture):]
-    return None
-
-
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -896,11 +843,15 @@ class LocalVoiceHub:
         memory: MemoryStore,
         registry: ThreadRegistry,
         brain: LocalBrain,
+        link: MacLink | None = None,
     ) -> None:
         self.config = config
         self.memory = memory
         self.registry = registry
         self.brain = brain
+        self.mac = MacControl(
+            config, brain, link or BridgeLink(), set_volume=self._change_volume, projects=lambda: _known_project_aliases(config)
+        )
         self._lock = threading.Lock()
         self._history: list[dict[str, str]] = []
         self._turn_count = 0
@@ -912,6 +863,7 @@ class LocalVoiceHub:
         self._prewarm_inflight = threading.Event()
 
     def reset(self) -> None:
+        self.mac.drop_question()
         with self._lock:
             self._history.clear()
             self._compacting.clear()
@@ -1154,33 +1106,52 @@ class LocalVoiceHub:
         awake = _awake_from_output(plan)
         if awake is not None and self.brain.judge_awake(spoken_text) is not awake:
             del plan["awake_confirmed"]
-        if (pointer := _pointer_instruction(plan.pop("pointer", None))) and computer_use.is_on(self.config):
-            if self.brain.classify_setting(POINTER_JUDGE_PROMPT, heard, max_tokens=3).lower().startswith("point"):
-                plan["pointer"] = pointer
-            else:
-                log.info("Dropped a planned %r: they didn't order a click", pointer)
+        return plan
+
+    def _change_volume(self, volume: str) -> str:
+        changed = adjust_macos_volume(volume)
+        if changed is None:
+            log.warning("Planned Mac volume %r, but macOS volume control is unavailable.", volume)
+            raise NotDone("Tried to change Mac system volume, but macOS volume control was unavailable.")
+        old, new = changed
+        log.info("Mac volume (tool, %s): %d -> %d", volume, old, new)
+        self.memory.clear_saved_wake_volume()
+        return f"Mac system volume is now {new}% (was {old}%)."
+
+    def _control_mac(self, said: str) -> Report:
+        """Do what they ordered done on this Mac."""
+        if not self.config.computer_use.enabled:
+            self.mac.drop_question()
+            return Report(ask_planner=True)
+        try:
+            return self.mac.handle(said, self._last_reply())
+        except Exception as exc:
+            log.warning("Couldn't tell what to do on the Mac (%s); the planner decides this turn.", type(exc).__name__)
+            return Report(ask_planner=True)
+
+    def _plan_turn(self, said: str, time_header: str, done: Report) -> dict[str, Any] | None:
+        """The planner's part of a turn after `done` was done on the Mac; see `_plan_actions`."""
+        plan = self._plan_actions(said, time_header)
+        chosen = [k for k, v in (plan or {}).items() if v or v is False]
+        log.info("Planner: %s", "no usable plan, the chat model decides" if plan is None else
+                 f"chose {', '.join(chosen)}" if chosen else "no actions")
+        if plan and done.volume:
+            plan.pop("volume", None)  # it heard the same words
         return plan
 
     def _execute_plan(self, plan: dict[str, Any], now: datetime) -> list[str]:
         """Carry out the plan and return what really happened, one line per action."""
         results: list[str] = []
         if volume := _volume_from_output(plan):
-            changed = adjust_macos_volume(volume)
-            if changed is None:
-                log.warning("Planned Mac volume %r, but macOS volume control is unavailable.", volume)
-                results.append("Tried to change Mac system volume, but macOS volume control was unavailable.")
-            else:
-                old, new = changed
-                log.info("Mac volume (tool, %s): %d -> %d", volume, old, new)
-                self.memory.clear_saved_wake_volume()
-                results.append(f"Mac system volume is now {new}% (was {old}%).")
+            try:
+                results.append(self._change_volume(volume))
+            except NotDone as exc:
+                results.append(str(exc))
         if updates := plan.get("file_updates"):
             applied = apply_file_updates(updates, self.config, self.memory, self.registry, now=now)
             results += [f"Saved: {note}." for note in applied] or ["No file changed: already saved, or nothing matched."]
         if build := _escalate_build_from_output(plan):
             results.append(f"Starting background build in {build.project or 'project'}: {build.task}.")
-        if pointer := plan.get("pointer"):
-            results.append(computer_use.run(pointer, self.config))
         return results
 
     def _write_reply(
@@ -1319,14 +1290,19 @@ class LocalVoiceHub:
             nudging = proactive or "accountability check-in" in extra_context.lower()
             turns_since_nudge = 0 if nudging else self._turns_since_nudge + 1
             pacing_note = _PACING_NOTE if is_work_time(self.config, now) and 0 < turns_since_nudge <= NUDGE_COOLDOWN_TURNS else ""
-            plan = None if proactive else self._plan_actions(spoken_text, time_header)
-            if not proactive:
-                chosen = [k for k, v in (plan or {}).items() if v or v is False]
-                log.info("Planner: %s", "no usable plan, the chat model decides" if plan is None else
-                         f"chose {', '.join(chosen)}" if chosen else "no actions")
+            if proactive:
+                self.mac.drop_question()  # a "yes" now answers what is about to be said
+                done, plan = Report(), None
+            else:
+                done = self._control_mac(spoken_text)
+                # While the alarm is on, the planner also hears "I'm up, play some music".
+                ask_planner = done.ask_planner or wake_pending(self.config, self.memory.load_state(), now)
+                plan = self._plan_turn(spoken_text, time_header, done) if ask_planner else {}
             check_cancelled()
-            results = self._execute_plan(plan, now) if plan else []
-            mark_goals_reviewed, goals_note = (False, "") if proactive or nudging or pacing_note else self._pending_goals_check(now)
+            results = [*done.lines, *(self._execute_plan(plan, now) if plan else [])]
+            mark_goals_reviewed, goals_note = (
+                (False, "") if proactive or nudging or pacing_note or done.question else self._pending_goals_check(now)
+            )
             if goals_note:
                 turns_since_nudge = 0  # asking about goals is a nudge: the next few turns stay clear of it
             done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
@@ -1350,7 +1326,12 @@ class LocalVoiceHub:
                 stream = None
             cut_short = False
             try:
-                raw, out = self._write_reply(messages, system_prompt, _digest(system_content), stream)
+                if done.question:
+                    raw, out = done.question, {
+                        "speak": done.question, "listen_mode": "confirm", "session_timeout_sec": QUESTION_LASTS_S,
+                    }
+                else:
+                    raw, out = self._write_reply(messages, system_prompt, _digest(system_content), stream)
             except (TurnCancelled, Exception) as exc:
                 cut_short = True
                 self._warm_hash = ""  # its KV cache went with it; the next turn warms it again while the user talks
@@ -1379,7 +1360,7 @@ class LocalVoiceHub:
                 reply_text = stream.finish(reply_text)
             log.info("Reply written: %d chars, %s", len(reply_text), "cut short" if cut_short else
                      "spoken as it was written" if stream is not None and stream.started else "spoken once complete")
-            volume = _volume_from_output(actions)
+            volume = done.volume or _volume_from_output(actions)
             # Keep `volume` in the history: a model that sees itself say "louder" without it copies that.
             remembered = {"speak": reply_text, "listen_mode": listen.listen_mode, **({"volume": volume} if volume else {})}
             compact_assistant = json.dumps(remembered, ensure_ascii=False, separators=(",", ":"))
@@ -1409,5 +1390,5 @@ class LocalVoiceHub:
                 quiet_until=str(_field(out, "quiet_until") or "").strip(),
                 screen_activity=_screen_activity_from_output(out),
                 volume=volume,
-                volume_applied=bool(volume) and plan is not None,
+                volume_applied=bool(done.volume) or (bool(volume) and plan is not None),
             )

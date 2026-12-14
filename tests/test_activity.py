@@ -229,7 +229,7 @@ def test_a_model_that_read_the_timeline_cannot_write_a_build_brief(cfg) -> None:
 
 def test_later_turns_do_not_see_a_check_ins_timeline(cfg) -> None:
     brain = MagicMock()
-    brain.plan_actions.return_value = "{}"
+    brain.plan_actions.return_value, brain.classify_setting.return_value = "{}", "chat"
     brain.chat.return_value = CHAT_REPLY
     hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
     check_in = build_nudge_prompt(nudge_ctx(timeline="Time per app or site today: LinkedIn 45m."))

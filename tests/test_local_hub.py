@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -324,6 +325,22 @@ def test_t3_client_prewarms_only_the_local_hub(tmp_path: Path) -> None:
     client.prewarm_local_hub(background=False)  # logged, never raised into the voice loop
 
 
+def test_t3_client_prepares_for_orders_only_when_they_can_come(tmp_path: Path) -> None:
+    cfg = IppokoConfig(root_dir=tmp_path)
+    client = T3CodeClient(cfg, MemoryStore(cfg), ThreadRegistry(cfg), local_brain=FakeChatBrain([]))
+    release, prepare = threading.Event(), MagicMock(side_effect=lambda: release.wait(3))
+    client._get_local_hub().mac.prepare = prepare
+    cfg.computer_use.enabled = False
+    client.prepare_mac_control()
+    cfg.computer_use.enabled, cfg.routing.hub_backend = True, "cloud"
+    client.prepare_mac_control()
+    cfg.routing.hub_backend = "local"
+    assert not prepare.called
+    client.prepare_mac_control()  # returns while it still reads: the user is talking
+    assert wait_for(lambda: prepare.call_count == 1)
+    release.set()
+
+
 def test_hub_turn_lets_the_local_hub_judge_builds_unless_a_thread_is_focused(daemon_env) -> None:
     d, cfg, *_ = daemon_env
     d.local_brain.classify_route.return_value = ("low", "")
@@ -348,9 +365,10 @@ def test_listening_starts_the_prewarm_before_the_user_speaks(daemon_env) -> None
     d = daemon_env.d
     order: list[str] = []
     d.t3.prewarm_local_hub.side_effect = lambda **_kw: order.append("prewarm")
+    d.t3.prepare_mac_control.side_effect = lambda: order.append("prepare")
     d._listen_with_semantic_gate = lambda **_kw: order.append("listen") or ("", "empty")
     d._run_conversational_turn(prefix_audio=NO_AUDIO, play_ack=True, triggered_by_wake=True)
-    assert order == ["prewarm", "listen"]
+    assert order == ["prewarm", "prepare", "listen"]
 
 
 def test_live_context_drops_templates_and_old_noise_without_touching_the_files(tmp_path: Path) -> None:

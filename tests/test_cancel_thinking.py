@@ -148,7 +148,7 @@ def test_stopping_mlx_midway_discards_its_prompt_cache(monkeypatch: pytest.Monke
 def test_a_cancelled_reply_leaves_no_trace_in_the_hub(tmp_path: Path) -> None:
     cfg, signal = IppokoConfig(root_dir=tmp_path), threading.Event()
     brain = MagicMock()
-    brain.plan_actions.return_value = "{}"
+    brain.plan_actions.return_value, brain.classify_setting.return_value = "{}", "chat"
     brain.chat.side_effect = lambda *_a, **_kw: signal.set() or check_cancelled()
     hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
     hub._warm_hash = "warm"

@@ -39,9 +39,13 @@ class NowPlaying:
         return f'"{self.track}"' if self.track else ""
 
 
+def _is_running(process: str) -> bool:
+    """Ask before telling a player anything: AppleScript launches a closed app."""
+    return subprocess.run(["pgrep", "-x", process], capture_output=True, timeout=2, check=False).returncode == 0
+
+
 def _query_scriptable_player(process: str, app: str) -> NowPlaying | None:
-    # pgrep first: telling a closed app anything over AppleScript launches it
-    if subprocess.run(["pgrep", "-x", process], capture_output=True, timeout=2, check=False).returncode != 0:
+    if not _is_running(process):
         return None
     out = run_osascript(
         f'tell application "{process}" to if player state is playing then '
@@ -65,6 +69,19 @@ def get_now_playing() -> NowPlaying:
         if res and res.playing:
             return res
     return NowPlaying(playing=False)
+
+
+_PLAYER_COMMANDS = {"play": "play", "pause": "pause", "next": "next track", "previous": "previous track"}
+
+
+def control_player(action: str) -> tuple[str, bool] | None:
+    """Tell Spotify or Apple Music to `action`: (app, whether it took it), or None when neither is running."""
+    running = [process for process in ("Spotify", "Music") if _is_running(process)]
+    if not running:
+        return None
+    playing = get_now_playing().app if len(running) > 1 else ""
+    player = "Music" if playing == "Apple Music" else running[0]
+    return player, run_osascript(f'tell application "{player}" to {_PLAYER_COMMANDS[action]}') is not None
 
 
 def looks_like_music_noise(text: str) -> bool:

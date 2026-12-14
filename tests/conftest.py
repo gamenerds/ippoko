@@ -41,16 +41,19 @@ def _no_real_screenshots(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _disturbs_user(cmd: object) -> bool:
-    """A command that would make noise, change the volume, show a notification or take a screenshot (speech to a file is fine)."""
+    """
+    A command that would make noise, change the volume, tell a music player something, move the mouse, show a notification or
+    take a screenshot (speech to a file is fine).
+    """
     if not isinstance(cmd, (list, tuple)) or not cmd:
         return False
     exe, args = os.path.basename(str(cmd[0])), [str(a) for a in cmd[1:]]
-    if exe in ("afplay", "screencapture"):
+    if exe in ("afplay", "screencapture") or "ippoko.pointer" in args:
         return True
     if exe == "say":
         return "-o" not in args and not any(a.startswith("--output-file") for a in args)
     if exe == "osascript":
-        return any(s in a for a in args for s in ("set volume", "say ", "display notification"))
+        return any(s in a for a in args for s in ("set volume", "say ", "display notification", " to play", " to pause", " to next ", " to previous "))
     return False
 
 

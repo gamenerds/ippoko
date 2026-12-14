@@ -1,8 +1,8 @@
 """Carries out one spoken pointer instruction through the pointer worker (`python -m ippoko.pointer`).
 
 The worker holds a model of about 0.9 GB, so there is one per process, started on first use and reused while it lives. It
-exits by itself after `[computer_use] idle_minutes` with nothing to do; the next instruction starts another. Every
-function here returns one line the chat model can speak from.
+exits by itself after `[computer_use] idle_minutes` with nothing to do; the next instruction starts another. A gesture
+answers with one line the chat model can speak from, and raises `NotDone` with such a line when it didn't happen.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import logging
 import math
+import platform
 import queue
 import subprocess
 import sys
@@ -43,7 +44,13 @@ STOP_WAIT_S = 3.0
 
 _NOT_STARTED = "Couldn't move the mouse: the pointer model didn't start (see logs/pointer.log)."
 
-PERMISSION_NAMES = {"screen_recording": "Screen Recording", "accessibility": "Accessibility"}
+
+def accessibility_name(macos: str) -> str:
+    """What System Settings calls the permission to control the Mac. macOS 27 renamed it."""
+    return "Device Control and Data Access" if int(macos.split(".")[0] or 0) >= 27 else "Accessibility"
+
+
+PERMISSION_NAMES = {"screen_recording": "Screen Recording", "accessibility": accessibility_name(platform.mac_ver()[0])}
 
 OUTCOME_LINES: dict[Outcome, str] = {
     Outcome.RELEASED: 'Did "{instruction}" on the screen.',
@@ -55,15 +62,19 @@ OUTCOME_LINES: dict[Outcome, str] = {
 }
 
 
+class NotDone(Exception):
+    """An order that was not carried out. Its text says so, and why, for the chat model to speak from."""
+
+
 class Silence(Enum):
     QUIET = "quiet"  # no line before the deadline
     CLOSED = "closed"  # its output ended: it exited
 
 
-def _blocked_line(missing: tuple[str, ...]) -> str:
-    names = " and ".join(PERMISSION_NAMES.get(p, p) for p in missing) or "Screen Recording and Accessibility"
+def blocked_line(missing: tuple[str, ...]) -> str:
+    names = " and ".join(PERMISSION_NAMES.get(p, p) for p in missing or PERMISSION_NAMES)
     return (
-        f"Didn't touch the screen: Ippoko needs the {names} permission to move the mouse. "
+        f"Didn't touch the screen: Ippoko needs the {names} permission for that. "
         f"The user can turn it on in System Settings, Privacy & Security, {names}, then ask again."
     )
 
@@ -103,8 +114,8 @@ class PointerWorker:
         timeout_s = float(settings.timeout_s)
         act = Act(id=uuid.uuid4().hex[:8], instruction=instruction, timeout_s=timeout_s)
         for attempt in range(2):
-            if not self.running and (declined := self._start_locked(log_path, float(settings.idle_minutes) * 60)):
-                return declined
+            if not self.running:
+                self._start_locked(log_path, float(settings.idle_minutes) * 60)
             try:
                 self._send(act)
                 break
@@ -112,24 +123,29 @@ class PointerWorker:
                 log.info("Pointer worker had exited; starting another")
                 self._stop_locked()
                 if attempt:
-                    return f"Couldn't do \"{instruction}\": the pointer worker kept exiting (see logs/pointer.log)."
+                    raise NotDone(f"Couldn't do \"{instruction}\": the pointer worker kept exiting (see logs/pointer.log).") from None
         answer = self._next(time.monotonic() + timeout_s + RESULT_GRACE_S)
         if isinstance(answer, Result) and answer.id == act.id:
             why = f" ({answer.detail})" if answer.detail else ""
-            return OUTCOME_LINES[answer.outcome].format(instruction=instruction, timeout=timeout_s, why=why)
+            line = OUTCOME_LINES[answer.outcome].format(instruction=instruction, timeout=timeout_s, why=why)
+            if answer.outcome in (Outcome.RELEASED, Outcome.COMPLETE):
+                return line
+            raise NotDone(line)
         self._stop_locked()
         if answer is Silence.QUIET:
-            log.warning("Pointer worker gave no result for %r in %.0fs; stopped it", instruction, timeout_s + RESULT_GRACE_S)
-            return f"Gave up on \"{instruction}\": the pointer didn't answer in {timeout_s + RESULT_GRACE_S:g} seconds, so it was stopped."
-        log.warning("Pointer worker answered %r with %r; stopped it", instruction, answer)
-        return f"Couldn't finish \"{instruction}\": the pointer worker stopped unexpectedly (see logs/pointer.log)."
+            log.warning("Pointer worker gave no result in %.0fs; stopped it", timeout_s + RESULT_GRACE_S)
+            raise NotDone(
+                f"Gave up on \"{instruction}\": the pointer didn't answer in {timeout_s + RESULT_GRACE_S:g} seconds, so it was stopped."
+            )
+        log.warning("Pointer worker answered a gesture with %s; stopped it", type(answer).__name__)
+        raise NotDone(f"Couldn't finish \"{instruction}\": the pointer worker stopped unexpectedly (see logs/pointer.log).")
 
-    def _start_locked(self, log_path: Path, idle_s: float) -> str:
-        """Start a worker that exits after `idle_s` idle, and wait for its first line; "" once it is ready, else why it can't act."""
+    def _start_locked(self, log_path: Path, idle_s: float) -> None:
+        """Start a worker that exits after `idle_s` idle, and wait until it is ready."""
         available = self._memory().available_gb
         if available is not None and available < MIN_AVAILABLE_GB:
             log.info("Not starting the pointer worker: %.1f GB free, needs %.1f GB", available, MIN_AVAILABLE_GB)
-            return (
+            raise NotDone(
                 f"Didn't touch the screen: only {available:.1f} GB of memory is free and the pointer model needs about "
                 f"{MIN_AVAILABLE_GB:.0f} GB. Closing some apps would free it up."
             )
@@ -140,7 +156,7 @@ class PointerWorker:
                 self._proc = subprocess.Popen([*self._command, "--idle-s", f"{idle_s:g}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
         except OSError as exc:
             log.warning("Couldn't start the pointer worker: %s", exc)
-            return _NOT_STARTED
+            raise NotDone(_NOT_STARTED) from exc
         self._lines = queue.Queue()
         threading.Thread(
             target=_read_lines, args=(self._proc.stdout, self._lines), name="pointer-worker-stdout", daemon=True
@@ -150,13 +166,13 @@ class PointerWorker:
             self._atexit_registered = True
         first = self._next(time.monotonic() + self._ready_timeout_s)
         if isinstance(first, Ready):
-            return ""
+            return
         self._stop_locked()
         if isinstance(first, Blocked):
             log.info("Pointer worker is missing permissions: %s", ", ".join(first.missing))
-            return _blocked_line(first.missing)
+            raise NotDone(blocked_line(first.missing))
         log.warning("Pointer worker didn't start: first message %r", first)
-        return _NOT_STARTED
+        raise NotDone(_NOT_STARTED)
 
     def _send(self, message: Message) -> None:
         assert self._proc is not None and self._proc.stdin is not None
@@ -216,18 +232,14 @@ def unavailable_reason(config: IppokoConfig, memory: SystemMemory | None = None)
     if memory.total_bytes <= 0 or memory.total_gb >= needed:
         return ""
     return (
-        f"Needs a Mac with at least {needed} GB of RAM: the pointer model peaks near {WORKER_PEAK_GB:g} GB on top of "
+        f"Dragging, and clicking in apps that don't share their button names, needs a Mac with at least {needed} GB of RAM: "
+        f"the pointer model peaks near {WORKER_PEAK_GB:g} GB on top of "
         f"{config.assistant.name.strip() or 'Dopa'}'s own models, macOS and your apps. This Mac has {memory.total_gb:.0f} GB."
     )
 
 
-def is_on(config: IppokoConfig) -> bool:
-    """Turned on, and this Mac has the RAM for it."""
-    return config.computer_use.enabled and not unavailable_reason(config)
-
-
 def run(instruction: str, config: IppokoConfig) -> str:
-    """Do one gesture on screen and say what happened, in one line."""
+    """Do one gesture on screen and say what happened, in one line. Raises `NotDone`."""
     return _worker.act(instruction, config)
 
 

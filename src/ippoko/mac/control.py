@@ -1,0 +1,462 @@
+"""Does what the user orders on their Mac, and asks before anything that deletes, sends or pays."""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+
+from ippoko import computer_use
+from ippoko.audio import canonical_volume_spec
+from ippoko.cancel import check_cancelled
+from ippoko.computer_use import NotDone
+from ippoko.config import IppokoConfig
+from ippoko.mac import guard
+from ippoko.mac.apps import match_app
+from ippoko.mac.danger_prompt import DANGER_PROMPT
+from ippoko.mac.gesture import Gesture, read_gesture
+from ippoko.mac.guard import Answer, Spot
+from ippoko.mac.link import App, Apps, ClickKind, MacError, MacLink, MacLinkError, Screen
+from ippoko.mac.pick import COPY_CACHE, NUMBER_CACHE, copy_prompt, number_prompt, pick
+from ippoko.mac.screen_list import Line, list_controls
+from ippoko.mac.tools import (
+    GATE_PROMPT,
+    HUB_TOOLS,
+    MEDIA_ACTIONS,
+    TOOLS_CACHE,
+    Call,
+    Tool,
+    is_order,
+    offered,
+    pick_tools,
+    tools_prompt,
+)
+from ippoko.music import control_player
+
+if TYPE_CHECKING:
+    from ippoko.local_llm import LocalBrain
+
+log = logging.getLogger("ippoko.mac")
+
+QUESTION_LASTS_S = 60
+FRONT_WAIT_S = 3.0  # an app that was just opened has this long to come to the front before the next step
+_SETTLE_S = {Tool.OPEN_URL: 2.0}  # before the next step reads the screen; a page needs longer than a click
+_SETTLE_DEFAULT_S = 0.4
+
+_WHY = {
+    MacError.NO_WINDOW: "the app in front shows no window",
+    MacError.CHANGED: "the screen changed in the meantime",
+    MacError.COVERED: "another window is on top of it",
+    MacError.NO_FIELD: "the cursor isn't in a text field",
+    MacError.NOT_FOUND: "macOS doesn't know that one",
+    MacError.STILL_OPEN: "it is still open, perhaps asking about unsaved work",
+    MacError.FAILED: "macOS refused",
+    MacError.NO_ANSWER: "Ippoko.app didn't answer",
+}
+_TRY = {
+    Tool.OPEN_APP: "open {}",
+    Tool.QUIT_APP: "quit {}",
+    Tool.OPEN_URL: "open {}",
+    Tool.PRESS_KEYS: "press {}",
+    Tool.TYPE_TEXT: 'type "{}"',
+    Tool.SET_VOLUME: "set the volume to {}",
+    Tool.MEDIA: "tell the music to {}",
+    Tool.MOUSE: "{}",
+}
+
+
+@dataclass(frozen=True)
+class Order:
+    said: str
+    last_line: str  # what the assistant said before it
+    parts: int
+
+    def names_button_as(self, gesture: Gesture) -> str:
+        """Their own words find the button best. The model's are for one part of several, and for a yes to the assistant's offer."""
+        quoted = " ".join(re.findall(r'"([^"]*)"', gesture.text)) or gesture.text
+        target, said, offered = (set(re.findall(r"\w+", text.lower())) for text in (quoted, self.said, self.last_line))
+        return gesture.text if self.parts > 1 or (target & offered and not target & said) else self.said
+
+
+@dataclass(frozen=True)
+class Place:
+    app: str
+    bundle: str
+    window: str
+
+
+@dataclass(frozen=True)
+class Press:
+    """Click this control, if it is still the same one in the same surroundings."""
+
+    line: str
+    spot: Spot
+    kind: ClickKind
+
+
+@dataclass(frozen=True)
+class Keys:
+    combo: str
+
+
+@dataclass(frozen=True)
+class Point:
+    """Let the pointer model do this gesture."""
+
+    gesture: Gesture
+
+
+@dataclass(frozen=True)
+class Asking:
+    """The open question: only a yes to it, in time and at the same place, does `act`."""
+
+    question: str
+    act: Press | Keys | Point
+    place: Place | None  # None when no Ippoko.app is connected to say
+    until: float
+    left: tuple[Call, ...] = ()  # the parts of the order after this one
+
+
+@dataclass(frozen=True)
+class Report:
+    """What became of an order."""
+
+    lines: tuple[str, ...] = ()  # one per step, for the chat model to speak from
+    question: str = ""  # to say word for word instead of a reply
+    volume: str = ""  # the volume change that was made
+    ask_planner: bool = False  # whether the hub's planner still has to look at what they said
+
+
+class MacControl:
+    def __init__(
+        self,
+        config: IppokoConfig,
+        brain: LocalBrain,
+        link: MacLink,
+        *,
+        set_volume: Callable[[str], str],
+        projects: Callable[[], str],
+        clock: Callable[[], float] = time.monotonic,
+        pause: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._config, self._brain, self._link = config, brain, link
+        self._set_volume, self._projects = set_volume, projects
+        self._clock, self._pause = clock, pause
+        self._asking: Asking | None = None
+        self._turn_began = threading.Event()
+        self._preparing = threading.Lock()
+
+    # --- Ahead of the order ------------------------------------------------------------------------
+
+    def prepare(self) -> None:
+        """Read what the next order will need into the tools model's cache while the user still talks. Stops once a turn begins."""
+        if not self._preparing.acquire(blocking=False):
+            return
+        try:
+            self._turn_began.clear()
+            apps, stop = self._apps(), self._turn_began.is_set
+            self._brain.warm(GATE_PROMPT, cache_key=GATE_PROMPT, stop=stop)
+            self._brain.warm(tools_prompt(apps, self._projects()), cache_key=TOOLS_CACHE, stop=stop, tools=offered(apps))
+            screen = self._link.read_screen()
+            if screen.labelled:
+                lines = list_controls(screen)
+                self._brain.warm(number_prompt(lines), cache_key=NUMBER_CACHE, stop=stop)
+                self._brain.warm(copy_prompt(lines), cache_key=COPY_CACHE, stop=stop)
+                self._brain.warm(DANGER_PROMPT, cache_key=DANGER_PROMPT, stop=stop)
+        except MacLinkError as exc:
+            log.debug("Nothing to prepare for: %s", exc.error.value)
+        finally:
+            self._preparing.release()
+
+    # --- The open question -------------------------------------------------------------------------
+
+    def drop_question(self, *, unless: str = "") -> None:
+        if (asking := self._asking) is not None and asking.question != unless:
+            self._asking = None
+
+    def _answer(self, said: str) -> Report | None:
+        """Settle the open question with what they said next. None when there was none, or they said something else."""
+        asking, self._asking = self._asking, None
+        if asking is None or self._clock() >= asking.until:
+            return None
+        answer = guard.read_answer(self._brain, asking.question, said, self._config.assistant.name)
+        log.info("Answer to the open question: %s", answer.value)
+        if answer is Answer.OTHER:
+            return None
+        if answer is Answer.NO:
+            return Report((f'Asked "{asking.question}" and they said no, so it was not done.', *_left_undone(asking.left)))
+        line, _ = self._attempt(lambda: self._carry_out(asking), "do what they said yes to")
+        return Report((line, *_left_undone(asking.left)))
+
+    def _carry_out(self, asking: Asking) -> str:
+        changed = "The screen changed after the question, so nothing was done."
+        if asking.place is None:
+            here, screen = None, None
+        else:
+            here, screen = self._look()
+        if here != asking.place:
+            raise NotDone(changed)
+        match asking.act:
+            case Point(gesture):
+                return computer_use.run(gesture.text, self._config)
+            case Keys(combo):
+                return self._press_keys(combo, here.app)
+            case Press(text, spot, kind):
+                for line in list_controls(screen):
+                    if line.text == text and guard.look_around(line, screen) == spot:
+                        return self._click(screen, line, kind)
+                raise NotDone(changed)
+
+    # --- Orders ------------------------------------------------------------------------------------
+
+    def handle(self, said: str, last_line: str) -> Report:
+        """Do what they ordered, after `last_line` from the assistant. May raise before anything was done, never after."""
+        self._turn_began.set()
+        if (settled := self._answer(said)) is not None:
+            return settled
+        if not is_order(self._brain, said, last_line):
+            log.info("Order or talk: talk")
+            return Report(ask_planner=True)
+        calls = pick_tools(self._brain, said, last_line, self._apps(), self._projects())
+        log.info("Order or talk: order for %s", ", ".join(call.tool.value for call in calls) or "no tool")
+        if not calls:  # the model can't see the screen, so it has no tool for "sort by date"; a button there may do it
+            return self._press_what_they_mean(said) or Report(ask_planner=True)
+        steps = [call for call in calls if call.tool not in HUB_TOOLS]
+        return replace(self._run(steps, Order(said, last_line, len(calls))), ask_planner=len(steps) < len(calls))
+
+    def _press_what_they_mean(self, said: str) -> Report | None:
+        """Press the button in the front window that does it, if one does."""
+        try:
+            _, screen = self._look()
+        except MacLinkError as exc:
+            log.debug("No screen to look at: %s", exc.error.value)
+            return None
+        if screen is None or not screen.labelled or (line := pick(self._brain, list_controls(screen), said)) is None:
+            return None
+        check_cancelled()
+        outcome, done = self._attempt(lambda: self._press(screen, line, ClickKind.CLICK, said), "click that")
+        if isinstance(outcome, Asking):
+            return self._open_question(outcome)
+        log.info("Button for the order: %s", "pressed" if done else "not pressed")
+        return Report((outcome,))
+
+    def _open_question(self, asking: Asking) -> Report:
+        self._asking = asking
+        return Report(question=asking.question)
+
+    def _run(self, steps: list[Call], order: Order) -> Report:
+        """Do the steps in order. After one that failed, was held back or needs a yes, the rest are left undone."""
+        lines: list[str] = []
+        volume = ""
+        for i, call in enumerate(steps):
+            check_cancelled()
+            left = tuple(steps[i + 1 :])
+            outcome, done = self._attempt(lambda call=call, left=left: self._do(call, order, more=bool(left)), _TRY[call.tool].format(call.value))
+            if isinstance(outcome, Asking):
+                log.info("Step %d of %d (%s): asked first", i + 1, len(steps), call.tool.value)
+                return replace(self._open_question(replace(outcome, left=left)), volume=volume)
+            log.info("Step %d of %d (%s): %s", i + 1, len(steps), call.tool.value, "done" if done else "not done")
+            lines.append(outcome)
+            if not done:
+                lines += _left_undone(left)
+                break
+            if call.tool is Tool.SET_VOLUME:
+                volume = _volume_spec(call.value)
+            if left:
+                self._pause(_SETTLE_S.get(call.tool, _SETTLE_DEFAULT_S))
+        return Report(tuple(lines), volume=volume)
+
+    def _attempt[T](self, step: Callable[[], T], what: str) -> tuple[T | str, bool]:
+        """What a step returned and True, or the line that says why it didn't happen and False."""
+        try:
+            return step(), True
+        except NotDone as exc:
+            return str(exc), False
+        except MacLinkError as exc:
+            log.info("Ippoko.app answered %s", exc.error.value)
+            if exc.error is MacError.NO_PERMISSION:
+                return computer_use.blocked_line(("accessibility",)), False
+            return f"Couldn't {what}: {_WHY[exc.error]}.", False
+        except Exception as exc:
+            log.warning("A step failed (%s)", type(exc).__name__)
+            return f"Couldn't {what}: something went wrong.", False
+
+    def _do(self, call: Call, order: Order, *, more: bool) -> str | Asking:
+        """`more`: another step follows, and needs this one to have taken effect."""
+        value = call.value
+        match call.tool:
+            case Tool.OPEN_APP:
+                apps = self._link.apps()
+                app = _the_one(value, match_app(value, (*apps.running, *apps.installed), apps.running), "opened")
+                self._link.open_app(app.bundle)
+                if more:
+                    self._wait_for_front(app)
+                return f"Opened {app.name}."
+            case Tool.QUIT_APP:
+                apps = self._link.apps()
+                if not (found := match_app(value, apps.running)) and (closed := match_app(value, apps.installed)):
+                    raise NotDone(f"{closed[0].name} isn't open, so there was nothing to quit.")
+                app = _the_one(value, found, "quit")
+                self._link.quit_app(app.bundle)
+                return f"Quit {app.name}."
+            case Tool.OPEN_URL:
+                address = urlsplit(value)
+                if address.scheme not in ("http", "https") or not address.hostname:
+                    raise NotDone("That isn't a web address, so nothing was opened.")
+                self._link.open_url(value)
+                return f"Opened {address.hostname.removeprefix('www.')} in the browser."
+            case Tool.PRESS_KEYS:
+                combo = value.lower().replace(" ", "")
+                front = self._link.apps().front
+                if guard.keys_are_dangerous(self._brain, combo, front):
+                    here, _ = self._look()
+                    return self._ask(guard.keys_question(combo, here.app), Keys(combo), here)
+                return self._press_keys(combo, front)
+            case Tool.TYPE_TEXT:
+                self._link.type_text(" ".join(value.splitlines()))  # a line break would send a chat message
+                return f'Typed "{value}".'
+            case Tool.SET_VOLUME:
+                spec = _volume_spec(value)
+                if not spec:
+                    raise NotDone(f'"{value}" isn\'t a volume, so the volume stayed as it was.')
+                return self._set_volume(spec)
+            case Tool.MEDIA:
+                return self._control_media(value)
+            case Tool.MOUSE:
+                return self._use_mouse(value, order)
+        raise AssertionError(call.tool)
+
+    def _control_media(self, action: str) -> str:
+        action = "next" if action == "skip" else action  # the model repeats "skip this song"
+        if action not in MEDIA_ACTIONS:
+            raise NotDone("That isn't something a music player can do, so nothing changed.")
+        if (player := control_player(action)) is None:
+            self._link.media("play" if action == "pause" else action)  # the play key also pauses
+            return f"Pressed the {'play and pause' if action in ('play', 'pause') else action} media key."
+        app, took_it = player
+        if not took_it:
+            raise NotDone(f"{app} didn't take the command, so the music is as it was.")
+        return f"Told {app}: {action}."
+
+    # --- The mouse ---------------------------------------------------------------------------------
+
+    def _use_mouse(self, instruction: str, order: Order) -> str | Asking:
+        gesture = read_gesture(instruction)
+        if gesture is None:
+            raise NotDone("Couldn't tell which one thing to click, drag or scroll, so nothing was done.")
+        if gesture.plain_scroll:
+            try:
+                self._link.scroll(gesture.plain_scroll)
+                return f"Scrolled {'to the ' if gesture.plain_scroll in ('top', 'bottom') else ''}{gesture.plain_scroll}."
+            except MacLinkError as exc:
+                if exc.error is not MacError.NO_ANSWER:
+                    raise
+        try:
+            here, screen = self._look()
+        except MacLinkError as exc:
+            if exc.error is not MacError.NO_ANSWER:
+                raise
+            here, screen = None, None
+        if gesture.click is not None and screen is not None and screen.labelled:
+            line = pick(self._brain, list_controls(screen), order.names_button_as(gesture))
+            check_cancelled()
+            if line is None:
+                raise NotDone(f"Nothing on the screen in {screen.app} fits that, so nothing was clicked.")
+            return self._press(screen, line, gesture.click, order.said)
+        return self._point(gesture, here, order.said)
+
+    def _press(self, screen: Screen, line: Line, kind: ClickKind, said: str) -> str | Asking:
+        """Click it, or ask first when that can't be taken back."""
+        spot = guard.look_around(line, screen)
+        if kind is ClickKind.RIGHT or not guard.is_dangerous(self._brain, spot):
+            return self._click(screen, line, kind)
+        if guard.names(said, spot) or guard.wants(self._brain, said):
+            return self._ask(guard.click_question(line, spot), Press(line.text, spot, kind), _place(screen))
+        raise NotDone(
+            f"Nothing was clicked: the closest match in {screen.app} was {_called(line)}, which can't be taken back, and they didn't "
+            "clearly ask for that."
+        )
+
+    def _click(self, screen: Screen, line: Line, kind: ClickKind) -> str:
+        self._link.click(screen.snapshot, line.control.id, kind)
+        verb = {ClickKind.CLICK: "Clicked", ClickKind.DOUBLE: "Double-clicked", ClickKind.RIGHT: "Right-clicked"}[kind]
+        return f"{verb} {_called(line)} in {screen.app}."
+
+    def _point(self, gesture: Gesture, here: Place | None, said: str) -> str | Asking:
+        if computer_use.unavailable_reason(self._config):
+            where = here.app if here is not None else "The app in front"
+            raise NotDone(
+                f"Nothing was clicked: {where} doesn't share its button names with Ippoko, and this Mac has too little memory for "
+                "the model that finds them by eye."
+                if gesture.click
+                else "Nothing was done: this Mac has too little memory for the model that drags and scrolls to things."
+            )
+        can_undo = gesture.click is ClickKind.RIGHT or gesture.verb == "Scroll"
+        if not can_undo and (re.search(r"\b(?:trash|bin)\b", gesture.text, re.IGNORECASE) or guard.wants(self._brain, said)):
+            return self._ask(f"{gesture.text}?", Point(gesture), here)
+        return computer_use.run(gesture.text, self._config)
+
+    # --- Helpers -----------------------------------------------------------------------------------
+
+    def _ask(self, question: str, act: Press | Keys | Point, place: Place | None) -> Asking:
+        return Asking(question, act, place, self._clock() + QUESTION_LASTS_S)
+
+    def _press_keys(self, combo: str, app: str) -> str:
+        self._link.press_keys(combo)
+        return f"Pressed {combo} in {app}."
+
+    def _look(self) -> tuple[Place, Screen | None]:
+        """Where the user is, and the front window when there is one."""
+        try:
+            screen = self._link.read_screen()
+            return _place(screen), screen
+        except MacLinkError as exc:
+            if exc.error is not MacError.NO_WINDOW:
+                raise
+            return Place(self._link.apps().front, "", ""), None
+
+    def _apps(self) -> Apps | None:
+        """None when no Ippoko.app is there to ask."""
+        try:
+            return self._link.apps()
+        except MacLinkError as exc:
+            log.debug("No list of apps: %s", exc.error.value)
+            return None
+
+    def _wait_for_front(self, app: App) -> None:
+        deadline = self._clock() + FRONT_WAIT_S
+        while self._link.apps().front != app.name:
+            if self._clock() >= deadline:
+                raise NotDone(f"Opened {app.name}, but it didn't come to the front.")
+            self._pause(0.1)
+
+
+def _place(screen: Screen) -> Place:
+    return Place(screen.app, screen.bundle, screen.window)
+
+
+def _the_one(spoken: str, found: tuple[App, ...], done: str) -> App:
+    if len(found) == 1:
+        return found[0]
+    if found:
+        raise NotDone(f'"{spoken}" could be {" or ".join(app.name for app in found)}, so nothing was {done}. Ask which one they mean.')
+    raise NotDone(f'No app called "{spoken}" was found on this Mac, so nothing was {done}.')
+
+
+def _volume_spec(change: str) -> str:
+    return "0" if change.lower() == "mute" else canonical_volume_spec(change)
+
+
+def _called(line: Line) -> str:
+    return f'the "{line.name[:80]}" {line.control.kind}' if line.name else f"the {line.control.kind}"
+
+
+def _left_undone(left: tuple[Call, ...]) -> list[str]:
+    if not left:
+        return []
+    return [f"The rest of the order was not done: {', then '.join(_TRY[call.tool].format(call.value) for call in left)}."]

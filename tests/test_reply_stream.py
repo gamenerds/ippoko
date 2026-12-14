@@ -163,7 +163,8 @@ def talk(daemon_env, monkeypatch: pytest.MonkeyPatch):  # noqa: ANN001, ANN201
     def start(brain: ScriptedBrain) -> SimpleNamespace:
         d.local_brain = brain
         d.t3 = T3CodeClient(cfg, daemon_env.memory, d.registry, local_brain=brain)
-        d.t3.prewarm_local_hub = MagicMock()
+        d.t3.prewarm_local_hub = d.t3.prepare_mac_control = MagicMock()
+        hub = d.t3._get_local_hub()
         out: list[object] = []
 
         def run() -> None:
@@ -181,7 +182,7 @@ def talk(daemon_env, monkeypatch: pytest.MonkeyPatch):  # noqa: ANN001, ANN201
             assert not [t.name for t in threading.enumerate() if t.name.startswith("hub-reply")], "a worker thread was left behind"
             return out[0]
 
-        return SimpleNamespace(join=join, hub=d.t3._get_local_hub(), voice=voice, d=d, brain=brain)
+        return SimpleNamespace(join=join, hub=hub, voice=voice, d=d, brain=brain)
 
     yield start
     d._turn_cancel.set()  # after a failed test: a worker still writing would keep pytest from exiting

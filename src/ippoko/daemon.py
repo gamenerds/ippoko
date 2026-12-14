@@ -900,6 +900,7 @@ class IppokoDaemon:
             self._current_reply_id = str(self._reply_seq)
         reply_id = self._current_reply_id
         self._note_spoken(f"{self._last_assistant_line} {text}" if append_reply else text)
+        self.t3.drop_mac_question(unless=text)
         if capture_reply:
             queued = self._take_queued_speech()
         else:
@@ -1020,6 +1021,7 @@ class IppokoDaemon:
         self._set_idle_state()
 
     def _close_session(self) -> None:
+        self.t3.drop_mac_question()
         self._wake_alarm_session = False
         self._in_session = self._session_checkin_sent = False
         self._set_idle_state()
@@ -1050,6 +1052,7 @@ class IppokoDaemon:
         return self._in_session or self.config.conversation.mode == "always_on"
 
     def _go_quiet(self, reason: str, *, quiet_checkins: bool = False) -> None:
+        self.t3.drop_mac_question()
         self._in_session = self._session_checkin_sent = self._wake_alarm_session = False
         self._drain_audio()
         with contextlib.suppress(Exception):
@@ -1302,6 +1305,7 @@ class IppokoDaemon:
             if play_ack:
                 self._play(self.config.audio.ack_sound)
             self.t3.prewarm_local_hub(background=True)
+            self.t3.prepare_mac_control()
             if push_to_talk:
                 user_text, reason = self._listen_push_to_talk(prefix_audio=prefix_audio)
             else:
@@ -1328,6 +1332,7 @@ class IppokoDaemon:
             cleaned = strip_leading_wake_word(split_at_stop_phrase(user_text, self.config.stt.stop_phrase)[1], name)
             if not cleaned or is_cancel_phrase(cleaned, name):
                 log.info("Cancelled utterance (%r)", user_text)
+                self.t3.drop_mac_question()
                 if triggered_by_wake:
                     self._play(self.config.audio.cancel_sound)
                 self._reset_mic()
@@ -1342,6 +1347,7 @@ class IppokoDaemon:
                     return self._respond(cleaned, reason, push_to_talk=push_to_talk)
             except TurnCancelled:
                 log.info("Thinking cancelled from the orb (%r).", cleaned)
+                self.t3.drop_mac_question()
                 # As if it had not been said: a reply window that was open starts over, standby stays standby
                 self._in_session = was_in_session
                 self._session_last_activity = time.monotonic()
@@ -1365,6 +1371,7 @@ class IppokoDaemon:
                     return self._respond(text, "typed", push_to_talk=True)
             except TurnCancelled:
                 log.info("Thinking cancelled from the orb (typed %r).", text)
+                self.t3.drop_mac_question()
                 self._in_session = was_in_session
                 self._session_last_activity = time.monotonic()
                 self._reset_mic()

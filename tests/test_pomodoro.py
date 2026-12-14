@@ -431,7 +431,7 @@ def pomodoro_daemon(daemon_env, clock: Clock):  # noqa: ANN201
 
 
 def _hub_calls(d) -> list:  # noqa: ANN001
-    return [c for c in d.t3.mock_calls if c[0] != "prewarm_local_hub"]
+    return [c for c in d.t3.mock_calls if c[0] not in ("prewarm_local_hub", "prepare_mac_control")]
 
 
 def test_voice_pomodoro_commands_are_answered_locally(pomodoro_daemon) -> None:

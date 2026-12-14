@@ -394,6 +394,25 @@ class T3CodeClient:
         else:
             run()
 
+    def prepare_mac_control(self) -> None:
+        """Get ready for an order on this Mac while the user still talks, on a thread of its own."""
+        if not self.uses_local_hub or self._local_brain is None or not self.config.computer_use.enabled:
+            return
+        mac = self._get_local_hub().mac
+
+        def run() -> None:
+            try:
+                mac.prepare()
+            except Exception as exc:
+                log.warning("Could not prepare for an order on this Mac (%s)", type(exc).__name__)
+
+        threading.Thread(target=run, name="mac-prepare", daemon=True).start()
+
+    def drop_mac_question(self, *, unless: str = "") -> None:
+        """The conversation is over, or something other than the question (`unless`) was said: a "yes" no longer answers it."""
+        if self._local_hub is not None:
+            self._local_hub.mac.drop_question(unless=unless)
+
     def invalidate_local_hub_cache(self) -> None:
         if self._local_hub is not None:
             self._local_hub.invalidate_warm_cache()
