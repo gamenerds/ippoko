@@ -1,7 +1,8 @@
 """What the brain asks Ippoko.app to do on this Mac, and what the app answers.
 
 Ippoko.app holds the macOS permission, so it reads the screen and acts; the brain decides. A request is one control-socket
-line, `{"type": "mac_request", "id", "op", **arguments}`. The app answers every request with one
+line, `{"type": "mac_request", "id", "op", "within", **arguments}`. `within` is how many seconds the brain waits for the
+answer; the app does nothing for a request it gets to later than that. It answers every request with one
 `{"type": "mac_reply", "id", "error", "detail", **fields}`, where `error` is "" or a `MacError` value. Frames are in global
 points, top left origin. `tests/fixtures/mac_link.json` holds one example of each message; both sides' tests read it.
 """

@@ -83,7 +83,7 @@ struct SettingsView: View, AppControls {
                        Binding(state.musicComments) { update(\.musicComments, $0, "set_music_comments", ["enabled": $0]) })
                 Toggle("Floating status orb", isOn: orb)
             }
-            section("Computer Use", footer: "Runs on this Mac. Needs Screen Recording and Accessibility in System Settings → Privacy & Security.") {
+            section("Computer Use", footer: "Runs on this Mac. Needs \(MacPermission.name()) in System Settings → Privacy & Security, and Screen Recording for apps that don't label their buttons.") {
                 computerUseRow
             }
             section("Morning Wake-Up", footer: "Between \(AppState.clockLabel(state.wakeEarliest)) and \(AppState.clockLabel(state.wakeLatest)). You can also just say “wake me up at 8 tomorrow” (that morning only) or “set my alarm for 6:30 every day”.") {
@@ -426,12 +426,20 @@ struct SettingsView: View, AppControls {
     private var computerUseRow: some View {
         let cu = state.computerUse
         return VStack(alignment: .leading, spacing: 6) {
-            toggle("Click and scroll by voice",
-                   "Say “click the send button” or “scroll down to the comments” and \(state.assistantName) moves the mouse. One gesture at a time.",
-                   Binding(cu.enabled && cu.usable) { on in update(\.computerUse.enabled, on, "set_computer_use", ["enabled": on]) })
-                .disabled(!cu.usable || !state.backendConnected)
-            if let why = cu.usable ? cu.lowFreeNote(availableBytes: AppMemory.availableRAMBytes()) : "Off: " + cu.unavailable {
-                Label(why, systemImage: "memorychip").font(.caption).foregroundStyle(.orange)
+            toggle("Control this Mac by voice",
+                   "\(state.assistantName) clicks, types, scrolls and opens apps for you. Say “close Spotify” or “click the send button”.",
+                   Binding(cu.enabled) { on in update(\.computerUse.enabled, on, "set_computer_use", ["enabled": on]) })
+                .disabled(!state.backendConnected)
+            if cu.enabled && !state.controlAllowed {
+                HStack {
+                    Label("\(MacPermission.name()) is off, so \(state.assistantName) can't click or type.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange)
+                    Spacer()
+                    Button("Open System Settings") { NSWorkspace.shared.open(MacPermission.settingsPane) }.controlSize(.small)
+                }
+            }
+            if let note = cu.unlabelledAppsNote(availableBytes: AppMemory.availableRAMBytes()) {
+                Text(note).font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -628,6 +636,7 @@ final class SettingsWindowController {
             window?.center()
         }
         app.send("refresh_local_models")  // not in onAppear: that doesn't fire again when a closed window reopens
+        app.appState.controlAllowed = MacPermission.isOn
         window?.title = "\(app.appState.assistantName) Settings"
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)

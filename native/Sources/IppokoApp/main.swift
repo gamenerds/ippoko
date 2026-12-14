@@ -63,6 +63,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     private var activityWindow: ActivityWindowController!
     private var whatsNewWindow: WhatsNewWindowController!
     private(set) var bridge: BridgeServer!
+    private let macControl = MacControl()
     private var hotkeys: HotkeyManager?
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
@@ -181,6 +182,9 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                 self.appState.forgetBackendWork()
             }
         }
+        macControl.start()
+        // The first value is only the default; the next one is what the user chose.
+        s.$computerUse.dropFirst().map(\.enabled).removeDuplicates().sink { [macControl] in macControl.setComputerUse($0) }.store(in: &cancellables)
         bridge.onControlMessage = { [weak self] data in self?.handleBackendMessage(data) }
         bridge.onBackendExited = { UpdateWatchdog.backendExited() }
 
@@ -225,6 +229,10 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         observe("com.ippoko.debug.levelReport") { $0.audioEngine.startLevelReport(seconds: 6) }
         observe("com.ippoko.debug.restartAudio") { $0.audioEngine.scheduleRestart(reason: "debug", preferredMicUID: $0.appState.preferredMicUID) }
         observe("com.ippoko.debug.toggleAEC") { $0.setAEC(!$0.appState.aecEnabled) }
+        // macOS posts this when the user changes the permission, a moment before the app can see it.
+        observe("com.apple.accessibility.api") { app in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { app.appState.controlAllowed = MacPermission.isOn }
+        }
         observe("com.apple.screenIsUnlocked") {
             $0.refreshStatusItem(reason: "screen unlocked")
             $0.recheckMicPermission()
@@ -232,7 +240,10 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { recheckMicPermission() }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        recheckMicPermission()
+        appState.controlAllowed = MacPermission.isOn
+    }
 
     /// AVAudioEngine silently delivers zeros without mic permission, so ask explicitly first.
     private func startAudioWhenAuthorized() {
@@ -274,6 +285,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
     /// Quit cleanup. A relaunch that is underway hands the mic straight over: flipping the system default input back and
     /// forth within a second upsets Core Audio. Quitting during the rebuild before it still restores the input.
     func cleanupForExit() {
+        macControl.stop()
         hotkeys?.stop()
         audioEngine?.stopSync()
         bridge?.stop()
@@ -614,6 +626,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
                 self?.appState.avatarSpeech.send(.stopped)
                 self?.appState.updateTranscript(at: now) { $0.stopAll(at: now) }
             }
+        case "mac_request": macControl.handle(data) { [weak self] in self?.bridge.sendControl($0) }
         default:
             DispatchQueue.main.async { [weak self] in self?.apply(msg) }
         }
@@ -1033,7 +1046,8 @@ func renderUISnapshots(to dir: String) {
     render("settings_24gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 3300))
     main.totalRamBytes = 8 * 1_073_741_824
     main.computerUse = ComputerUseState(enabled: true, unavailable: "Needs a Mac with at least 16 GB of RAM: the pointer model peaks near 1.9 GB on top of Dopa's own models, macOS and your apps. This Mac has 8 GB.")
-    render("settings_8gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 3300))
+    main.controlAllowed = false
+    render("settings_8gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 3400))
     render("orb", FloatingOrbView(state: speaking(), onTap: {}))
     render("orb_tooltip", OrbTooltipView(state: speaking()))
     render("orb_tooltip_expanded", OrbTooltipView(state: speaking(showAll: true)))
@@ -1102,6 +1116,9 @@ if let idx = CommandLine.arguments.firstIndex(of: "--render-ui"), idx + 1 < Comm
 }
 if let idx = CommandLine.arguments.firstIndex(of: "--render-avatar"), idx + 1 < CommandLine.arguments.count {
     AvatarRenderCheck.run(to: CommandLine.arguments[idx + 1])
+}
+if let idx = CommandLine.arguments.firstIndex(of: "--mac-request"), idx + 2 < CommandLine.arguments.count {
+    MacControl.run(requests: CommandLine.arguments[idx + 1], replies: CommandLine.arguments[idx + 2])
 }
 let delegate = IppokoAppDelegate()
 NSApplication.shared.delegate = delegate

@@ -10,21 +10,23 @@ final class ComputerUseStateTests: XCTestCase {
         return try decoder.decode(ComputerUseState.self, from: Data(json.utf8))
     }
 
-    func testDecodesWhatTheBrainSends() throws {
-        let cu = try decode(#"{"enabled": true, "unavailable": "Needs a Mac with at least 16 GB of RAM.", "min_free_gb": 3.9}"#)
+    func testAMacTooSmallForThePointerModelStaysOnAndSaysWhatItMisses() throws {
+        let cu = try decode(#"{"enabled": true, "unavailable": "This Mac has 8 GB.", "min_free_gb": 3.9}"#)
         XCTAssertTrue(cu.enabled)
-        XCTAssertFalse(cu.usable)
         XCTAssertEqual(cu.minFreeGb, 3.9)
+        XCTAssertEqual(cu.unlabelledAppsNote(availableBytes: 2 * gib), "This Mac has 8 GB.")
     }
 
-    func testWarnsOnlyWhenOnAndTooLittleIsFreeRightNow() {
+    func testSaysSoWhenTooLittleIsFreeRightNow() {
         let on = ComputerUseState(enabled: true, unavailable: "", minFreeGb: 3.9)
-        XCTAssertEqual(on.lowFreeNote(availableBytes: 2 * gib),
-                       "Only 2.0 GB free right now; it needs about 4 GB to start. Closing some apps frees it up.")
-        XCTAssertNil(on.lowFreeNote(availableBytes: 6 * gib))
-        XCTAssertNil(on.lowFreeNote(availableBytes: nil))
-        XCTAssertNil(ComputerUseState(enabled: false, unavailable: "", minFreeGb: 3.9).lowFreeNote(availableBytes: 2 * gib))
-        XCTAssertNil(ComputerUseState(enabled: true, unavailable: "too small", minFreeGb: 3.9).lowFreeNote(availableBytes: 2 * gib),
-                     "a Mac that can't run it at all says that instead")
+        XCTAssertEqual(on.unlabelledAppsNote(availableBytes: 2 * gib),
+                       "Clicking in apps that don't label their buttons needs about 4 GB free, and only 2.0 GB is free right now.")
+        XCTAssertNil(on.unlabelledAppsNote(availableBytes: 6 * gib))
+        XCTAssertNil(on.unlabelledAppsNote(availableBytes: nil))
+    }
+
+    func testSaysNothingWhileOff() {
+        XCTAssertNil(ComputerUseState(enabled: false, unavailable: "", minFreeGb: 3.9).unlabelledAppsNote(availableBytes: 2 * gib))
+        XCTAssertNil(ComputerUseState(enabled: false, unavailable: "This Mac has 8 GB.", minFreeGb: 3.9).unlabelledAppsNote(availableBytes: nil))
     }
 }

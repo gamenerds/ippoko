@@ -1,15 +1,15 @@
 {
   "requests": [
-    {"type": "mac_request", "id": "a1", "op": "read_screen"},
-    {"type": "mac_request", "id": "a2", "op": "click", "snapshot": 7, "control": 1, "kind": "double"},
-    {"type": "mac_request", "id": "a3", "op": "scroll", "direction": "down"},
-    {"type": "mac_request", "id": "a4", "op": "press_keys", "combo": "cmd+shift+t"},
-    {"type": "mac_request", "id": "a5", "op": "type_text", "text": "see you tomorrow"},
-    {"type": "mac_request", "id": "a6", "op": "apps"},
-    {"type": "mac_request", "id": "a7", "op": "open_app", "bundle": "com.apple.Notes"},
-    {"type": "mac_request", "id": "a8", "op": "quit_app", "bundle": "com.spotify.client"},
-    {"type": "mac_request", "id": "a9", "op": "open_url", "url": "https://www.youtube.com"},
-    {"type": "mac_request", "id": "b1", "op": "media", "action": "next"}
+    {"type": "mac_request", "id": "a1", "op": "read_screen", "within": 6},
+    {"type": "mac_request", "id": "a2", "op": "click", "within": 4, "snapshot": 7, "control": 1, "kind": "double"},
+    {"type": "mac_request", "id": "a3", "op": "scroll", "within": 4, "direction": "down"},
+    {"type": "mac_request", "id": "a4", "op": "press_keys", "within": 4, "combo": "cmd+shift+t"},
+    {"type": "mac_request", "id": "a5", "op": "type_text", "within": 4, "text": "see you tomorrow"},
+    {"type": "mac_request", "id": "a6", "op": "apps", "within": 4},
+    {"type": "mac_request", "id": "a7", "op": "open_app", "within": 12, "bundle": "com.apple.Notes"},
+    {"type": "mac_request", "id": "a8", "op": "quit_app", "within": 4, "bundle": "com.spotify.client"},
+    {"type": "mac_request", "id": "a9", "op": "open_url", "within": 12, "url": "https://www.youtube.com"},
+    {"type": "mac_request", "id": "b1", "op": "media", "within": 4, "action": "next"}
   ],
   "replies": [
     {

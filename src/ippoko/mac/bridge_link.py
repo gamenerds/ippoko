@@ -12,6 +12,7 @@ T = TypeVar("T")
 
 READ_TIMEOUT_S = 6.0  # an app that hides its labels may need seconds to show them
 ACT_TIMEOUT_S = 4.0
+OPEN_TIMEOUT_S = 12.0  # macOS itself can take this long to start an app
 
 
 class BridgeLink:
@@ -37,20 +38,20 @@ class BridgeLink:
         return _decoded(decode_apps, self._ask("apps"))
 
     def open_app(self, bundle: str) -> None:
-        self._ask("open_app", bundle=bundle)
+        self._ask("open_app", OPEN_TIMEOUT_S, bundle=bundle)
 
     def quit_app(self, bundle: str) -> None:
         self._ask("quit_app", bundle=bundle)
 
     def open_url(self, url: str) -> None:
-        self._ask("open_url", url=url)
+        self._ask("open_url", OPEN_TIMEOUT_S, url=url)
 
     def media(self, action: str) -> None:
         self._ask("media", action=action)
 
     def _ask(self, op: str, timeout_s: float = ACT_TIMEOUT_S, **arguments: Any) -> dict[str, Any]:
         bridge = self._bridge()
-        reply = bridge.ask({"op": op, **arguments}, timeout_s) if bridge is not None else None
+        reply = bridge.ask({"op": op, "within": timeout_s, **arguments}, timeout_s) if bridge is not None else None
         if reply is None:
             raise MacLinkError(MacError.NO_ANSWER, op)
         if error := str(reply.get("error") or ""):
