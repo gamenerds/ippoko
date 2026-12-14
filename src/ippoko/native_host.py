@@ -6,7 +6,7 @@ import signal
 import threading
 from typing import Any, Callable
 
-from ippoko import instance_lock
+from ippoko import computer_use, instance_lock
 from ippoko.audio import send_macos_notification
 from ippoko.bridge import NativeBridge
 from ippoko.config import IppokoConfig, parse_hhmm, set_setting
@@ -98,6 +98,9 @@ class NativeHost:
                                "personality": cfg.assistant.personality, "custom_persona": cfg.assistant.custom_persona,
                                "mode": cfg.conversation.mode, "voice": cfg.tts.voice_preset, "update": self.updater.status.to_dict(),
                                "auto_update": cfg.updates.enabled,
+                               "computer_use": {"enabled": cfg.computer_use.enabled,
+                                                "unavailable": computer_use.unavailable_reason(cfg, self._system_memory),
+                                                "min_free_gb": computer_use.MIN_AVAILABLE_GB},
                                "work_hours": {"enabled": bool(cfg.nudges.enabled and cfg.checkin.enabled),
                                               "start": cfg.nudges.work_start, "end": cfg.nudges.work_end}}
         try:
@@ -342,6 +345,12 @@ class NativeHost:
         else:
             _bg(self.updater.allow_downloads, False)
 
+    def _set_computer_use(self, enabled: bool) -> None:
+        """Turning it off also ends a loaded pointer worker, so its memory comes back at once."""
+        set_setting(self.config, "computer_use", "enabled", enabled, source="app")
+        if not enabled:
+            _bg(computer_use.shutdown)
+
     def _update_failed(self, body: str) -> None:
         send_macos_notification(f"{self.config.assistant.name.strip() or 'Dopa'} — Update Failed", body)
 
@@ -384,6 +393,7 @@ class NativeHost:
         "delete_local_model": _delete_local_model,
         "set_music_comments": lambda h, d, m: d.set_music_comments(bool(m.get("enabled", True)), source="app"),
         "set_auto_update": lambda h, d, m: h._set_auto_update(bool(m.get("enabled", True))),
+        "set_computer_use": lambda h, d, m: h._set_computer_use(bool(m.get("enabled", True))),
         "set_muted": lambda h, d, m: d.set_muted(bool(m.get("muted"))),
         "set_mode": lambda h, d, m: str(m.get("mode", "")) in MODES and d.set_mode(str(m["mode"]), source="app"),
         "set_voice": _set_voice,

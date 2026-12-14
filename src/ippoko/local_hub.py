@@ -680,7 +680,7 @@ User: open my calendar and add a meeting at noon
 
 
 def build_tool_planner_prompt(config: IppokoConfig) -> str:
-    pointer_rule, pointer_examples = (POINTER_PLANNER_RULE, POINTER_PLANNER_EXAMPLES) if config.computer_use.enabled else ("", "")
+    pointer_rule, pointer_examples = (POINTER_PLANNER_RULE, POINTER_PLANNER_EXAMPLES) if computer_use.is_on(config) else ("", "")
     return f"""You pick actions for a Mac voice assistant. Another model writes the spoken reply, so never answer, log or describe what the user said. Judge ONLY the last "User:" line (speech recognition, may be garbled).
 Return ONE JSON object with only the actions that line orders. Questions, chat, jokes, stories, roleplay, flirting, feelings, complaints, greetings, thanks and the user's own work need no action: return {{}}.
 
@@ -1154,7 +1154,7 @@ class LocalVoiceHub:
         awake = _awake_from_output(plan)
         if awake is not None and self.brain.judge_awake(spoken_text) is not awake:
             del plan["awake_confirmed"]
-        if (pointer := _pointer_instruction(plan.pop("pointer", None))) and self.config.computer_use.enabled:
+        if (pointer := _pointer_instruction(plan.pop("pointer", None))) and computer_use.is_on(self.config):
             if self.brain.classify_setting(POINTER_JUDGE_PROMPT, heard, max_tokens=3).lower().startswith("point"):
                 plan["pointer"] = pointer
             else:

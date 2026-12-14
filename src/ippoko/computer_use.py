@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import math
 import queue
 import subprocess
 import sys
@@ -23,7 +24,14 @@ from typing import IO, Any
 from ippoko.config import IppokoConfig
 from ippoko.pointer.protocol import Act, Blocked, Message, Ready, Result, decode, encode
 from ippoko.pointer.types import Outcome
-from ippoko.ram import FREE_RAM_HEADROOM_GB, SystemMemory, read_system_memory
+from ippoko.ram import (
+    FREE_RAM_HEADROOM_GB,
+    SYSTEM_RESERVE_GB,
+    SystemMemory,
+    read_system_memory,
+    speech_ram_mb_for,
+    utility_model_ram_gb,
+)
 
 log = logging.getLogger("ippoko.computer_use")
 
@@ -193,6 +201,29 @@ def _read_lines(stream: IO[bytes], into: queue.Queue[bytes | None]) -> None:
 
 
 _worker = PointerWorker()
+
+
+def min_machine_gb(config: IppokoConfig) -> int:
+    """The smallest Mac (total GB) that holds the worker's peak next to the always-on models, speech and everyday apps."""
+    speech_gb = speech_ram_mb_for(config.stt.model) / 1000
+    return math.ceil(SYSTEM_RESERVE_GB + utility_model_ram_gb() + speech_gb + WORKER_PEAK_GB)
+
+
+def unavailable_reason(config: IppokoConfig, memory: SystemMemory | None = None) -> str:
+    """Why this Mac can never run the pointer model, whatever is open; "" when it can."""
+    memory = memory or read_system_memory()
+    needed = min_machine_gb(config)
+    if memory.total_bytes <= 0 or memory.total_gb >= needed:
+        return ""
+    return (
+        f"Needs a Mac with at least {needed} GB of RAM: the pointer model peaks near {WORKER_PEAK_GB:g} GB on top of "
+        f"{config.assistant.name.strip() or 'Dopa'}'s own models, macOS and your apps. This Mac has {memory.total_gb:.0f} GB."
+    )
+
+
+def is_on(config: IppokoConfig) -> bool:
+    """Turned on, and this Mac has the RAM for it."""
+    return config.computer_use.enabled and not unavailable_reason(config)
 
 
 def run(instruction: str, config: IppokoConfig) -> str:

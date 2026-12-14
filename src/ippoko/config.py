@@ -96,7 +96,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
     "activity": ("ActivityConfig", dict(enabled=False, interval_minutes=5, keep_days=14, private_apps=[])),
     "updates": ("UpdatesConfig", dict(enabled=True)),
     "pomodoro": ("PomodoroConfig", dict(work_minutes=15, break_minutes=5)),
-    "computer_use": ("ComputerUseConfig", dict(enabled=False, idle_minutes=5, timeout_s=15.0)),
+    "computer_use": ("ComputerUseConfig", dict(enabled=True, idle_minutes=5, timeout_s=15.0)),
 }
 
 _DATA_FILES = {

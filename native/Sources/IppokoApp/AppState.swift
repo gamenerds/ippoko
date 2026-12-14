@@ -213,6 +213,7 @@ final class AppState: ObservableObject {
     @Published var pttHeld = false
     @Published var musicComments = true
     @Published var autoUpdate = true
+    @Published var computerUse = ComputerUseState()
     @Published var wakeEnabled = true
     @Published var wakeTime = "07:00"
     @Published var wakeOnceTime = ""
@@ -434,5 +435,24 @@ final class AppState: ObservableObject {
         let colors: [String: Color] = ["hearing_you": .green, "in_conversation": .cyan, "transcribing": .teal, "thinking": .purple,
                                        "speaking": .blue, "downloading": .blue, "muted": .red, "listening_off": .secondary]
         return colors[daemonState] ?? .primary
+    }
+}
+
+/// Voice clicks: the user's choice, and why this Mac can't run the pointer model when it can't.
+struct ComputerUseState: Decodable, Equatable {
+    var enabled = true
+    /// Why this Mac can never run it, whatever is open; empty when it can.
+    var unavailable = ""
+    /// Free RAM the pointer model needs to start.
+    var minFreeGb = 3.9
+
+    var usable: Bool { unavailable.isEmpty }
+
+    /// Set when it's on but too little RAM is free right now for it to start.
+    func lowFreeNote(availableBytes: Int64?) -> String? {
+        guard enabled, usable, let availableBytes else { return nil }
+        let freeGb = Double(availableBytes) / 1_073_741_824
+        guard freeGb < minFreeGb else { return nil }
+        return String(format: "Only %.1f GB free right now; it needs about %.0f GB to start. Closing some apps frees it up.", freeGb, minFreeGb.rounded(.up))
     }
 }

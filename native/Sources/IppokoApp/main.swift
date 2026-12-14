@@ -23,6 +23,7 @@ private struct BackendMessage: Decodable {
     var speechModels: [SpeechModelOption]?
     var speechDownloading: [String]?
     var wakeModel: WakeModelStatus?
+    var computerUse: ComputerUseState?
     var sizeBytes: Int64?, totalBytes: Int64?
     var state, detail, assistantName, mode, liveMode, liveLabel, voice, focus, music, model, localModel, speechModel: String?
     var kind, label: String?
@@ -711,6 +712,7 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
             if let speechModels = msg.speechModels { s.speechModels = speechModels }
             if let downloading = msg.speechDownloading { s.speechDownloadingIds = Set(downloading) }
             if let wakeModel = msg.wakeModel { s.wakeModel = wakeModel }
+            if let computerUse = msg.computerUse { s.computerUse = computerUse }
             if let update = msg.update { s.update = update }
         case "releases":
             s.releases.items = msg.items ?? []
@@ -1019,7 +1021,7 @@ func renderUISnapshots(to dir: String) {
         }
     }
     let hk = app.hotkeySettings
-    render("settings", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2800))
+    render("settings", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 3300))
     render("menu", MenuBarView(state: main, hotkeys: hk, app: app))
     render("wake_train_sheet", WakeTrainSheet(name: "Dopa", tiers: WakeTrainTierOption.defaults, initialTier: "basic", onStart: { _ in }))
     main.totalRamBytes = 24 * 1_073_741_824  // a smaller Mac: the 30B model can't be used, only deleted
@@ -1028,7 +1030,10 @@ func renderUISnapshots(to dir: String) {
     }
     main.wakeModel = WakeModelStatus(name: "Dopa", status: .custom, tier: "basic", trainedAt: "2026-12-07T13:45:00", holdoutFpPerHr: 0.93,
                                      sizeKb: 402, tiers: cachedTiers, training: nil, trainingDataBytes: 17_465_000_000)
-    render("settings_24gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 2800))
+    render("settings_24gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 3300))
+    main.totalRamBytes = 8 * 1_073_741_824
+    main.computerUse = ComputerUseState(enabled: true, unavailable: "Needs a Mac with at least 16 GB of RAM: the pointer model peaks near 1.9 GB on top of Dopa's own models, macOS and your apps. This Mac has 8 GB.")
+    render("settings_8gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 3300))
     render("orb", FloatingOrbView(state: speaking(), onTap: {}))
     render("orb_tooltip", OrbTooltipView(state: speaking()))
     render("orb_tooltip_expanded", OrbTooltipView(state: speaking(showAll: true)))

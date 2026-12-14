@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -16,6 +17,7 @@ from helpers import wait_for
 from ippoko.config import IppokoConfig, load_config
 from ippoko.local_hub import POINTER_JUDGE_PROMPT, LocalVoiceHub, build_tool_planner_prompt
 from ippoko.memory import MemoryStore
+from ippoko.native_host import NativeHost
 from ippoko.pointer.protocol import PERMISSIONS
 from ippoko.pointer.types import Outcome
 from ippoko.ram import BYTES_PER_GIB, SystemMemory
@@ -23,14 +25,34 @@ from ippoko.registry import ThreadRegistry
 
 FAKE_WORKER = Path(__file__).with_name("fake_pointer_worker.py")
 PLENTY = SystemMemory(36 * BYTES_PER_GIB, 12 * BYTES_PER_GIB)
+EIGHT_GB_MAC = SystemMemory(8 * BYTES_PER_GIB, 3 * BYTES_PER_GIB)
+
+
+@pytest.fixture(autouse=True)
+def roomy_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CI runners have 7 GB; every test runs on a Mac with room for the pointer model unless it says otherwise."""
+    monkeypatch.setattr(cu, "read_system_memory", lambda: PLENTY)
 
 
 # --- Config -----------------------------------------------------------------------------------------
 
 
-def test_computer_use_is_off_until_turned_on() -> None:
+def test_computer_use_is_on_by_default() -> None:
     for cfg in (IppokoConfig(), load_config(Path(__file__).resolve().parents[1] / "config.example.toml")):
-        assert (cfg.computer_use.enabled, cfg.computer_use.idle_minutes, cfg.computer_use.timeout_s) == (False, 5, 15)
+        assert (cfg.computer_use.enabled, cfg.computer_use.idle_minutes, cfg.computer_use.timeout_s) == (True, 5, 15)
+
+
+def test_a_mac_too_small_for_the_pointer_model_never_offers_clicks_and_says_why(
+    tmp_path: Path, clicks: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cu, "read_system_memory", lambda: EIGHT_GB_MAC)
+    brain = Brain({"pointer": 'Click the "Send" button'})
+    _send(tmp_path, brain)
+    assert clicks == [] and brain.judged == []
+    assert "pointer" not in brain.planner_prompts[0]
+    reason = cu.unavailable_reason(IppokoConfig(root_dir=tmp_path))
+    assert "at least 16 GB" in reason and "This Mac has 8 GB" in reason
+    assert cu.unavailable_reason(IppokoConfig(root_dir=tmp_path), SystemMemory(16 * BYTES_PER_GIB)) == ""
 
 
 # --- Planner and judge ------------------------------------------------------------------------------
@@ -108,8 +130,40 @@ def test_turned_off_the_planner_prompt_is_byte_identical_to_before_computer_use(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(hub_mod, "_known_project_aliases", lambda _cfg: "ippoko, web app")
-    prompt = build_tool_planner_prompt(IppokoConfig(root_dir=tmp_path))
+    cfg = IppokoConfig(root_dir=tmp_path)
+    cfg.computer_use.enabled = False
+    prompt = build_tool_planner_prompt(cfg)
     assert hashlib.sha256(prompt.encode()).hexdigest() == "05263444499df55f52e2f83e59ca0c0601c39b23c39881008b7c3e5340fc293e"
+
+
+# --- The Settings toggle ---------------------------------------------------------------------------
+
+
+def test_the_settings_toggle_saves_the_choice_and_turning_it_off_frees_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("IPPOKO_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text("[assistant]\nname = 'Mika'\n")
+    stopped: list[bool] = []
+    monkeypatch.setattr(cu, "shutdown", lambda: stopped.append(True))
+    host = NativeHost(load_config(None), "/tmp/x-audio.sock", "/tmp/x-ctrl.sock", system_memory=PLENTY)
+    host.bridge.send, host.daemon = MagicMock(), MagicMock()
+    assert host._meta()["computer_use"] == {"enabled": True, "unavailable": "", "min_free_gb": cu.MIN_AVAILABLE_GB}
+
+    host._on_message({"type": "set_computer_use", "enabled": False})
+    assert load_config(None).computer_use.enabled is False and host._meta()["computer_use"]["enabled"] is False
+    assert wait_for(lambda: stopped == [True])
+
+    host._on_message({"type": "set_computer_use", "enabled": True})
+    assert load_config(None).computer_use.enabled is True and host._meta()["computer_use"]["enabled"] is True
+    assert stopped == [True], "turning it on loads nothing until the first order"
+
+
+def test_settings_hear_why_a_small_mac_cant_use_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("IPPOKO_HOME", str(tmp_path))
+    host = NativeHost(load_config(None), "/tmp/x-audio.sock", "/tmp/x-ctrl.sock", system_memory=EIGHT_GB_MAC)
+    state = host._meta()["computer_use"]
+    assert state["enabled"] is True and "This Mac has 8 GB" in state["unavailable"]
 
 
 # --- The worker -------------------------------------------------------------------------------------

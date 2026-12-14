@@ -83,6 +83,9 @@ struct SettingsView: View, AppControls {
                        Binding(state.musicComments) { update(\.musicComments, $0, "set_music_comments", ["enabled": $0]) })
                 Toggle("Floating status orb", isOn: orb)
             }
+            section("Computer Use", footer: "Runs on this Mac. Needs Screen Recording and Accessibility in System Settings → Privacy & Security.") {
+                computerUseRow
+            }
             section("Morning Wake-Up", footer: "Between \(AppState.clockLabel(state.wakeEarliest)) and \(AppState.clockLabel(state.wakeLatest)). You can also just say “wake me up at 8 tomorrow” (that morning only) or “set my alarm for 6:30 every day”.") {
                 toggle("Wake me up every morning", "\(name) keeps at it, a little louder each time, until you say you're up.",
                        Binding(state.wakeEnabled) { update(\.wakeEnabled, $0, "set_wake_enabled", ["enabled": $0]) })
@@ -418,6 +421,19 @@ struct SettingsView: View, AppControls {
     private func badge(_ text: String, _ tint: Color) -> some View {
         Text(text).font(.system(size: 9, weight: .bold)).padding(.horizontal, 5).padding(.vertical, 2)
             .background(tint.opacity(0.2)).foregroundStyle(tint).clipShape(Capsule())
+    }
+
+    private var computerUseRow: some View {
+        let cu = state.computerUse
+        return VStack(alignment: .leading, spacing: 6) {
+            toggle("Click and scroll by voice",
+                   "Say “click the send button” or “scroll down to the comments” and \(state.assistantName) moves the mouse. One gesture at a time.",
+                   Binding(cu.enabled && cu.usable) { on in update(\.computerUse.enabled, on, "set_computer_use", ["enabled": on]) })
+                .disabled(!cu.usable || !state.backendConnected)
+            if let why = cu.usable ? cu.lowFreeNote(availableBytes: AppMemory.availableRAMBytes()) : "Off: " + cu.unavailable {
+                Label(why, systemImage: "memorychip").font(.caption).foregroundStyle(.orange)
+            }
+        }
     }
 
     private func section<Content: View>(_ title: String, footer: String? = nil, @ViewBuilder _ content: () -> Content) -> some View {
