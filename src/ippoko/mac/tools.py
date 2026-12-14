@@ -33,15 +33,24 @@ User: i always open the wrong folder -> chat
 User: remember my sister's birthday is in may -> do
 User: what did i plan for today -> chat
 User: make a landing page for my game -> do
-User: how is the landing page going -> chat"""
+User: how is the landing page going -> chat
+User: scroll down a bit -> do
+User: type see you at noon -> do
+User: write running a bit late -> do
+User: i have to write an essay -> chat"""
 
 TOOLS_RULES = """You turn the user's order to a Mac voice assistant (speech recognition, may be garbled) into tool calls. You only choose the tools; other programs carry them out, and the one behind `mouse` sees the screen and finds its target by itself. So always call a tool for an order, and never say you can't.
 
-Call one tool for EACH part of the order, all in this one reply, in the order the user said them: "close Mail and open Maps" is two calls. Prefer a direct tool; use `mouse` for buttons, links, files and anything else on the screen. Add nothing that was not ordered. Call a tool only for a specific order or request. If the message is a complaint, question, wish, plan of their own or remark, call no tool even when an action would help, and reply: chat"""
+Call one tool for EACH part of the order, all in this one reply, in the order the user said them: "close Mail and open Maps" is two calls. Prefer a direct tool; use `mouse` for buttons, links, files and anything else on the screen. Add nothing that was not ordered. Every order has a tool, however short it is. Only if the message is no order at all, such as a complaint or a question, call none and reply: chat"""
 
 TOOLS_CACHE = "mac-tools"
 MEDIA_ACTIONS = ("play", "pause", "next", "previous")
 _LAST_LINE_CHARS = 300
+_CONTROL_CHARS = 130
+_ON_SCREEN = (
+    "[The closest match on the screen is {}. Call `mouse` if that does what they said. But a whole tab or window is closed, opened "
+    "or minimized with `press_keys`, and an app they name is opened or quit with `open_app` or `quit_app`.]"
+)
 
 
 class Tool(StrEnum):
@@ -59,7 +68,6 @@ class Tool(StrEnum):
 
 
 HUB_TOOLS = frozenset((Tool.NOTES, Tool.START_BUILD, Tool.MESSAGE_BUILD))  # the hub's planner carries these out
-WITHOUT_LINK = HUB_TOOLS | {Tool.SET_VOLUME, Tool.MOUSE}  # what works when no Ippoko.app is connected
 
 
 @dataclass(frozen=True)
@@ -74,44 +82,49 @@ def _tool(tool: Tool, description: str, argument: str, meaning: str, values: tup
     return {"type": "function", "function": {"name": tool.value, "description": description, "parameters": parameters}}
 
 
-TOOLS = {
-    Tool(schema["function"]["name"]): schema
-    for schema in (
-        _tool(
-            Tool.OPEN_APP, "Open or show an app, such as Calendar, or bring it to the front if it is already running.", "name",
-            "The app's name",
-        ),
-        _tool(Tool.QUIT_APP, "Quit a whole app. Not for a single tab or window.", "name", "The app's name"),
-        _tool(Tool.OPEN_URL, "Open a website in the default browser.", "url", "Full https:// address"),
-        _tool(
-            Tool.PRESS_KEYS,
-            "Press a standard macOS keyboard shortcut in the front app, for anything that has one: closing a tab, reopening a closed "
-            "tab, windows, undo, copy, screenshots.",
-            "keys",
-            "The right shortcut for exactly that, such as cmd+w",
-        ),
-        _tool(Tool.TYPE_TEXT, "Type text where the cursor is.", "text", "Exactly what to type"),
-        _tool(
-            Tool.SET_VOLUME, "Change the Mac's sound volume.", "change",
-            "up (a bit louder), down (a bit quieter), max, mute, *2 (double), *0.5 (half), +50%, -30%, or an exact level from 0 to 100",
-        ),
-        _tool(Tool.MEDIA, "Control the music or video that is playing.", "action", "play, pause, next or previous", MEDIA_ACTIONS),
-        _tool(
-            Tool.MOUSE,
-            "Click, double-click, right-click, drag or scroll something visible on the screen. One gesture per call.",
-            "gesture",
-            'The whole gesture with its target, such as: Click the "Send" button / Drag the "Report" file to the "Work" folder / '
-            'Scroll down until "Reviews" is visible',
-        ),
-        _tool(
-            Tool.NOTES,
-            "Add, change or remove one of the user's goals, schedule blocks, remembered facts or word pronunciations.",
-            "request",
-            "The change, in full",
-        ),
-        _tool(Tool.START_BUILD, "Have a coding agent write, fix or build software.", "task", "What to build or fix"),
-        _tool(Tool.MESSAGE_BUILD, "Pass a message to a coding agent that is already working.", "message", "The message"),
-    )
+TOOL_SCHEMAS = [
+    _tool(
+        Tool.OPEN_APP, "Open or show an app, such as Calendar, or bring it to the front if it is already running.", "name",
+        "The app's name",
+    ),
+    _tool(Tool.QUIT_APP, "Quit a whole app. Not for a single tab or window.", "name", "The app's name"),
+    _tool(Tool.OPEN_URL, "Open a website in the default browser, such as Gmail, YouTube or Reddit.", "url", "Full https:// address"),
+    _tool(
+        Tool.PRESS_KEYS,
+        "Press a standard macOS keyboard shortcut in the front app, for anything that has one: closing a tab, reopening a closed "
+        "tab, windows, undo, copy, screenshots.",
+        "keys",
+        "The right shortcut for exactly that, such as cmd+w, cmd+shift+t to reopen a closed tab, or cmd+[ to go back a page",
+    ),
+    _tool(Tool.TYPE_TEXT, "Type text where the cursor is.", "text", "Exactly what to type"),
+    _tool(
+        Tool.SET_VOLUME, "Change the Mac's sound volume.", "change",
+        "up (a bit louder), down (a bit quieter), max, mute, *2 (double), *0.5 (half), +50%, -30%, or an exact level from 0 to 100",
+    ),
+    _tool(Tool.MEDIA, "Control the music or video that is playing.", "action", "play, pause, next or previous", MEDIA_ACTIONS),
+    _tool(
+        Tool.MOUSE,
+        "Click, double-click, right-click, drag or scroll something visible on the screen. One gesture per call.",
+        "gesture",
+        'The whole gesture with its target, such as: Click the "Send" button / Drag the "Report" file to the "Work" folder / '
+        'Scroll down until "Reviews" is visible / Scroll to the bottom',
+    ),
+    _tool(
+        Tool.NOTES,
+        "Add, change or remove one of the user's goals, schedule blocks, remembered facts or word pronunciations.",
+        "request",
+        "The change, in full",
+    ),
+    _tool(Tool.START_BUILD, "Have a coding agent write, fix or build software.", "task", "What to build or fix"),
+    _tool(Tool.MESSAGE_BUILD, "Pass a message to a coding agent that is already working.", "message", "The message"),
+]
+
+
+# The tool for an argument that only one has: the model sometimes calls `type_text` "type".
+_BY_ARGUMENT = {
+    argument: Tool(tool["function"]["name"])
+    for tool in TOOL_SCHEMAS
+    if (argument := tool["function"]["parameters"]["required"][0]) != "name"  # opening and quitting an app both take one
 }
 
 
@@ -120,24 +133,23 @@ def is_order(brain: LocalBrain, said: str, last_line: str) -> bool:
     return brain.classify_setting(GATE_PROMPT, heard, max_tokens=4).lower().startswith("do")
 
 
-def offered(apps: Apps | None) -> list[dict[str, Any]]:
-    return [schema for tool, schema in TOOLS.items() if apps is not None or tool in WITHOUT_LINK]
-
-
 def tools_prompt(apps: Apps | None, projects: str) -> str:
     front = f"Front app: {apps.front}. Running: {', '.join(app.name for app in apps.running)}.\n" if apps is not None else ""
     return f"{TOOLS_RULES}\n\n{front}The user's software projects (code to build or fix, not apps to open): {projects}."
 
 
-def pick_tools(brain: LocalBrain, said: str, last_line: str, apps: Apps | None, projects: str) -> list[Call]:
-    """One call per part of the order, in its order; none when the model sees no order."""
+def pick_tools(brain: LocalBrain, said: str, last_line: str, apps: Apps | None, projects: str, on_screen: str = "") -> list[Call]:
+    """
+    One call per part of the order, in its order; none when the model sees no order. `on_screen` is the control in the front
+    window that fits what they said best: without it, "back to the inbox" becomes cmd+w.
+    """
     messages = [
         {"role": "system", "content": tools_prompt(apps, projects)},
         *([{"role": "assistant", "content": last_line[-_LAST_LINE_CHARS:]}] if last_line else []),
-        {"role": "user", "content": said},
+        {"role": "user", "content": f"{said}\n\n{_ON_SCREEN.format(on_screen[:_CONTROL_CHARS])}" if on_screen else said},
     ]
     answer = brain.chat(
-        messages, max_tokens=200, temperature=0.0, cache_key=TOOLS_CACHE, slot=CLASSIFIER_SLOT, tools=offered(apps)
+        messages, max_tokens=200, temperature=0.0, cache_key=TOOLS_CACHE, slot=CLASSIFIER_SLOT, tools=TOOL_SCHEMAS
     )
     return parse_calls(answer or "")
 
@@ -148,8 +160,9 @@ def parse_calls(answer: str) -> list[Call]:
     for block in re.findall(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", answer, re.DOTALL):
         try:
             call = json.loads(block)
-            (value,) = call["arguments"].values()
-            calls.append(Call(Tool(call["name"]), str(value).strip()))
+            ((argument, value),) = call["arguments"].items()
+            name = call["name"]
+            calls.append(Call(Tool(name) if name in Tool else _BY_ARGUMENT[argument], str(value).strip()))
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"unreadable tool call ({type(exc).__name__})") from exc
     return calls

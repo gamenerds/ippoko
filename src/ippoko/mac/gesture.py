@@ -26,12 +26,16 @@ class Gesture:
         return _CLICKS.get(self.verb)
 
     @property
+    def target(self) -> frozenset[str]:
+        """The words that say what to scroll to."""
+        return frozenset(re.findall(r"\w+", self.text.lower())) - _PLAIN_SCROLL_WORDS
+
+    @property
     def plain_scroll(self) -> str:
         """The direction of a scroll that names no target, else ""."""
-        words = re.findall(r"\w+", self.text.lower())
-        if self.verb != "Scroll" or not _PLAIN_SCROLL_WORDS.issuperset(words):
+        if self.verb != "Scroll" or self.target:
             return ""
-        return next((direction for direction in _DIRECTIONS if direction in words), "")
+        return next((direction for direction in _DIRECTIONS if re.search(rf"\b{direction}\b", self.text.lower())), "")
 
 
 def read_gesture(instruction: str) -> Gesture | None:

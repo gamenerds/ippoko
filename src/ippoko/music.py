@@ -75,12 +75,15 @@ _PLAYER_COMMANDS = {"play": "play", "pause": "pause", "next": "next track", "pre
 
 
 def control_player(action: str) -> tuple[str, bool] | None:
-    """Tell Spotify or Apple Music to `action`: (app, whether it took it), or None when neither is running."""
-    running = [process for process in ("Spotify", "Music") if _is_running(process)]
-    if not running:
+    """
+    Tell Spotify or Apple Music to `action`: (app, whether it took it). None when that isn't for them: neither is running, or
+    neither is playing and they want to pause or skip what is, such as a video.
+    """
+    player = {"Spotify": "Spotify", "Apple Music": "Music"}.get(get_now_playing().app)
+    if player is None and action == "play":
+        player = next((process for process in ("Spotify", "Music") if _is_running(process)), None)
+    if player is None:
         return None
-    playing = get_now_playing().app if len(running) > 1 else ""
-    player = "Music" if playing == "Apple Music" else running[0]
     return player, run_osascript(f'tell application "{player}" to {_PLAYER_COMMANDS[action]}') is not None
 
 

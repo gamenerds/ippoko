@@ -17,6 +17,7 @@ from ippoko.cancel import check_cancelled
 from ippoko.computer_use import NotDone
 from ippoko.config import IppokoConfig
 from ippoko.mac import guard
+from ippoko.mac.actions import ACTIONS_PROMPT, is_listed_key, names_keys, pick_action, read_combo
 from ippoko.mac.apps import match_app
 from ippoko.mac.danger_prompt import DANGER_PROMPT
 from ippoko.mac.gesture import Gesture, read_gesture
@@ -28,11 +29,11 @@ from ippoko.mac.tools import (
     GATE_PROMPT,
     HUB_TOOLS,
     MEDIA_ACTIONS,
+    TOOL_SCHEMAS,
     TOOLS_CACHE,
     Call,
     Tool,
     is_order,
-    offered,
     pick_tools,
     tools_prompt,
 )
@@ -44,6 +45,13 @@ if TYPE_CHECKING:
 log = logging.getLogger("ippoko.mac")
 
 QUESTION_LASTS_S = 60
+_ANSWER_WORDS = 3  # so few words after a question, such as "yeah do it", answer it and name nothing on the screen
+_MANY_QUITS = 3  # "close everything" lists every app that runs
+_SOUND = re.compile(r"\b(?:volume|sound|loud\w*|quiet\w*)\b", re.IGNORECASE)
+_CLICK = re.compile(r"\b(?:click|tap|drag)\b", re.IGNORECASE)
+_FRONT = re.compile(r"\b(?:it|this|that|these|those|one)\b", re.IGNORECASE)  # what they are looking at
+_DICTATION = re.compile(r"\W*(?:(?:ok|okay|please|now)\W+)*(?:(type)(?: in| out)?|write(?: down| out)?(?! (?:in|into|on|to|under)\b))\W+(.+)", re.IGNORECASE | re.DOTALL)
+_JOINS = re.compile(r"[,;]|\b(?:and|then|also|plus|after|before)\b", re.IGNORECASE)  # between the parts of an order
 FRONT_WAIT_S = 3.0  # an app that was just opened has this long to come to the front before the next step
 _SETTLE_S = {Tool.OPEN_URL: 2.0}  # before the next step reads the screen; a page needs longer than a click
 _SETTLE_DEFAULT_S = 0.4
@@ -71,19 +79,6 @@ _TRY = {
 
 
 @dataclass(frozen=True)
-class Order:
-    said: str
-    last_line: str  # what the assistant said before it
-    parts: int
-
-    def names_button_as(self, gesture: Gesture) -> str:
-        """Their own words find the button best. The model's are for one part of several, and for a yes to the assistant's offer."""
-        quoted = " ".join(re.findall(r'"([^"]*)"', gesture.text)) or gesture.text
-        target, said, offered = (set(re.findall(r"\w+", text.lower())) for text in (quoted, self.said, self.last_line))
-        return gesture.text if self.parts > 1 or (target & offered and not target & said) else self.said
-
-
-@dataclass(frozen=True)
 class Place:
     app: str
     bundle: str
@@ -105,6 +100,11 @@ class Keys:
 
 
 @dataclass(frozen=True)
+class Quit:
+    app: App
+
+
+@dataclass(frozen=True)
 class Point:
     """Let the pointer model do this gesture."""
 
@@ -116,7 +116,7 @@ class Asking:
     """The open question: only a yes to it, in time and at the same place, does `act`."""
 
     question: str
-    act: Press | Keys | Point
+    act: Press | Keys | Quit | Point
     place: Place | None  # None when no Ippoko.app is connected to say
     until: float
     left: tuple[Call, ...] = ()  # the parts of the order after this one
@@ -130,6 +130,7 @@ class Report:
     question: str = ""  # to say word for word instead of a reply
     volume: str = ""  # the volume change that was made
     ask_planner: bool = False  # whether the hub's planner still has to look at what they said
+    unmet: bool = False  # an order that nothing here fits
 
 
 class MacControl:
@@ -161,7 +162,8 @@ class MacControl:
             self._turn_began.clear()
             apps, stop = self._apps(), self._turn_began.is_set
             self._brain.warm(GATE_PROMPT, cache_key=GATE_PROMPT, stop=stop)
-            self._brain.warm(tools_prompt(apps, self._projects()), cache_key=TOOLS_CACHE, stop=stop, tools=offered(apps))
+            self._brain.warm(ACTIONS_PROMPT, cache_key=ACTIONS_PROMPT, stop=stop)
+            self._brain.warm(tools_prompt(apps, self._projects()), cache_key=TOOLS_CACHE, stop=stop, tools=TOOL_SCHEMAS)
             screen = self._link.read_screen()
             if screen.labelled:
                 lines = list_controls(screen)
@@ -206,6 +208,8 @@ class MacControl:
                 return computer_use.run(gesture.text, self._config)
             case Keys(combo):
                 return self._press_keys(combo, here.app)
+            case Quit(app):
+                return self._quit(app)
             case Press(text, spot, kind):
                 for line in list_controls(screen):
                     if line.text == text and guard.look_around(line, screen) == spot:
@@ -222,15 +226,34 @@ class MacControl:
         if not is_order(self._brain, said, last_line):
             log.info("Order or talk: talk")
             return Report(ask_planner=True)
-        calls = pick_tools(self._brain, said, last_line, self._apps(), self._projects())
-        log.info("Order or talk: order for %s", ", ".join(call.tool.value for call in calls) or "no tool")
-        if not calls:  # the model can't see the screen, so it has no tool for "sort by date"; a button there may do it
-            return self._press_what_they_mean(said) or Report(ask_planner=True)
+        calls, fits = self._decide(said, last_line)
+        log.info("Order or talk: order for %s", ", ".join(call.tool.value for call in calls) or ("a button" if fits else "no tool"))
+        if fits is not None and (kind := _click_meant(calls)) is not None:
+            return self._press_for(said, *fits, kind)
         steps = [call for call in calls if call.tool not in HUB_TOOLS]
-        return replace(self._run(steps, Order(said, last_line, len(calls))), ask_planner=len(steps) < len(calls))
+        unnamed = [call for call in steps if call.tool is Tool.QUIT_APP and _is_guess(call, said)]
+        if len(unnamed) > _MANY_QUITS:
+            return Report((f"Nothing was done: that would quit {len(unnamed)} apps. Ask which ones they mean.",))
+        return replace(self._run(steps, said), ask_planner=len(steps) < len(calls) or not calls, unmet=not calls)
 
-    def _press_what_they_mean(self, said: str) -> Report | None:
-        """Press the button in the front window that does it, if one does."""
+    def _decide(self, said: str, last_line: str) -> tuple[list[Call], tuple[Screen, Line] | None]:
+        """The tool calls for an order, and the control in front of them that fits it best."""
+        fits = self._find_on_screen(said, last_line)
+        try:
+            calls = pick_tools(self._brain, said, last_line, self._apps(), self._projects(), fits[1].text if fits else "")
+        except ValueError as exc:  # it says nothing against the button or an everyday action
+            log.info("Tools: %s", exc)
+            calls = []
+        if text := _dictated(calls, said):
+            return [Call(Tool.TYPE_TEXT, text)], fits
+        if _may_be_everyday(calls, said, fits is not None):
+            calls = _settle(calls, pick_action(self._brain, said))
+        return calls, fits
+
+    def _find_on_screen(self, said: str, last_line: str) -> tuple[Screen, Line] | None:
+        """The front window and the control in it that fits their words best, if one does."""
+        if last_line.rstrip().endswith("?") and len(said.split()) <= _ANSWER_WORDS:
+            return None
         try:
             _, screen = self._look()
         except MacLinkError as exc:
@@ -238,8 +261,11 @@ class MacControl:
             return None
         if screen is None or not screen.labelled or (line := pick(self._brain, list_controls(screen), said)) is None:
             return None
+        return screen, line
+
+    def _press_for(self, said: str, screen: Screen, line: Line, kind: ClickKind) -> Report:
         check_cancelled()
-        outcome, done = self._attempt(lambda: self._press(screen, line, ClickKind.CLICK, said), "click that")
+        outcome, done = self._attempt(lambda: self._press(screen, line, kind, said), "click that")
         if isinstance(outcome, Asking):
             return self._open_question(outcome)
         log.info("Button for the order: %s", "pressed" if done else "not pressed")
@@ -249,14 +275,14 @@ class MacControl:
         self._asking = asking
         return Report(question=asking.question)
 
-    def _run(self, steps: list[Call], order: Order) -> Report:
+    def _run(self, steps: list[Call], said: str) -> Report:
         """Do the steps in order. After one that failed, was held back or needs a yes, the rest are left undone."""
         lines: list[str] = []
         volume = ""
         for i, call in enumerate(steps):
             check_cancelled()
             left = tuple(steps[i + 1 :])
-            outcome, done = self._attempt(lambda call=call, left=left: self._do(call, order, more=bool(left)), _TRY[call.tool].format(call.value))
+            outcome, done = self._attempt(lambda call=call, left=left: self._do(call, said, more=bool(left)), _TRY[call.tool].format(call.value))
             if isinstance(outcome, Asking):
                 log.info("Step %d of %d (%s): asked first", i + 1, len(steps), call.tool.value)
                 return replace(self._open_question(replace(outcome, left=left)), volume=volume)
@@ -286,7 +312,7 @@ class MacControl:
             log.warning("A step failed (%s)", type(exc).__name__)
             return f"Couldn't {what}: something went wrong.", False
 
-    def _do(self, call: Call, order: Order, *, more: bool) -> str | Asking:
+    def _do(self, call: Call, said: str, *, more: bool) -> str | Asking:
         """`more`: another step follows, and needs this one to have taken effect."""
         value = call.value
         match call.tool:
@@ -302,8 +328,10 @@ class MacControl:
                 if not (found := match_app(value, apps.running)) and (closed := match_app(value, apps.installed)):
                     raise NotDone(f"{closed[0].name} isn't open, so there was nothing to quit.")
                 app = _the_one(value, found, "quit")
-                self._link.quit_app(app.bundle)
-                return f"Quit {app.name}."
+                if _is_guess(replace(call, value=app.name), said):
+                    here, _ = self._look()
+                    return self._ask(f"Quit {app.name}?", Quit(app), here)
+                return self._quit(app)
             case Tool.OPEN_URL:
                 address = urlsplit(value)
                 if address.scheme not in ("http", "https") or not address.hostname:
@@ -311,9 +339,12 @@ class MacControl:
                 self._link.open_url(value)
                 return f"Opened {address.hostname.removeprefix('www.')} in the browser."
             case Tool.PRESS_KEYS:
-                combo = value.lower().replace(" ", "")
+                combo = read_combo(value)
+                if not is_listed_key(combo) and not names_keys(said):
+                    raise NotDone("Ippoko doesn't know the shortcut for that, so no key was pressed.")
                 front = self._link.apps().front
-                if guard.keys_are_dangerous(self._brain, combo, front):
+                sends = combo == "return" and not names_keys(said) and guard.wants(self._brain, said)  # "send it"
+                if sends or guard.keys_are_dangerous(self._brain, combo, front):
                     here, _ = self._look()
                     return self._ask(guard.keys_question(combo, here.app), Keys(combo), here)
                 return self._press_keys(combo, front)
@@ -328,7 +359,7 @@ class MacControl:
             case Tool.MEDIA:
                 return self._control_media(value)
             case Tool.MOUSE:
-                return self._use_mouse(value, order)
+                return self._use_mouse(value, said)
         raise AssertionError(call.tool)
 
     def _control_media(self, action: str) -> str:
@@ -345,7 +376,7 @@ class MacControl:
 
     # --- The mouse ---------------------------------------------------------------------------------
 
-    def _use_mouse(self, instruction: str, order: Order) -> str | Asking:
+    def _use_mouse(self, instruction: str, said: str) -> str | Asking:
         gesture = read_gesture(instruction)
         if gesture is None:
             raise NotDone("Couldn't tell which one thing to click, drag or scroll, so nothing was done.")
@@ -363,12 +394,12 @@ class MacControl:
                 raise
             here, screen = None, None
         if gesture.click is not None and screen is not None and screen.labelled:
-            line = pick(self._brain, list_controls(screen), order.names_button_as(gesture))
+            line = pick(self._brain, list_controls(screen), gesture.text)
             check_cancelled()
             if line is None:
                 raise NotDone(f"Nothing on the screen in {screen.app} fits that, so nothing was clicked.")
-            return self._press(screen, line, gesture.click, order.said)
-        return self._point(gesture, here, order.said)
+            return self._press(screen, line, gesture.click, said)
+        return self._point(gesture, here, said)
 
     def _press(self, screen: Screen, line: Line, kind: ClickKind, said: str) -> str | Asking:
         """Click it, or ask first when that can't be taken back."""
@@ -403,8 +434,12 @@ class MacControl:
 
     # --- Helpers -----------------------------------------------------------------------------------
 
-    def _ask(self, question: str, act: Press | Keys | Point, place: Place | None) -> Asking:
+    def _ask(self, question: str, act: Press | Keys | Quit | Point, place: Place | None) -> Asking:
         return Asking(question, act, place, self._clock() + QUESTION_LASTS_S)
+
+    def _quit(self, app: App) -> str:
+        self._link.quit_app(app.bundle)
+        return f"Quit {app.name}."
 
     def _press_keys(self, combo: str, app: str) -> str:
         self._link.press_keys(combo)
@@ -436,6 +471,71 @@ class MacControl:
             self._pause(0.1)
 
 
+def _click_meant(calls: list[Call]) -> ClickKind | None:
+    """How to click the control that fits the order, when a click is all of it; None when the order is for something else."""
+    if not calls:  # the model may see no tool for "sort by date"
+        return ClickKind.CLICK
+    if len(calls) > 1 or calls[0].tool is not Tool.MOUSE:
+        return None
+    gesture = read_gesture(calls[0].value)
+    return ClickKind.CLICK if gesture is None else gesture.click
+
+
+def _dictated(calls: list[Call], said: str) -> str:
+    """The text after "type" or "write" when the model took it for an order of its own, as in "type copy that, see you soon"."""
+    if (found := _DICTATION.fullmatch(said)) is None:
+        return ""
+    tools = {call.tool for call in calls}
+    if found[1]:
+        misread = Tool.TYPE_TEXT not in tools or (len(calls) > 1 and not _JOINS.search(said))
+    else:  # "write" may also be about a note or code
+        misread = bool(tools) and tools <= {Tool.MOUSE, Tool.PRESS_KEYS, Tool.SET_VOLUME, Tool.MEDIA, Tool.QUIT_APP}
+    return found[2] if misread else ""
+
+
+def _may_be_everyday(calls: list[Call], said: str, fits: bool) -> bool:
+    """Whether the list of everyday actions should have a say: no tool was found, or one the model tends to make up."""
+    if len(calls) != 1:  # for "okay send", the model may copy the two calls of its own example
+        return not calls or (not _JOINS.search(said) and any(_is_guess(call, said) for call in calls))
+    match calls[0].tool:
+        case Tool.MEDIA:
+            return True
+        case Tool.SET_VOLUME:
+            return not _SOUND.search(said)
+        case Tool.TYPE_TEXT:
+            return not _DICTATION.fullmatch(said)
+        case Tool.QUIT_APP:
+            return _is_guess(calls[0], said) and bool(_FRONT.search(said))
+        case Tool.PRESS_KEYS:
+            return _is_guess(calls[0], said)
+        case Tool.MOUSE:
+            gesture = read_gesture(calls[0].value)
+            if gesture is None or gesture.click is not None:
+                return not fits and not _CLICK.search(said)
+            return gesture.verb == "Scroll" and (gesture.target.isdisjoint(_words(said)) or "scroll" not in said.lower())
+    return False
+
+
+def _is_guess(call: Call, said: str) -> bool:
+    """Keys or an app to quit that they didn't name."""
+    if call.tool is Tool.PRESS_KEYS:
+        return not names_keys(said)
+    return call.tool is Tool.QUIT_APP and _words(call.value).isdisjoint(_words(said))
+
+
+def _settle(calls: list[Call], everyday: list[Call] | None) -> list[Call]:
+    """The calls to make, given what the list of everyday actions says."""
+    if everyday is None:
+        return [] if any(call.tool is Tool.PRESS_KEYS for call in calls) else calls  # a shortcut it recalled is a guess
+    tools = [call.tool for call in calls]
+    same = tools in ([Tool.SET_VOLUME], [Tool.MEDIA]) and tools == [call.tool for call in everyday]
+    return calls if same else everyday  # the model's own call says how loud
+
+
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"\w+", text.lower()))
+
+
 def _place(screen: Screen) -> Place:
     return Place(screen.app, screen.bundle, screen.window)
 
@@ -449,7 +549,9 @@ def _the_one(spoken: str, found: tuple[App, ...], done: str) -> App:
 
 
 def _volume_spec(change: str) -> str:
-    return "0" if change.lower() == "mute" else canonical_volume_spec(change)
+    if re.fullmatch(r"0?\.\d+", change):  # the model's "in half"
+        change = f"*{change}"
+    return canonical_volume_spec({"mute": "0", "half": "*0.5", "double": "*2"}.get(change.lower(), change))
 
 
 def _called(line: Line) -> str:

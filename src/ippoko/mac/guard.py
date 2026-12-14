@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from ippoko.mac.actions import SAFE_KEYS
 from ippoko.mac.danger_prompt import DANGER_PROMPT
 from ippoko.mac.link import Screen
 from ippoko.mac.screen_list import Line, ordinal
@@ -143,6 +144,8 @@ def is_dangerous(brain: LocalBrain, spot: Spot) -> bool:
 
 
 def keys_are_dangerous(brain: LocalBrain, combo: str, app: str) -> bool:
+    if combo in SAFE_KEYS:
+        return False
     return not _DELETE_KEYS.isdisjoint(combo.split("+")) or _says_danger(brain, KEYS_PROMPT, f"press {combo} in {app}")
 
 

@@ -808,8 +808,12 @@ _PACING_NOTE = (
 )
 
 _EXECUTED_NOTE = (
-    "[Already executed before your reply:\n{results}\nReply naturally in character knowing these are ALREADY done. "
-    "Report the real result; never say 'let me do that' or 'increasing volume'.]"
+    "[What already happened before your reply:\n{results}\nReply naturally in character from these facts. What is done is ALREADY "
+    "done: never say 'let me do that' or 'increasing volume'. If something wasn't done, say so plainly.]"
+)
+_UNMET_NOTE = (
+    "[If they just ordered something done on their Mac: no action fit it and nothing was done, so say that plainly and never "
+    "claim it. If they were just talking, ignore this.]"
 )
 _SEND_TO_THREAD_NOTE = (
     "[You are sending a message to the build thread \"{title}\". It can't see this chat: put the complete message for "
@@ -1306,6 +1310,7 @@ class LocalVoiceHub:
             if goals_note:
                 turns_since_nudge = 0  # asking about goals is a nudge: the next few turns stay clear of it
             done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
+            unmet_note = _UNMET_NOTE if done.unmet and plan == {} else ""
             timeline = timeline_for_local_hub(self.config, now) if not proactive and asks_about_day(spoken_text) else ""
             day_note = _DAY_NOTE.format(timeline=timeline) if timeline else ""
             screen_note = self._look_at_screens(now) if not proactive and asks_about_screen(spoken_text) else ""
@@ -1313,7 +1318,7 @@ class LocalVoiceHub:
             worker = (plan or {}).get("send_to_thread")
             send_note = _SEND_TO_THREAD_NOTE.format(title=worker.title) if worker else ""
             # `system_content` stays as it was before any file update, so its KV cache is reused; `done_note` has the news.
-            user_blocks = [b for b in (time_header, extra_context, vision_note, screen_note, day_note, goals_note, pacing_note, done_note, build_note, send_note, said) if b]
+            user_blocks = [b for b in (time_header, extra_context, vision_note, screen_note, day_note, goals_note, pacing_note, done_note, unmet_note, build_note, send_note, said) if b]
             user_content = "\n\n".join(user_blocks)
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_content},

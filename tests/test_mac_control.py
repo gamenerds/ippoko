@@ -24,6 +24,7 @@ from ippoko.daemon import IppokoDaemon
 from ippoko.local_hub import LocalVoiceHub
 from ippoko.local_llm import HUB_SLOT
 from ippoko.mac import guard
+from ippoko.mac.actions import ACTIONS, ACTIONS_PROMPT
 from ippoko.mac.apps import match_app
 from ippoko.mac.danger_prompt import DANGER_PROMPT
 from ippoko.mac.gesture import read_gesture
@@ -42,12 +43,12 @@ NOT_DONE = "The rest of the order was not done"
 class Brain:
     """The tools model with its answers laid down, and a chat model that keeps what it was told."""
 
-    def __init__(self, *calls: tuple[str, str], button: str = "", **answers: str) -> None:
-        self.calls, self.button = calls, button
+    def __init__(self, *calls: tuple[str, str], button: str = "", action: str = "", **answers: str) -> None:
+        self.calls, self.button, self.action = calls, button, action
         self.answers = {"gate": "do", "danger": "safe", "wants": "yes", "keys": "safe", "reply": "yes"} | answers
         self.plan = "{}"
         self.asked: list[str] = []
-        self.offered: list[str] = []
+        self.ordered = ""  # what the tool picker was told
         self.told: list[str] = []
         self.looked_for: set[str] = set()
 
@@ -60,10 +61,12 @@ class Brain:
     def chat(self, messages: list[dict], *, cache_key: str = "", slot: int | None = None, tools: list[dict] | None = None, **_kw) -> str:
         if cache_key == TOOLS_CACHE:
             self.asked.append("tools")
-            self.offered = [tool["function"]["name"] for tool in tools or []]
+            self.ordered = messages[-1]["content"]
             return "\n".join(
                 f'<tool_call>\n{json.dumps({"name": tool, "arguments": {"it": value}})}\n</tool_call>' for tool, value in self.calls
             )
+        if cache_key == ACTIONS_PROMPT:
+            return str(list(ACTIONS).index(self.action) + 1) if self.action else "0"
         if cache_key in (NUMBER_CACHE, COPY_CACHE):
             self.looked_for.add(messages[-1]["content"])
             controls = messages[0]["content"].rsplit("Controls:\n", 1)[1].splitlines()
@@ -148,7 +151,6 @@ def test_a_reminder_goes_to_the_planner_and_the_rest_of_the_order_is_done_here(s
         (("open_app", "calendar"), ("open_app", "test.Calendar"), "Opened Calendar."),
         (("quit_app", "spotify"), ("quit_app", "test.Spotify"), "Quit Spotify."),
         (("open_url", "https://www.reddit.com/r/mac"), ("open_url", "https://www.reddit.com/r/mac"), "Opened reddit.com in the browser."),
-        (("press_keys", "Cmd + W"), ("press_keys", "cmd+w"), "Pressed cmd+w in Mail."),
         (("type_text", "see you\ntomorrow\n"), ("type_text", "see you tomorrow"), "Typed"),
         (("media", "pause"), ("media", "play"), "Pressed the play and pause media key."),
         (("media", "next"), ("media", "next"), "Pressed the next media key."),
@@ -158,7 +160,7 @@ def test_a_reminder_goes_to_the_planner_and_the_rest_of_the_order_is_done_here(s
 )
 def test_each_tool_does_its_one_thing(start, call: tuple[str, str], did: tuple[str, str], line: str) -> None:
     talk = start(Brain(call), FakeLink())
-    talk.say("do that")
+    talk.say(f"do that, {call[1]}")
     assert talk.link.did == [did] and line in talk.brain.told[0]
 
 
@@ -179,6 +181,142 @@ def test_what_cannot_be_done_is_said_and_not_tried(start, call: tuple[str, str],
     talk = start(Brain(call), FakeLink())
     talk.say("do that")
     assert talk.link.did == [] and line in talk.brain.told[0]
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        (),
+        (("press_keys", "cmd+z"),),
+        (("mouse", 'Click the "Reopen" button'),),
+        (("mouse", 'Scroll down until "Reviews" is visible'),),
+        (("set_volume", "max"),),
+        (("media", "previous"),),
+    ],
+    ids=["no tool", "the wrong keys", "a button that isn't there", "a target they never said", "the wrong volume", "the wrong media key"],
+)
+def test_an_everyday_action_is_picked_from_the_list_when_the_tool_step_is_unsure(start, calls: tuple) -> None:
+    talk = start(Brain(*calls, action="reopen the tab that was closed"), FakeLink())
+    talk.say("bring back the tab i closed by accident")
+    assert talk.link.did == [("press_keys", "cmd+shift+t")] and "keys" not in talk.brain.asked, "a known harmless shortcut needs no check"
+
+
+def test_a_scroll_to_something_they_named_is_left_to_the_pointer(start, pointed: list[str]) -> None:
+    talk = start(Brain(("mouse", 'Scroll down until "Comments" is visible'), action="scroll down"), FakeLink())
+    talk.say("scroll down to the comments")
+    assert pointed == ['Scroll down until "Comments" is visible'] and talk.link.did == []
+
+
+def test_the_exact_volume_they_named_is_kept(start, monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[str] = []
+    monkeypatch.setattr(hub_mod, "adjust_macos_volume", lambda volume: made.append(volume) or (50, 30))
+    start(Brain(("set_volume", "30"), action="make the sound quieter"), FakeLink()).say("turn it down to thirty")
+    assert made == ["30"]
+
+
+@pytest.mark.parametrize("calls", [(("press_keys", "cmd+q"),), (("press_keys", "cmd+k"), ("open_app", "notes"))], ids=["alone", "in parts"])
+def test_a_shortcut_the_model_only_guessed_is_not_pressed(start, calls: tuple) -> None:
+    talk = start(Brain(*calls), FakeLink())
+    talk.say("restart the mac")
+    assert talk.link.did == [], "cmd+q would have quit the app in front"
+
+
+@pytest.mark.parametrize(
+    ("said", "calls", "typed"),
+    [
+        ("type copy that, see you soon", (("press_keys", "cmd+c"),), "copy that, see you soon"),
+        ("Type: remember the milk.", (("change_records", "remember the milk"),), "remember the milk."),
+        ("type ok send it tomorrow", (("type_text", "ok"), ("press_keys", "cmd+i")), "ok send it tomorrow"),
+        ("type my mail is sam at example dot com", (("type_text", "my mail is sam@example.com"),), "my mail is sam@example.com"),
+        ("write down please close the door", (("mouse", 'Click the "Close Door" button'),), "please close the door"),
+    ],
+)
+def test_dictated_words_are_typed_and_not_obeyed(start, said: str, calls: tuple, typed: str) -> None:
+    talk = start(Brain(*calls, action="copy"), FakeLink())
+    talk.say(said)
+    assert talk.link.did == [("type_text", typed)]
+
+
+def test_write_in_a_field_goes_to_the_field(start) -> None:
+    talk = start(Brain(("mouse", "Click the subject field"), button="Subject"), FakeLink(make_screen("Subject", "Send")))
+    talk.say("write in the subject")
+    assert talk.link.did == [("click", "Subject", "click")]
+
+
+def test_they_said_click_so_no_shortcut_stands_in_for_the_button(start) -> None:
+    talk = start(Brain(("mouse", 'Click the "Save" button'), action="save the file"), FakeLink())
+    talk.say("click the save button")
+    assert talk.link.did == [] and "Nothing on the screen in Mail fits that" in talk.brain.told[0]
+
+
+@pytest.mark.parametrize("calls", [(), (("start_build", "a landing page"),)], ids=["no tool", "a build"])
+def test_write_me_something_is_not_dictation(start, calls: tuple) -> None:
+    talk = start(Brain(*calls), FakeLink())
+    talk.say("write a landing page for my game")
+    assert talk.link.did == [] and "planner" in talk.brain.asked
+
+
+def test_an_app_they_did_not_name_is_quit_only_after_a_yes(start) -> None:
+    talk = start(Brain(("quit_app", "spotify")), FakeLink())
+    assert talk.say("shut the music player").reply == "Quit Spotify?" and talk.link.did == []
+    talk.say("yes")
+    assert talk.link.did == [("quit_app", "test.Spotify")]
+
+
+def test_steps_that_a_single_order_does_not_have_are_a_guess(start) -> None:
+    """The model copied the calls of the example in its own instructions."""
+    talk = start(Brain(("press_keys", "cmd+w"), ("open_app", "notes"), action="press return, send the message"), FakeLink())
+    assert talk.say("okay send").reply == "Press return in Mail?" and talk.link.did == []
+
+
+@pytest.mark.parametrize("calls", [(("set_volume", "0"),), ()], ids=["the sound", "no tool"])
+def test_what_ippoko_cannot_do_is_not_turned_into_something_else(start, calls: tuple) -> None:
+    beyond = "turn Wi-Fi, Bluetooth, notifications or do not disturb on or off"
+    talk = start(Brain(*calls, action=beyond), FakeLink())
+    talk.say("turn off the wifi")
+    assert talk.link.did == [] and "no action fit it and nothing was done" in talk.brain.told[0]
+
+
+@pytest.mark.parametrize(("keys", "pressed"), [("command k", "cmd+k"), ("cmd shift 4", "cmd+shift+4"), ("down arrow", "down"), ("esc", "escape")])
+def test_keys_they_name_are_pressed_as_said(start, keys: str, pressed: str) -> None:
+    talk = start(Brain(("press_keys", keys), action="find a word on the page"), FakeLink())
+    talk.say(f"press {keys}")
+    assert talk.link.did == [("press_keys", pressed)]
+
+
+@pytest.mark.parametrize(
+    ("action", "question"),
+    [
+        ("press return, send the message", "Press return in Mail?"),
+        ("delete what is selected, put it in the trash", "Press command delete in Mail?"),
+    ],
+)
+def test_an_everyday_action_that_sends_or_deletes_waits_for_a_yes(start, action: str, question: str) -> None:
+    talk = start(Brain(action=action), FakeLink())
+    assert talk.say("send it off").reply == question and talk.link.did == []
+
+
+def test_many_apps_are_quit_only_when_they_named_them(start) -> None:
+    apps = ("Mail", "Spotify", "Notes", "Calendar")
+    talk = start(Brain(*(("quit_app", app) for app in apps)), FakeLink(running=apps))
+    talk.say("close everything")
+    assert talk.link.did == [] and "that would quit 4 apps" in talk.brain.told[0]
+    talk.say("close mail, spotify, notes and calendar")
+    assert talk.link.did == [("quit_app", f"test.{app}") for app in apps]
+
+
+def test_an_order_for_something_else_is_not_turned_into_an_everyday_action(start) -> None:
+    talk = start(Brain(("quit_app", "spotify"), action="close this tab or window"), FakeLink())
+    talk.say("close spotify")
+    assert talk.link.did == [("quit_app", "test.Spotify")]
+
+
+@pytest.mark.parametrize(("said", "spec"), [("half", "*0.5"), ("0.5", "*0.5"), ("double", "*2"), ("mute", "0"), ("up", "up")])
+def test_a_volume_said_in_words_is_understood(start, monkeypatch: pytest.MonkeyPatch, said: str, spec: str) -> None:
+    made: list[str] = []
+    monkeypatch.setattr(hub_mod, "adjust_macos_volume", lambda volume: made.append(volume) or (50, 25))
+    start(Brain(("set_volume", said)), FakeLink()).say("change the volume")
+    assert made == [spec]
 
 
 def test_a_running_player_is_told_directly(start, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -268,24 +406,58 @@ def test_an_order_nothing_fits_goes_to_the_planner(start, link: FakeLink) -> Non
     talk = start(Brain(), link)
     talk.say("i finished the resume, check it off")
     assert link.did == [] and talk.brain.asked == ["gate", "tools", "planner"] and "screen" not in talk.brain.told[0]
+    assert "nothing was done" in talk.brain.told[0], "or the chat model would say it did it"
+
+
+def test_the_chat_model_is_not_told_nothing_was_done_when_the_planner_did_it(start) -> None:
+    talk = start(Brain(other="save"), FakeLink())
+    talk.brain.plan = '{"file_updates":[{"file":"memory","action":"add","text":"Ana likes tea"}]}'
+    talk.say("remember that ana likes tea")
+    assert "Saved:" in talk.brain.told[0] and "nothing was done" not in talk.brain.told[0]
 
 
 @pytest.mark.parametrize(
     ("before", "said", "calls", "words"),
     [
-        ("", "answer ana", [("mouse", 'Click the "Reply" button')], "answer ana"),
-        ("Want me to press Reply?", "yeah do it", [("mouse", 'Click the "Reply" button')], 'Click the "Reply" button'),
-        ("You have a reply from Ana.", "click reply", [("mouse", 'Click the "Reply" button')], "click reply"),
-        ("", "answer ana and turn it up", [("mouse", 'Click the "Reply" button'), ("media", "play")], 'Click the "Reply" button'),
+        ("", "answer ana", [("mouse", 'Click the "Reply" button')], ("answer ana",)),
+        ("Want me to press Reply?", "yeah do it", [("mouse", 'Click the "Reply" button')], ('Click the "Reply" button',)),
+        ("What next?", "go and answer ana", [("mouse", 'Click the "Reply" button')], ("go and answer ana",)),
+        ("", "answer ana and turn it up", [("mouse", 'Click the "Reply" button'), ("media", "play")],
+         ("answer ana and turn it up", 'Click the "Reply" button')),
     ],
-    ids=["an order of its own", "a yes to an offer", "its own order after a line with the same word", "one part of two"],
+    ids=["an order of its own", "a yes to an offer", "its own order after a question", "one part of two"],
 )
-def test_the_button_is_looked_for_by_the_words_that_say_most(start, before: str, said: str, calls: list, words: str) -> None:
+def test_the_button_is_looked_for_by_the_words_that_say_most(start, before: str, said: str, calls: list, words: tuple[str, ...]) -> None:
     talk = start(Brain(*calls, button="Reply"), FakeLink())
     if before:
         talk.hub._history = [{"role": "user", "content": "hm"}, {"role": "assistant", "content": json.dumps({"speak": before})}]
     talk.say(said)
-    assert talk.brain.looked_for == {f"They say: {words}"}
+    assert talk.brain.looked_for == {f"They say: {each}" for each in words}
+
+
+def test_the_tool_picker_hears_which_control_fits_and_may_choose_it(start) -> None:
+    talk = start(Brain(("mouse", "Click that"), button="Reply"), FakeLink())
+    talk.say("answer this one")
+    assert talk.brain.ordered.startswith("answer this one\n\n[The closest match on the screen is button 'Reply'.")
+    assert talk.link.did == [("click", "Reply", "click")]
+    talk.brain.button = ""
+    talk.say("close this tab")
+    assert talk.brain.ordered == "close this tab"
+
+
+def test_a_button_that_fits_gives_way_to_what_they_meant_instead(start) -> None:
+    talk = start(Brain(("quit_app", "spotify"), button="Reply"), FakeLink())
+    talk.say("close spotify")
+    assert talk.link.did == [("quit_app", "test.Spotify")]
+    talk.brain.calls = (("mouse", "Scroll down"),)
+    talk.say("scroll down")
+    assert talk.link.did[1:] == [("scroll", "down")]
+
+
+def test_an_unreadable_tool_call_does_not_lose_the_button(start) -> None:
+    talk = start(Brain(("fly", "to the moon"), button="Reply"), FakeLink())
+    talk.say("answer this one")
+    assert talk.link.did == [("click", "Reply", "click")]
 
 
 # --- The answer to a question -----------------------------------------------------------------------
@@ -405,7 +577,7 @@ def test_the_question_lives_as_long_as_the_conversation_about_it(daemon_env, sta
 )
 def test_keys_that_delete_or_send_wait_for_a_yes(start, keys: str, judged: str, question: str) -> None:
     talk = start(Brain(("press_keys", keys), keys=judged), FakeLink())
-    assert talk.say("do it").reply == question and talk.link.did == []
+    assert talk.say("press those keys").reply == question and talk.link.did == []
     talk.say("yes")
     assert talk.link.did == [("press_keys", keys)]
 
@@ -461,14 +633,14 @@ def test_the_permission_is_called_what_this_macos_calls_it(macos: str, name: str
     assert cu.accessibility_name(macos) == name
 
 
-def test_with_no_app_connected_only_sound_the_mouse_and_the_planners_tools_are_offered(start, pointed: list[str]) -> None:
+def test_with_no_app_connected_the_pointer_still_works_and_the_rest_says_so(start, pointed: list[str]) -> None:
     gone = dict.fromkeys(("apps", "read_screen", "scroll", "click"), MacError.NO_ANSWER)
-    talk = start(Brain(("mouse", "Click the red circle")), FakeLink(**gone))
+    talk = start(Brain(("mouse", "Click the red circle"), wants="no"), FakeLink(**gone))
     talk.say("click the red circle")
-    assert talk.brain.offered == ["set_volume", "mouse", "change_records", "start_build", "message_build"]
-    talk.brain.answers["wants"] = "no"
-    talk.say("click the red circle")
-    assert pointed == ["Click the red circle"] and talk.link.did == []
+    assert pointed == ["Click the red circle"]
+    talk.brain.calls = (("quit_app", "spotify"),)
+    talk.say("close spotify")
+    assert talk.link.did == [] and "Couldn't quit spotify: Ippoko.app didn't answer." in talk.brain.told[1]
 
 
 UNNAMED = make_screen("", "", app="Figma")
@@ -530,31 +702,32 @@ def test_preparing_reads_ahead_and_stops_when_the_turn_begins(start) -> None:
 
     brain.warm = warm
     talk.hub.mac.prepare()
-    assert read == [GATE_PROMPT, TOOLS_CACHE, NUMBER_CACHE]
+    assert read == [GATE_PROMPT, ACTIONS_PROMPT, TOOLS_CACHE, NUMBER_CACHE]
 
 
 # --- Music players ------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("running", "playing", "told"),
+    ("action", "running", "playing", "told"),
     [
-        ((), "", None),
-        (("Music",), "", "Music"),
-        (("Spotify", "Music"), "Apple Music", "Music"),
-        (("Spotify", "Music"), "Spotify", "Spotify"),
-        (("Spotify", "Music"), "", "Spotify"),
+        ("play", (), "", None),
+        ("play", ("Music",), "", "Music"),
+        ("next", ("Spotify", "Music"), "Apple Music", "Music"),
+        ("next", ("Spotify", "Music"), "Spotify", "Spotify"),
+        ("pause", ("Spotify",), "", None),
+        ("next", ("Spotify", "Music"), "", None),
     ],
 )
-def test_the_player_that_plays_is_told_and_a_closed_one_never(
-    monkeypatch: pytest.MonkeyPatch, running: tuple[str, ...], playing: str, told: str | None
+def test_the_player_that_plays_is_told_and_otherwise_the_video_is_meant(
+    monkeypatch: pytest.MonkeyPatch, action: str, running: tuple[str, ...], playing: str, told: str | None
 ) -> None:
     scripts: list[str] = []
     monkeypatch.setattr(music, "_is_running", lambda process: process in running)
     monkeypatch.setattr(music, "get_now_playing", lambda: music.NowPlaying(playing=bool(playing), app=playing))
     monkeypatch.setattr(music, "run_osascript", lambda script: scripts.append(script) or "")
-    assert music.control_player("next") == (told and (told, True))
-    assert scripts == ([f'tell application "{told}" to next track'] if told else [])
+    assert music.control_player(action) == (told and (told, True))
+    assert scripts == ([f'tell application "{told}" to {"next track" if action == "next" else action}'] if told else [])
 
 
 # --- Small parts ------------------------------------------------------------------------------------
