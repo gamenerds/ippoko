@@ -2,7 +2,10 @@
 Real-model evals of doing what the user orders on their Mac. Nothing is clicked; each test prints what went wrong.
 
 Run: uv run pytest -m integration -s tests/test_mac_eval.py
-The floors sit a little under what was measured on 2026-12-13 (the numbers are in the comments), so a worse prompt or model fails.
+The floors sit a little under what was measured on 2026-12-13, so a worse prompt or model fails. Right, out of all:
+orders 44/52 seen, 20/20 fresh, 20/28 held out; talk 100/100; follow-ups 14/14 and 5/8; several parts 10/11; mouse 42/47;
+buttons 49/52 tune, 118/137 exam, 95/110 new; from words to button 59/110; harmless buttons 488/501 with no dangerous one
+missed; yes 92/96 with 0 of 210 other answers taken for one; keys 26/27.
 """
 
 from __future__ import annotations
