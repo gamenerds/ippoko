@@ -175,7 +175,7 @@ When enabled (`"start tracking"` or `[activity] enabled = true`), Ippoko records
 Say one on-screen gesture, such as "click the send button", "double click the downloads folder", "right click the trash", "drag the photo into the trash" or "scroll down to the comments", and Steelman Labs' Dexter-1 0.8B model moves the mouse to do it. The spoken reply then says what happened. Questions about clicking, things you did yourself, typing and requests with several steps are left alone. A second on-device check confirms each order before anything is clicked.
 
 - **On by default:** turn it off in **Settings → Computer Use → Click and scroll by voice**, or set `[computer_use] enabled = false` in `config.toml`. It stays off on a Mac with less than about 16 GB of RAM, and Settings says why. `timeout_s` (15) caps one gesture, and `idle_minutes` (5) is how long the model stays loaded after your last command.
-- **Permissions:** Screen Recording and Accessibility, in System Settings → Privacy & Security, for Ippoko (or the terminal you run it from). Without them Ippoko says which one is missing and clicks nothing.
+- **Permissions:** Screen Recording and Device Control and Data Access (called Accessibility before macOS 27), in System Settings → Privacy & Security, for Ippoko (or the terminal you run it from). Without them Ippoko says which one is missing and clicks nothing.
 - **Memory:** the model runs in its own process, separate from the voice models, and it is loaded only while you use it. That process holds about 0.9 GB and peaks near 2 GB during a gesture. Ippoko starts it only when about 4 GB is free, and otherwise tells you so. The first command after it unloads takes a few seconds longer.
 
 ## Pronunciation fixes

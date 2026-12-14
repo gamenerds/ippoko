@@ -229,6 +229,10 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         observe("com.ippoko.debug.levelReport") { $0.audioEngine.startLevelReport(seconds: 6) }
         observe("com.ippoko.debug.restartAudio") { $0.audioEngine.scheduleRestart(reason: "debug", preferredMicUID: $0.appState.preferredMicUID) }
         observe("com.ippoko.debug.toggleAEC") { $0.setAEC(!$0.appState.aecEnabled) }
+        // macOS posts this when the user changes the permission, a moment before the app can see it.
+        observe("com.apple.accessibility.api") { app in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { app.appState.controlAllowed = MacPermission.isOn }
+        }
         observe("com.apple.screenIsUnlocked") {
             $0.refreshStatusItem(reason: "screen unlocked")
             $0.recheckMicPermission()
@@ -236,7 +240,10 @@ final class IppokoAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { recheckMicPermission() }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        recheckMicPermission()
+        appState.controlAllowed = MacPermission.isOn
+    }
 
     /// AVAudioEngine silently delivers zeros without mic permission, so ask explicitly first.
     private func startAudioWhenAuthorized() {
@@ -1039,7 +1046,8 @@ func renderUISnapshots(to dir: String) {
     render("settings_24gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 3300))
     main.totalRamBytes = 8 * 1_073_741_824
     main.computerUse = ComputerUseState(enabled: true, unavailable: "Needs a Mac with at least 16 GB of RAM: the pointer model peaks near 1.9 GB on top of Dopa's own models, macOS and your apps. This Mac has 8 GB.")
-    render("settings_8gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 3300))
+    main.controlAllowed = false
+    render("settings_8gb", SettingsView(state: main, hotkeys: hk, app: app), size: NSSize(width: 540, height: 3400))
     render("orb", FloatingOrbView(state: speaking(), onTap: {}))
     render("orb_tooltip", OrbTooltipView(state: speaking()))
     render("orb_tooltip_expanded", OrbTooltipView(state: speaking(showAll: true)))
