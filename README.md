@@ -172,11 +172,19 @@ When enabled (`"start tracking"` or `[activity] enabled = true`), Ippoko records
 
 ## Computer use (on-device)
 
-Say one on-screen gesture, such as "click the send button", "double click the downloads folder", "right click the trash", "drag the photo into the trash" or "scroll down to the comments", and Steelman Labs' Dexter-1 0.8B model moves the mouse to do it. The spoken reply then says what happened. Questions about clicking, things you did yourself, typing and requests with several steps are left alone. A second on-device check confirms each order before anything is clicked.
+Tell Ippoko what to do on your Mac in your own words, one thing or several at once:
 
-- **On by default:** turn it off in **Settings → Computer Use → Click and scroll by voice**, or set `[computer_use] enabled = false` in `config.toml`. It stays off on a Mac with less than about 16 GB of RAM, and Settings says why. `timeout_s` (15) caps one gesture, and `idle_minutes` (5) is how long the model stays loaded after your last command.
+- "close Spotify", "pull up Figma", "take me to Reddit"
+- "close this tab", "undo that", "type see you tomorrow"
+- "next song", "pause the music", "turn it down a little"
+- "click reply", "star the email from Ana", "scroll down to the comments", "drag the photo into the trash"
+
+A small on-device model decides whether you gave an order or were just talking, and which action you meant. No phrase is hard-coded. For a click, Ippoko.app reads the names of the buttons in the front window, and the model picks the one you mean. In apps that don't share those names, and for dragging, Steelman Labs' Dexter-1 0.8B model finds the target by eye and moves the mouse. The spoken reply says what happened, and what didn't.
+
+- **It asks first:** before anything that deletes, sends or pays, Ippoko says what it is about to do, such as *Press "Delete", the 2nd of 5, next to "Invoice"?* Only a clear yes within a minute does it, and only if the screen is still the same. If you didn't ask for anything like that, it doesn't press the button and tells you so. Typing never presses return.
+- **On by default:** turn it off in **Settings → Computer Use → Click and scroll by voice**, or set `[computer_use] enabled = false` in `config.toml`. Dragging, and clicking in apps that don't share their button names, needs a Mac with about 16 GB of RAM. `timeout_s` (15) caps one gesture of the Dexter model, and `idle_minutes` (5) is how long it stays loaded after your last command.
 - **Permissions:** Screen Recording and Accessibility, in System Settings → Privacy & Security, for Ippoko (or the terminal you run it from). Without them Ippoko says which one is missing and clicks nothing.
-- **Memory:** the model runs in its own process, separate from the voice models, and it is loaded only while you use it. That process holds about 0.9 GB and peaks near 2 GB during a gesture. Ippoko starts it only when about 4 GB is free, and otherwise tells you so. The first command after it unloads takes a few seconds longer.
+- **Memory:** the Dexter model runs in its own process, separate from the voice models, and it is loaded only while you use it. That process holds about 0.9 GB and peaks near 2 GB during a gesture. Ippoko starts it only when about 4 GB is free, and otherwise tells you so. The first command after it unloads takes a few seconds longer.
 
 ## Pronunciation fixes
 

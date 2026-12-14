@@ -266,11 +266,11 @@ work_minutes = 15
 break_minutes = 5
 
 [computer_use]
-# Say "click the send button" or "scroll down to pricing" and an on-device model (Dexter-1 0.8B) moves the mouse.
-# Needs Screen Recording and Accessibility permission, and about 4 GB of free memory to start (it uses 0.9 to 2 GB).
-# Stays off on a Mac with less than about 16 GB of RAM. Also in Settings → Computer Use.
+# Say "close Spotify", "next song" or "click the send button" and Ippoko does it, asking before it deletes, sends or pays.
+# Dragging, and clicking in apps that don't share their button names, uses a second on-device model (Dexter-1 0.8B). It needs
+# a Mac with about 16 GB of RAM and about 4 GB of it free to start (it uses 0.9 to 2 GB). Also in Settings → Computer Use.
 enabled = true
-# The pointer model unloads after this many minutes without a command (the next one then takes a few seconds longer)
+# The Dexter model unloads after this many minutes without a command (the next one then takes a few seconds longer)
 idle_minutes = 5
-# Longest one gesture may take, in seconds
+# Longest one of its gestures may take, in seconds
 timeout_s = 15.0
