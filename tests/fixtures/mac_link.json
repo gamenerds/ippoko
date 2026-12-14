@@ -1,0 +1,33 @@
+{
+  "requests": [
+    {"type": "mac_request", "id": "a1", "op": "read_screen"},
+    {"type": "mac_request", "id": "a2", "op": "click", "snapshot": 7, "control": 1, "kind": "double"},
+    {"type": "mac_request", "id": "a3", "op": "scroll", "direction": "down"},
+    {"type": "mac_request", "id": "a4", "op": "press_keys", "combo": "cmd+shift+t"},
+    {"type": "mac_request", "id": "a5", "op": "type_text", "text": "see you tomorrow"},
+    {"type": "mac_request", "id": "a6", "op": "apps"},
+    {"type": "mac_request", "id": "a7", "op": "open_app", "bundle": "com.apple.Notes"},
+    {"type": "mac_request", "id": "a8", "op": "quit_app", "bundle": "com.spotify.client"},
+    {"type": "mac_request", "id": "a9", "op": "open_url", "url": "https://www.youtube.com"},
+    {"type": "mac_request", "id": "b1", "op": "media", "action": "next"}
+  ],
+  "replies": [
+    {
+      "type": "mac_reply", "id": "a1", "error": "", "detail": "",
+      "snapshot": 7, "app": "Discord", "bundle": "com.hnc.Discord", "window": "general | Discord", "labelled": true,
+      "controls": [
+        {"id": 0, "kind": "button", "name": "Mute", "box": [2100.5, 690, 32, 32]},
+        {"id": 1, "kind": "button", "name": "", "box": [2140, 690, 32, 32]}
+      ],
+      "texts": [{"text": "Voice connected", "box": [2060, 660, 110, 16]}]
+    },
+    {"type": "mac_reply", "id": "a2", "error": "changed", "detail": "the control is gone"},
+    {"type": "mac_reply", "id": "a3", "error": "", "detail": ""},
+    {
+      "type": "mac_reply", "id": "a6", "error": "", "detail": "", "front": "Discord",
+      "running": [{"name": "Discord", "bundle": "com.hnc.Discord"}],
+      "installed": [{"name": "Notes", "bundle": "com.apple.Notes"}, {"name": "Discord", "bundle": "com.hnc.Discord"}]
+    },
+    {"type": "mac_reply", "id": "a8", "error": "still_open", "detail": ""}
+  ]
+}
