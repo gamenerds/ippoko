@@ -129,7 +129,8 @@ struct ScreenWalk<Element: Hashable> {
             let text = item.value.oneLine(160)
             if text.isEmpty || place.field { return [] }
             let shown = ScreenText(text: text, box: Box(box))
-            if !box.isEmpty, seen.insert(shown).inserted { texts.append(shown) }
+            // A browser gives text scrolled out of view a height of 1 at the page's edge.
+            if box.width > 1, box.height > 1, seen.insert(shown).inserted { texts.append(shown) }
             return [text]
         }
 

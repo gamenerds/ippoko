@@ -119,6 +119,8 @@ final class MacControl {
     private var askedForLabels: [pid_t: Date] = [:]
     private var snapshots: [(id: Int, controls: [ScreenWalk<AXUIElement>.Control])] = []
     private var lastSnapshot: Int
+    /// When the brain stops waiting for the request being carried out.
+    private var deadline = Date.distantPast
 
     /// Snapshot numbers start from the clock, so one the brain kept from before a restart can't match a new one.
     init(lastSnapshot: Int = Int(Date().timeIntervalSince1970)) { self.lastSnapshot = lastSnapshot }
@@ -160,13 +162,17 @@ final class MacControl {
 
     func handle(_ message: Data, reply: @escaping ([String: Any]) -> Void) {
         guard let fields = try? JSONSerialization.jsonObject(with: message) as? [String: Any] else { return }
-        queue.async { reply(self.answer(fields)) }
+        let received = Date()
+        queue.async { reply(self.answer(fields, received: received)) }
     }
 
-    private func answer(_ fields: [String: Any]) -> [String: Any] {
+    func answer(_ fields: [String: Any], received: Date) -> [String: Any] {
         let started = Date(), result: MacReply
         do {
             let request = try MacRequest(fields)
+            guard let within = fields["within"] as? Double else { throw MacFailure(error: .failed, detail: "the request has no usable within") }
+            deadline = received.addingTimeInterval(within)
+            try checkStillWanted()
             if request.needsPermission, !MacPermission.isOn {
                 MacPermission.ask
                 throw MacFailure(error: .noPermission, detail: MacPermission.name())
@@ -181,6 +187,11 @@ final class MacControl {
         return message
     }
 
+    /// A click held up by an app that hangs must not land after the user was told it didn't work.
+    private func checkStillWanted() throws {
+        guard Date() < deadline else { throw MacFailure(error: .failed, detail: "too late") }
+    }
+
     private func perform(_ request: MacRequest) throws -> MacReply {
         switch request {
         case .readScreen: return .screen(try readScreen())
@@ -188,6 +199,7 @@ final class MacControl {
         case .scroll(let direction): try scroll(direction)
         case .pressKeys(let key):
             try bringForward()
+            try checkStillWanted()
             Input.press(key)
         case .typeText(let text): try type(text)
         case .media(let key): Input.press(key)
@@ -299,6 +311,7 @@ final class MacControl {
             let info = AX.info(element)
             return ControlKind(role: info.role, subrole: info.subrole, web: now.place.web) != nil && !info.isText(row: now.kind == .row, focused: false)
         })
+        try checkStillWanted()
         if let point { return Input.click(point, kind) }
         var actions: CFArray?
         AXUIElementCopyActionNames(now.element, &actions)
@@ -315,6 +328,7 @@ final class MacControl {
             throw MacFailure(error: .noWindow)
         }
         let area = walk.scrollAreas.max { $0.width * $0.height < $1.width * $1.height } ?? window.box
+        try checkStillWanted()
         Input.scroll(over: CGPoint(x: area.midX, y: area.midY), direction.steps(height: area.height))
     }
 
@@ -326,6 +340,7 @@ final class MacControl {
         guard Self.poll(for: 0.6, until: { AX.element(element, kAXFocusedUIElementAttribute).map(AX.isEditableField) ?? false }) else {
             throw MacFailure(error: .noField)
         }
+        try checkStillWanted()
         Input.type(text)
     }
 
@@ -383,7 +398,7 @@ extension MacControl {
                 if request["op"] as? String == "wait" {
                     Thread.sleep(forTimeInterval: request["seconds"] as? Double ?? 1)
                 } else {
-                    answers.append(control.queue.sync { control.answer(request) })
+                    answers.append(control.queue.sync { control.answer(request, received: Date()) })
                 }
             }
             control.stop()

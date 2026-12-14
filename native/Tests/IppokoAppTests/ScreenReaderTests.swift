@@ -107,6 +107,13 @@ final class ScreenReaderTests: XCTestCase {
         XCTAssertEqual(walk.scrollAreas, [CGRect(x: 0, y: 0, width: 400, height: 100)])
     }
 
+    func testTextABrowserSquashedAtTheEdgeIsNotInView() {
+        let edge = CGRect(x: 0, y: 0, width: 300, height: 1), hidden = CGRect(x: 10, y: 50, width: 1, height: 1)
+        let walk = read([Element("AXWebArea", [.text("Scrolled away", box: edge), .text("Here"), Element("AXButton", [.text("Mute", box: hidden)])])])
+        XCTAssertEqual(walk.texts.map(\.text), ["Here"])
+        XCTAssertEqual(walk.names, ["Mute"], "a label meant only for screen readers still names its button")
+    }
+
     func testALongListIsReadByItsVisibleRows() {
         let rows = (0..<500).map { Element("AXRow", [.text("Row \($0)")]) }
         let list = Element("AXTable", rows)

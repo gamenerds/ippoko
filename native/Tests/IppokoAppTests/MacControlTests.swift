@@ -12,7 +12,8 @@ final class MacControlTests: XCTestCase {
     }
 
     func testDecodesEveryExampleRequest() throws {
-        let decoded = try examples("requests").map { try MacRequest($0) }
+        let requests = try examples("requests"), decoded = try requests.map { try MacRequest($0) }
+        XCTAssertTrue(requests.allSatisfy { $0["within"] is Double })
         XCTAssertEqual(decoded, [
             .readScreen, .click(snapshot: 7, control: 1, .double), .scroll(.down),
             .pressKeys(try XCTUnwrap(KeyPress("shift+cmd+t"))), .typeText("see you tomorrow"), .apps,
@@ -56,6 +57,16 @@ final class MacControlTests: XCTestCase {
         XCTAssertEqual(error(["op": "click", "snapshot": 1]), .failed)
         XCTAssertEqual(error(["op": "reboot"]), .failed)
         XCTAssertEqual(error([:]), .failed)
+    }
+
+    func testNothingIsDoneAfterTheBrainStoppedWaiting() {
+        func detail(_ fields: [String: Any], age: TimeInterval) -> String? {
+            let request = ["id": "1", "op": "quit_app", "bundle": "no.such.app"].merging(fields) { $1 }
+            return MacControl().answer(request, received: Date(timeIntervalSinceNow: -age))["detail"] as? String
+        }
+        XCTAssertEqual(detail(["within": 4.0], age: 5), "too late")
+        XCTAssertEqual(detail(["within": 4.0], age: 1), "no such app to quit")
+        XCTAssertEqual(detail([:], age: 0), "the request has no usable within")
     }
 
     func testOnlyAppsAndAddressesWorkWithoutPermission() throws {
