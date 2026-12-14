@@ -1,0 +1,155 @@
+"""Whether the user ordered something, and which tools carry it out. The tools model picks; `control.py` acts."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any
+
+from ippoko.local_llm import CLASSIFIER_SLOT
+from ippoko.mac.link import Apps
+
+if TYPE_CHECKING:
+    from ippoko.local_llm import LocalBrain
+
+GATE_PROMPT = """You are the first listener of a Mac voice assistant. Decide whether the user's last message (speech recognition, may be garbled) orders the assistant to do something, or is just talk. Reply with exactly one word:
+
+do      they order the assistant to act now: anything on this computer (apps, windows, tabs, websites, files, sound, music, typing, the screen), change their goals, schedule, memory or how a word is said, or have something coded, made or passed to a coding agent; or they say one of their goals is done
+chat    everything else: questions, opinions, stories, jokes, feelings, complaints, what they did or are about to do themselves, telling the assistant to stop or wait
+
+Only a specific order or request to the assistant counts. A complaint, question, wish or remark is chat, even when it names an app, a button, the sound or a goal and even when an action would help: do not guess what they might want.
+If one message has both a complaint and an order, it is do.
+
+User: bring up my email -> do
+User: my email app is so slow -> chat
+User: my email app is so slow, restart it -> do
+User: get that window out of my way -> do
+User: i'm about to close this window -> chat
+User: should i restart my mac -> chat
+User: where did that window go -> chat
+User: i always open the wrong folder -> chat
+User: remember my sister's birthday is in may -> do
+User: what did i plan for today -> chat
+User: make a landing page for my game -> do
+User: how is the landing page going -> chat"""
+
+TOOLS_RULES = """You turn the user's order to a Mac voice assistant (speech recognition, may be garbled) into tool calls. You only choose the tools; other programs carry them out, and the one behind `mouse` sees the screen and finds its target by itself. So always call a tool for an order, and never say you can't.
+
+Call one tool for EACH part of the order, all in this one reply, in the order the user said them: "close Mail and open Maps" is two calls. Prefer a direct tool; use `mouse` for buttons, links, files and anything else on the screen. Add nothing that was not ordered. Call a tool only for a specific order or request. If the message is a complaint, question, wish, plan of their own or remark, call no tool even when an action would help, and reply: chat"""
+
+TOOLS_CACHE = "mac-tools"
+MEDIA_ACTIONS = ("play", "pause", "next", "previous")
+_LAST_LINE_CHARS = 300
+
+
+class Tool(StrEnum):
+    OPEN_APP = "open_app"
+    QUIT_APP = "quit_app"
+    OPEN_URL = "open_url"
+    PRESS_KEYS = "press_keys"
+    TYPE_TEXT = "type_text"
+    SET_VOLUME = "set_volume"
+    MEDIA = "media"
+    MOUSE = "mouse"
+    NOTES = "change_records"  # called "notes", it drew orders about the Notes app, the calendar and typing
+    START_BUILD = "start_build"
+    MESSAGE_BUILD = "message_build"
+
+
+HUB_TOOLS = frozenset((Tool.NOTES, Tool.START_BUILD, Tool.MESSAGE_BUILD))  # the hub's planner carries these out
+WITHOUT_LINK = HUB_TOOLS | {Tool.SET_VOLUME, Tool.MOUSE}  # what works when no Ippoko.app is connected
+
+
+@dataclass(frozen=True)
+class Call:
+    tool: Tool
+    value: str  # every tool takes exactly one argument
+
+
+def _tool(tool: Tool, description: str, argument: str, meaning: str, values: tuple[str, ...] = ()) -> dict[str, Any]:
+    about = {"type": "string", "description": meaning, **({"enum": list(values)} if values else {})}
+    parameters = {"type": "object", "properties": {argument: about}, "required": [argument]}
+    return {"type": "function", "function": {"name": tool.value, "description": description, "parameters": parameters}}
+
+
+TOOLS = {
+    Tool(schema["function"]["name"]): schema
+    for schema in (
+        _tool(
+            Tool.OPEN_APP, "Open or show an app, such as Calendar, or bring it to the front if it is already running.", "name",
+            "The app's name",
+        ),
+        _tool(Tool.QUIT_APP, "Quit a whole app. Not for a single tab or window.", "name", "The app's name"),
+        _tool(Tool.OPEN_URL, "Open a website in the default browser.", "url", "Full https:// address"),
+        _tool(
+            Tool.PRESS_KEYS,
+            "Press a standard macOS keyboard shortcut in the front app, for anything that has one: closing a tab, reopening a closed "
+            "tab, windows, undo, copy, screenshots.",
+            "keys",
+            "The right shortcut for exactly that, such as cmd+w",
+        ),
+        _tool(Tool.TYPE_TEXT, "Type text where the cursor is.", "text", "Exactly what to type"),
+        _tool(
+            Tool.SET_VOLUME, "Change the Mac's sound volume.", "change",
+            "up (a bit louder), down (a bit quieter), max, mute, *2 (double), *0.5 (half), +50%, -30%, or an exact level from 0 to 100",
+        ),
+        _tool(Tool.MEDIA, "Control the music or video that is playing.", "action", "play, pause, next or previous", MEDIA_ACTIONS),
+        _tool(
+            Tool.MOUSE,
+            "Click, double-click, right-click, drag or scroll something visible on the screen. One gesture per call.",
+            "gesture",
+            'The whole gesture with its target, such as: Click the "Send" button / Drag the "Report" file to the "Work" folder / '
+            'Scroll down until "Reviews" is visible',
+        ),
+        _tool(
+            Tool.NOTES,
+            "Add, change or remove one of the user's goals, schedule blocks, remembered facts or word pronunciations.",
+            "request",
+            "The change, in full",
+        ),
+        _tool(Tool.START_BUILD, "Have a coding agent write, fix or build software.", "task", "What to build or fix"),
+        _tool(Tool.MESSAGE_BUILD, "Pass a message to a coding agent that is already working.", "message", "The message"),
+    )
+}
+
+
+def is_order(brain: LocalBrain, said: str, last_line: str) -> bool:
+    heard = f"Assistant: {last_line[-_LAST_LINE_CHARS:]}\nUser: {said}" if last_line else f"User: {said}"
+    return brain.classify_setting(GATE_PROMPT, heard, max_tokens=4).lower().startswith("do")
+
+
+def offered(apps: Apps | None) -> list[dict[str, Any]]:
+    return [schema for tool, schema in TOOLS.items() if apps is not None or tool in WITHOUT_LINK]
+
+
+def tools_prompt(apps: Apps | None, projects: str) -> str:
+    front = f"Front app: {apps.front}. Running: {', '.join(app.name for app in apps.running)}.\n" if apps is not None else ""
+    return f"{TOOLS_RULES}\n\n{front}The user's software projects (code to build or fix, not apps to open): {projects}."
+
+
+def pick_tools(brain: LocalBrain, said: str, last_line: str, apps: Apps | None, projects: str) -> list[Call]:
+    """One call per part of the order, in its order; none when the model sees no order."""
+    messages = [
+        {"role": "system", "content": tools_prompt(apps, projects)},
+        *([{"role": "assistant", "content": last_line[-_LAST_LINE_CHARS:]}] if last_line else []),
+        {"role": "user", "content": said},
+    ]
+    answer = brain.chat(
+        messages, max_tokens=200, temperature=0.0, cache_key=TOOLS_CACHE, slot=CLASSIFIER_SLOT, tools=offered(apps)
+    )
+    return parse_calls(answer or "")
+
+
+def parse_calls(answer: str) -> list[Call]:
+    """The answer's `<tool_call>` blocks. Raises `ValueError` when one can't be read: half an order is not carried out."""
+    calls = []
+    for block in re.findall(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", answer, re.DOTALL):
+        try:
+            call = json.loads(block)
+            (value,) = call["arguments"].values()
+            calls.append(Call(Tool(call["name"]), str(value).strip()))
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"unreadable tool call ({type(exc).__name__})") from exc
+    return calls
