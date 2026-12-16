@@ -24,6 +24,7 @@ def _locked(method: Callable[..., T]) -> Callable[..., T]:
 
 _ACTIVE = ("running", "starting", "queued", "preparing")
 _RECENT_ALIASES = ("last", "latest", "recent", "that", "build", "last build", "that thread", "build thread")
+_STOPWORDS = frozenset("the a an in on to for of at by with my this that it is are and or".split())
 _USAGE_COUNTERS = {
     "local": ("local_turns", "total_local_turns"), "low": ("low_turns", "total_low_turns"),
     "high": ("high_turns", "total_high_turns"), "local_pester": ("local_pesters",), "compaction": ("hub_compactions",),
@@ -198,10 +199,11 @@ class ThreadRegistry:
 
     def find_thread_by_query(self, query: str) -> TrackedThread | None:
         q = _norm(query)
-        if not q:
-            return None
         if q in _RECENT_ALIASES:
             return self.most_recent_worker()
+        q_words = set(q.split()) - _STOPWORDS
+        if not q_words:
+            return None
         threads = self.list_threads(include_hub=False, limit=40)
         for t in threads:
             if t.thread_id.lower().startswith(q):
@@ -210,13 +212,13 @@ class ThreadRegistry:
             proj = _norm(t.project_name)
             if proj and (q in proj or proj in q):
                 return t
-        q_words, best = set(q.split()), (0, None)
+        need, best = len(q_words) // 2 + 1, (0, None)
         for t in threads:
             title = _norm(t.title)
             if q in title:
                 return t
-            overlap = len(q_words & set(title.split()))
-            if overlap > best[0]:
+            overlap = len(q_words & (set(title.split()) - _STOPWORDS))
+            if overlap >= need and overlap > best[0]:
                 best = (overlap, t)
         return best[1]
 

@@ -185,8 +185,9 @@ def test_smart_three_tier_routing_and_context_switching(tmp_path: Path) -> None:
         thread_id="thread:web-123", title="Build: hero spacing", role="build", project_name="web app",
         project_path=str(tmp_path / "web-app"), thought_level="high", status="completed",
     ))
-    assert route("Switch to web app").tier == "local"
-    assert reg.get_focus(now=now).thread_id == "thread:web-123"
+    assert route("Switch to web app").action == "hub_chat"
+    assert reg.get_focus(now=now) is None, "only the model moves focus, never a phrase"
+    reg.set_focus("thread:web-123", now=now)
     assert route("Back to Mika").tier == "local"
     assert reg.get_focus(now=now) is None
 

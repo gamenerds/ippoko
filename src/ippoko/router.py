@@ -103,7 +103,6 @@ _THREAD_STATUS_RE = _rx(
     r"(?:check|show|list)\s+(?:my\s+)?(?:running\s+)?(?:threads?|agents?|builds?)|(?:thread|agent|build)\s+status)" + _END
 )
 _TOKEN_STATS_RE = _rx(r"^\s*(?:how\s+are\s+we\s+doing\s+on\s+tokens|token\s+(?:stats|usage|summary)|how\s+many\s+tokens)" + _END)
-_SWITCH_FOCUS_RE = _rx(r"^\s*(?:switch\s+(?:context\s+)?to|focus\s+on|jump\s+to)\s+(?:the\s+)?(.+?)(?:\s+thread)?\s*[.!?]*\s*$")
 _READ_GOALS_RE = _rx(r"^\s*(?:read|what\s+are)\s+my\s+goals" + _END)
 _READ_SCHEDULE_RE = _rx(r"^\s*(?:read\s+my\s+schedule|what(?:'s|\s+is)\s+on\s+my\s+schedule(?:\s+today)?)" + _END)
 _LIFE_CHAT_RE = _rx(
@@ -157,18 +156,10 @@ def _local_reply(
         st = registry.load_usage(now)
         return local("local token telemetry", f"Today I've handled {st.local_turns} requests locally for zero tokens, "
                      f"{st.low_turns} on low reasoning for chat, and {st.high_turns} on high reasoning for builds.")
-    if _back_to_hub_matches(msg, config.assistant.name.strip() or "Dopa"):
+    if registry.get_focus(now=now, persist=False) is not None and _back_to_hub_matches(msg, config.assistant.name.strip() or "Dopa"):
         if not dry_run:
             registry.set_focus(None, now=now)
         return local("focus returned to voice hub", "Back on the main voice hub. What's up?")
-    if m := _SWITCH_FOCUS_RE.match(msg):
-        query = m.group(1).strip()
-        if found := registry.find_thread_by_query(query):
-            if not dry_run:
-                registry.set_focus(found.thread_id, now=now)
-            return local(f"focused thread {found.thread_id}", f"Switched focus to {found.title} in {found.project_name} "
-                         f"({found.thought_level} reasoning). Anything you say next goes straight there.", found)
-        return local("focus target not found", f"I couldn't find a tracked thread matching {query}. Say 'thread status' to hear what's active.")
     if _READ_GOALS_RE.match(msg):
         items = _goal_items(memory.read_goals())
         return local("local goals readout", "Here's what's on your goals list: " + "; ".join(items[:5]) + "." if items

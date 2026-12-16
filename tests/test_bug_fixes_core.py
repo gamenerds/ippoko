@@ -573,19 +573,54 @@ def _track(registry: ThreadRegistry, thread_id: str, title: str) -> None:
 
 def test_a_dry_run_route_changes_nothing_on_disk(home: SimpleNamespace) -> None:
     _track(home.registry, "t-orb", "Build: fix the orb")
-    for text in ("give me 10 more minutes", "switch to fix the orb", "tell the last build add a test too"):
+    home.registry.set_focus("t-orb", now=NOW)
+    for text in ("give me 10 more minutes", "back to dopa", "tell the last build add a test too"):
         route_utterance(text, home.cfg, home.memory, home.registry, now=NOW, dry_run=True)
-    assert home.memory.load_state().snoozed_until is None and home.registry.get_focus(now=NOW) is None
-    route_utterance("switch to fix the orb", home.cfg, home.memory, home.registry, now=NOW)
-    assert home.registry.get_focus(now=NOW).thread_id == "t-orb", "a real route still switches focus"
+    assert home.memory.load_state().snoozed_until is None and home.registry.get_focus(now=NOW).thread_id == "t-orb"
+    route_utterance("back to dopa", home.cfg, home.memory, home.registry, now=NOW)
+    assert home.registry.get_focus(now=NOW) is None, "a real route still returns to the hub"
 
 
 def test_ippoko_route_is_a_dry_run(home: SimpleNamespace) -> None:
     home.cfg.local_llm.enabled = False
     _track(home.registry, "t-orb", "Build: fix the orb")
-    for text in ("give me 10 more minutes", "switch to fix the orb"):
+    home.registry.set_focus("t-orb")
+    for text in ("give me 10 more minutes", "back to dopa"):
         cli_mod._cmd_route(home.cfg, argparse.Namespace(message=text.split()))
-    assert home.memory.load_state().snoozed_until is None and home.registry.get_focus() is None
+    assert home.memory.load_state().snoozed_until is None and home.registry.get_focus().thread_id == "t-orb"
+
+
+@pytest.mark.parametrize("said", [
+    "Focus on Chrome", "Focus on my email tab", "Focus on the first tab", "focus on the Gmail tab in Chrome",
+    "Switch to Chrome", "Switch to web app",
+])
+def test_a_focus_phrase_goes_to_the_model_and_never_locks_onto_a_thread(home: SimpleNamespace, said: str) -> None:
+    _track(home.registry, "t-unchained", "Open First Unchained Thread")
+    _track(home.registry, "t-checkins", "Ground Check-Ins in Screen Activity")
+    decision = route_utterance(said, home.cfg, home.memory, home.registry, now=NOW)
+    assert (decision.action, decision.tier) == ("hub_chat", "low")
+    assert home.registry.get_focus(now=NOW) is None
+
+
+def test_a_thread_query_needs_more_than_an_incidental_word(home: SimpleNamespace) -> None:
+    _track(home.registry, "t-unchained", "Open First Unchained Thread")
+    _track(home.registry, "t-checkins", "Ground Check-Ins in Screen Activity")
+    _track(home.registry, "t-orb", "Build: fix the orb")
+    home.registry.register_thread(TrackedThread("t-jobs", "Build: tailor resume", role="build", project_name="job-search"))
+    find = home.registry.find_thread_by_query
+    assert find("first tab") is None and find("Gmail tab in Chrome") is None and find("the") is None
+    for query, thread_id in (("Open First Unchained", "t-unchained"), ("unchained first", "t-unchained"),
+                             ("fix the orb", "t-orb"), ("orb fix", "t-orb"), ("orb", "t-orb"),
+                             ("job-search", "t-jobs"), ("resume", "t-jobs")):
+        assert (found := find(query)) is not None and found.thread_id == thread_id, query
+
+
+def test_back_to_main_only_leaves_a_thread_that_is_focused(home: SimpleNamespace) -> None:
+    _track(home.registry, "t-orb", "Build: fix the orb")
+    assert route_utterance("back to main", home.cfg, home.memory, home.registry, now=NOW).action == "hub_chat"
+    home.registry.set_focus("t-orb", now=NOW)
+    assert route_utterance("back to main", home.cfg, home.memory, home.registry, now=NOW).tier == "local"
+    assert home.registry.get_focus(now=NOW) is None
 
 
 def test_a_dry_run_route_keeps_an_expired_focus_on_disk(home: SimpleNamespace) -> None:
