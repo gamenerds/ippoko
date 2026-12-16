@@ -16,7 +16,7 @@ import ippoko.computer_use as cu
 import ippoko.local_hub as hub_mod
 import ippoko.mac.control as control_mod
 import ippoko.music as music
-from helpers import INSTALLED, FakeLink, make_screen, say_turn
+from helpers import INSTALLED, FakeLink, frame, make_screen, say_turn
 from ippoko.cancel import TurnCancelled
 from ippoko.computer_use import NotDone
 from ippoko.config import IppokoConfig
@@ -35,6 +35,7 @@ from ippoko.mac.tools import GATE_PROMPT, TOOLS_CACHE, parse_calls
 from ippoko.memory import MemoryStore
 from ippoko.registry import ThreadRegistry
 from ippoko.t3_client import T3CodeClient, T3Reply
+from ippoko.wake import FRAME_SAMPLES
 
 NOW = datetime(2026, 12, 1, 14, 15)
 NOT_DONE = "The rest of the order was not done"
@@ -115,11 +116,12 @@ def start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[Brain, F
 # --- One order ------------------------------------------------------------------------------------
 
 
-def test_a_click_is_done_and_the_chat_model_speaks_from_it(start) -> None:
+def test_a_click_is_done_on_screen_without_a_word(start) -> None:
     talk = start(Brain(("mouse", 'Click the "Reply" button'), button="Reply"), FakeLink())
-    assert talk.say("click reply").reply == "There you go."
+    reply = talk.say("click reply")
+    assert reply.reply == "" and reply.silent
     assert talk.link.did == [("click", "Reply", "click")]
-    assert 'Clicked the "Reply" button in Mail.' in talk.brain.told[0]
+    assert talk.brain.told == [] and talk.hub._history == [], "the chat model neither writes a reply nor hears of it"
     assert "planner" not in talk.brain.asked
 
 
@@ -160,8 +162,8 @@ def test_a_reminder_goes_to_the_planner_and_the_rest_of_the_order_is_done_here(s
 )
 def test_each_tool_does_its_one_thing(start, call: tuple[str, str], did: tuple[str, str], line: str) -> None:
     talk = start(Brain(call), FakeLink())
-    talk.say(f"do that, {call[1]}")
-    assert talk.link.did == [did] and line in talk.brain.told[0]
+    report = talk.hub.mac.handle(f"do that, {call[1]}", "")
+    assert talk.link.did == [did] and line in report.lines[0] and report.silent
 
 
 @pytest.mark.parametrize(
@@ -369,8 +371,8 @@ def test_a_running_player_is_told_directly(start, monkeypatch: pytest.MonkeyPatc
     told: list[str] = []
     monkeypatch.setattr(control_mod, "control_player", lambda action: told.append(action) or ("Spotify", True))
     talk = start(Brain(("media", "pause")), FakeLink())
-    talk.say("pause the music")
-    assert told == ["pause"] and talk.link.did == [] and "Told Spotify: pause." in talk.brain.told[0]
+    report = talk.hub.mac.handle("pause the music", "")
+    assert told == ["pause"] and talk.link.did == [] and report.lines == ("Told Spotify: pause.",) and report.silent
 
 
 def test_a_spoken_volume_change_is_made_once_and_replaces_the_saved_wake_volume(start, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -409,10 +411,21 @@ def test_a_dangerous_button_they_asked_for_waits_for_a_yes(start) -> None:
     assert question.reply == 'Press "Delete"?' and question.listen_control.listen_mode == "confirm"
     assert talk.link.did == [] and talk.brain.told == [], "the question is said word for word, not written by the chat model"
     talk.brain.asked.clear()
-    assert talk.say("yeah do it").reply == "There you go."
+    reply = talk.say("yeah do it")
+    assert reply.reply == "" and reply.silent and talk.brain.told == [], "the click is the answer"
     assert talk.link.did == [("click", "Delete", "click")]
     assert talk.brain.asked == ["reply"], "the answer is not an order of its own"
     assert any("Press \\\"Delete\\\"?" in m["content"] for m in talk.hub._history), "the chat model knows what was asked"
+
+
+def test_after_a_yes_done_on_screen_a_short_order_still_looks_at_the_screen(start) -> None:
+    talk = start(Brain(("mouse", 'Click the "Delete" button'), button="Delete"), FakeLink())
+    talk.say("delete this email")
+    talk.say("yeah do it")
+    talk.brain.calls, talk.brain.button = (), "Reply"
+    reply = talk.say("answer this one")
+    assert talk.link.did == [("click", "Delete", "click"), ("click", "Reply", "click")], "the question was answered, not still open"
+    assert reply.silent and talk.brain.told == []
 
 
 def test_the_model_can_call_a_button_dangerous_that_no_list_names(start) -> None:
@@ -617,6 +630,22 @@ def test_the_question_lives_as_long_as_the_conversation_about_it(daemon_env, sta
     assert link.did == ([("click", "Delete", "click")] if clicked else [])
 
 
+def test_an_order_done_on_screen_is_not_spoken_and_what_was_said_meanwhile_is_next(daemon_env) -> None:
+    d, brain, link = daemon_env.d, Brain(("mouse", 'Click the "Reply" button'), button="Reply"), FakeLink()
+    d.registry, d._on_spoken, d._on_reply = ThreadRegistry(d.config), MagicMock(), MagicMock()
+    d.t3 = T3CodeClient(d.config, daemon_env.memory, d.registry, local_brain=brain)
+    d.t3._local_hub = LocalVoiceHub(d.config, daemon_env.memory, d.registry, brain, link)
+    d._last_assistant_line, d._vad = "What next?", lambda _: 1.0
+    for _ in range(8):
+        d._audio_queue.put(frame(0.2))  # "and archive it", while the click was being made
+    meanwhile = d._hub_turn("click reply", "test", None)
+    assert link.did == [("click", "Reply", "click")] and brain.told == []
+    d._speak_with_optional_barge_in.assert_not_called()
+    d._on_reply.assert_not_called()
+    assert d._last_assistant_line == "" and d._in_session, "the reply window stays open for the next order"
+    assert meanwhile is not None and meanwhile.size == 8 * FRAME_SAMPLES
+
+
 @pytest.mark.parametrize(
     ("keys", "judged", "question"),
     [("cmd+delete", "safe", "Press command delete in Mail?"), ("cmd+return", "danger", "Press command return in Mail?")],
@@ -631,12 +660,11 @@ def test_keys_that_delete_or_send_wait_for_a_yes(start, keys: str, judged: str, 
 # --- Several parts ----------------------------------------------------------------------------------
 
 
-def test_the_parts_are_done_in_order_and_each_is_told(start) -> None:
+def test_the_parts_are_done_in_order_without_a_word(start) -> None:
     talk = start(Brain(("quit_app", "spotify"), ("open_app", "notes"), ("type_text", "buy milk")), FakeLink())
-    talk.say("close spotify, open notes and type buy milk")
+    reply = talk.say("close spotify, open notes and type buy milk")
     assert talk.link.did == [("quit_app", "test.Spotify"), ("open_app", "test.Notes"), ("type_text", "buy milk")]
-    told = talk.brain.told[0]
-    assert "Quit Spotify." in told and "Opened Notes." in told and 'Typed "buy milk".' in told and NOT_DONE not in told
+    assert reply.reply == "" and reply.silent and talk.brain.told == []
 
 
 def test_after_a_part_that_failed_the_rest_is_left_and_said_so(start) -> None:
@@ -682,11 +710,11 @@ def test_the_permission_is_called_what_this_macos_calls_it(macos: str, name: str
 def test_with_no_app_connected_the_pointer_still_works_and_the_rest_says_so(start, pointed: list[str]) -> None:
     gone = dict.fromkeys(("apps", "read_screen", "scroll", "click"), MacError.NO_ANSWER)
     talk = start(Brain(("mouse", "Click the red circle"), wants="no"), FakeLink(**gone))
-    talk.say("click the red circle")
+    assert talk.say("click the red circle").silent
     assert pointed == ["Click the red circle"]
     talk.brain.calls = (("quit_app", "spotify"),)
     talk.say("close spotify")
-    assert talk.link.did == [] and "Couldn't quit spotify: Ippoko.app didn't answer." in talk.brain.told[1]
+    assert talk.link.did == [] and "Couldn't quit spotify: Ippoko.app didn't answer." in talk.brain.told[0]
 
 
 UNNAMED = make_screen("", "", app="Figma")
@@ -694,8 +722,8 @@ UNNAMED = make_screen("", "", app="Figma")
 
 def test_an_app_without_button_names_is_left_to_the_pointer_model(start, pointed: list[str]) -> None:
     talk = start(Brain(("mouse", "Double click the red circle"), wants="no"), FakeLink(UNNAMED))
-    talk.say("double click the red circle")
-    assert pointed == ["Double-click the red circle"] and 'Did "Double-click the red circle"' in talk.brain.told[0]
+    assert talk.say("double click the red circle").silent
+    assert pointed == ["Double-click the red circle"]
 
 
 def test_a_mac_too_small_for_the_pointer_model_says_why_nothing_was_clicked(start) -> None:
@@ -865,6 +893,6 @@ def test_no_order_puts_private_words_in_the_log(start, caplog: pytest.LogCapture
     talk = start(Brain(("type_text", "my secret"), ("open_url", "https://secret.example"), ("mouse", "Click secret"), button="secret"),
                  FakeLink(make_screen("secret", window="secret window")))
     with caplog.at_level("INFO"):
-        talk.say("do all that")
+        assert talk.say("do all that").silent
     assert len(talk.link.did) == 3
-    assert not [r for r in caplog.records if r.name == "ippoko.mac" and re.search("secret", r.getMessage())]
+    assert not [r for r in caplog.records if r.name in ("ippoko.mac", "ippoko.local_hub") and re.search("secret", r.getMessage())]

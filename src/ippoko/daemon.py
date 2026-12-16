@@ -1508,6 +1508,11 @@ class IppokoDaemon:
         elif reply_text:
             _safe_call(self._on_reply, reply_text, thread_id)
             barge = self._speak_with_optional_barge_in(reply_text, capture_reply=not standby, keep_queued=ctrl.listen_mode != "confirm")
+        elif not standby:  # done on screen: nothing to say, and what they said meanwhile is the next turn
+            self._last_assistant_line = ""
+            self._prefix_overlapped_tts = False
+            barge = self._take_queued_speech()
+            self.wake.reset()
         if standby:
             if nudge is not None:
                 self.scheduler.back_off_nudges()
@@ -1544,12 +1549,12 @@ class IppokoDaemon:
                 self._turn_cancel.clear()  # too late: the build is running, or the reply is being said
             check_cancelled()
             thread_id, ctrl = t3_reply.thread_id, t3_reply.listen_control
-            silent_standby = ctrl.listen_mode == "standby" and not t3_reply.reply
-            reply_text = "" if silent_standby else (t3_reply.reply or "Done.")
+            silent = t3_reply.silent or (ctrl.listen_mode == "standby" and not t3_reply.reply)
+            reply_text = "" if silent else (t3_reply.reply or "Done.")
             if t3_reply.volume and not t3_reply.volume_applied and not self._apply_hub_volume(t3_reply.volume):
                 reply_text = f"{reply_text} Actually, I couldn't change the Mac volume right now.".strip()
             self._apply_awake_signal(t3_reply.awake_confirmed, cleaned, source="hub")
-            if not local and not t3_reply.launched_async:
+            if not local and not t3_reply.launched_async and (reply_text or t3_reply.quiet_until):
                 try:
                     honor_reply_promises(
                         self.config, self.memory, spoken=reply_text, quiet_until=t3_reply.quiet_until, brain=self.local_brain

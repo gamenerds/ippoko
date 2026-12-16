@@ -134,6 +134,7 @@ class Report:
     volume: str = ""  # the volume change that was made
     ask_planner: bool = False  # whether the hub's planner still has to look at what they said
     unmet: bool = False  # an order that nothing here fits
+    silent: bool = False  # it was all done on screen, with nothing left to say
 
 
 class MacControl:
@@ -195,8 +196,8 @@ class MacControl:
             return None
         if answer is Answer.NO:
             return Report((f'Asked "{asking.question}" and they said no, so it was not done.', *_left_undone(asking.left)))
-        line, _ = self._attempt(lambda: self._carry_out(asking), "do what they said yes to")
-        return Report((line, *_left_undone(asking.left)))
+        line, done = self._attempt(lambda: self._carry_out(asking), "do what they said yes to")
+        return Report((line, *_left_undone(asking.left)), silent=done and not asking.left)
 
     def _carry_out(self, asking: Asking) -> str:
         changed = "The screen changed after the question, so nothing was done."
@@ -274,7 +275,7 @@ class MacControl:
         if isinstance(outcome, Asking):
             return self._open_question(outcome)
         log.info("Button for the order: %s", "pressed" if done else "not pressed")
-        return Report((outcome,))
+        return Report((outcome,), silent=done)
 
     def _open_question(self, asking: Asking) -> Report:
         self._asking = asking
@@ -299,7 +300,7 @@ class MacControl:
                 volume = _volume_spec(call.value)
             if more:
                 self._pause(_SETTLE_S.get(call.tool, _SETTLE_DEFAULT_S))
-        return Report(tuple(lines), volume=volume, ask_planner=bool(for_planner))
+        return Report(tuple(lines), volume=volume, ask_planner=bool(for_planner), silent=not for_planner)
 
     def _attempt[T](self, step: Callable[[], T], what: str) -> tuple[T | str, bool]:
         """What a step returned and True, or the line that says why it didn't happen and False."""

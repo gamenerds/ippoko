@@ -173,6 +173,7 @@ class T3Reply:
     screen_activity: str = ""
     volume: str = ""
     volume_applied: bool = False  # already changed (or tried) before the reply was written
+    silent: bool = False  # done on screen, so nothing is to be said
 
 
 def _project_folders(config: IppokoConfig) -> list[tuple[str, list[str]]]:

@@ -862,6 +862,7 @@ class LocalVoiceHub:
         self._turns_since_nudge = 0
         self._date = ""
         self._compacting: set[tuple[str, str]] = set()
+        self._last_turn_silent = False  # the last turn was done on screen, so its question, if any, was answered
         self._load_session()
         self._warm_hash = ""
         self._prewarm_inflight = threading.Event()
@@ -874,6 +875,7 @@ class LocalVoiceHub:
             self._turn_count = 0
             self._turns_since_nudge = 0
             self._date = ""
+            self._last_turn_silent = False
             self._save_session()
 
     def _load_session(self) -> None:
@@ -1128,7 +1130,7 @@ class LocalVoiceHub:
             self.mac.drop_question()
             return Report(ask_planner=True)
         try:
-            return self.mac.handle(said, self._last_reply())
+            return self.mac.handle(said, "" if self._last_turn_silent else self._last_reply())
         except Exception as exc:
             log.warning("Couldn't tell what to do on the Mac (%s); the planner decides this turn.", type(exc).__name__)
             return Report(ask_planner=True)
@@ -1303,6 +1305,20 @@ class LocalVoiceHub:
                 ask_planner = done.ask_planner or wake_pending(self.config, self.memory.load_state(), now)
                 plan = self._plan_turn(spoken_text, time_header, done) if ask_planner else {}
             check_cancelled()
+            # `plan is None` means the planner failed, and then the chat model decides what else to do.
+            self._last_turn_silent = done.silent and plan == {}
+            if self._last_turn_silent:
+                log.info("Mac order completed silently (%d step(s))", len(done.lines))
+                return T3Reply(
+                    thread_id="",
+                    reply="",
+                    status="completed",
+                    thought_level="local",
+                    listen_control=_listen_control_from_output(None, self.config)[1],
+                    volume=done.volume,
+                    volume_applied=bool(done.volume),
+                    silent=True,
+                )
             results = [*done.lines, *(self._execute_plan(plan, now) if plan else [])]
             mark_goals_reviewed, goals_note = (
                 (False, "") if proactive or nudging or pacing_note or done.question else self._pending_goals_check(now)

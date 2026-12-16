@@ -287,8 +287,9 @@ def _cmd_ask(config: IppokoConfig, args: argparse.Namespace) -> int | None:
     lc = reply.listen_control
     subtitle = (f"{reply.thought_level.upper()} · next={lc.listen_mode}/{lc.session_timeout_sec}s · {reply.thread_id}"
                 if reply.thread_id else "Local (0 tokens)")
-    _panel(reply.reply, config.assistant.name, "green", subtitle)
-    _speak(config, reply.reply, args.silent)
+    _panel(reply.reply or "(done on screen)", config.assistant.name, "green", subtitle)
+    if reply.reply:
+        _speak(config, reply.reply, args.silent)
 
 
 def _cmd_route(config: IppokoConfig, args: argparse.Namespace) -> int | None:
