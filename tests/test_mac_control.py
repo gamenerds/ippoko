@@ -596,6 +596,12 @@ def test_a_yes_to_something_else_is_not_a_yes_to_the_question(asked: SimpleNames
     assert asked.link.did == []
 
 
+def _take_it_back(d: IppokoDaemon) -> None:
+    d.local_brain.classify_turn_control.return_value = "cancel"
+    say_turn(d, "never mind")
+    d.local_brain.classify_turn_control.return_value = "pass"
+
+
 def _cancel_a_turn(d: IppokoDaemon) -> None:
     """Right-click on the orb while the answer is on its way."""
     respond, d._respond = d._respond, MagicMock(side_effect=TurnCancelled())
@@ -610,7 +616,7 @@ def _cancel_a_turn(d: IppokoDaemon) -> None:
         (lambda d: d._speak_with_optional_barge_in("Want to take a break?"), False),
         (lambda d: d._close_session(), False),
         (lambda d: d._go_quiet("told to"), False),
-        (lambda d: say_turn(d, "never mind"), False),
+        (_take_it_back, False),
         (_cancel_a_turn, False),
     ],
     ids=["nothing", "a check-in is said aloud", "the reply window closed", "standby", "they took it back", "cancelled from the orb"],

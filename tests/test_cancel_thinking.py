@@ -71,6 +71,7 @@ def test_right_click_while_settings_are_parsed_changes_nothing(daemon_env, monke
     d = daemon_env.d
     monkeypatch.setattr(daemon_mod, "parse_settings", lambda *_a: _right_click(d) or ["a command"])
     d._handle_settings_commands = MagicMock()
+    d.local_brain.classify_turn_control.return_value = "setting"
     say_turn(d, "switch your voice to Bella")
     d._handle_settings_commands.assert_not_called()
     d.t3.execute_route.assert_not_called()

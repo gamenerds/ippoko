@@ -26,9 +26,8 @@ from ippoko.audio import AmbientNoiseFloor
 from ippoko.config import IppokoConfig, update_toml_value
 from ippoko.daemon import IppokoDaemon
 from ippoko.file_watch import FileWatcher
-from ippoko.local_llm import LocalBrain
+from ippoko.local_llm import TURN_CONTROL_PROMPT
 from ippoko.music import MusicMonitor
-from ippoko.stt import has_resume_listening_evidence, resume_listening_request, standby_request_kind
 from ippoko.t3_client import ListenControl, T3Reply
 from ippoko.voice_settings import SettingCommand, apply_setting
 from ippoko.wake import WakeLog
@@ -73,24 +72,44 @@ def _real_speech_path(d: IppokoDaemon) -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "kind"),
+    ("answer", "expected"),
+    [("standby", "standby"), (" Not_you.", "not_you"), ("CANCEL", "cancel"), ("pomodoro\n", "pomodoro"),
+     ("setting", "setting"), ("pass", "pass"), ("", "pass"), ("maybe", "pass"), ("go quiet", "pass")],
+)
+def test_turn_control_reads_the_models_first_word(answer: str, expected: str) -> None:
+    brain = FakeLocalModel(answer)
+    got = brain.classify_turn_control("whatever", mode="always_on", in_session=True, push_to_talk=False, pomodoro_active=False)
+    assert got == expected
+    ((system, user),) = brain.prompts
+    assert system == TURN_CONTROL_PROMPT
+    assert user == "mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false\nUser: whatever"
+
+
+@pytest.mark.parametrize(
+    ("answer", "state", "expected"),
     [
-        ("go on to standby.", "standby"),
-        ("Mika, go quiet for a bit.", "standby"),
-        ("Shh.", "standby"),
-        ("No Mika, sorry, I wasn't talking to you.", "not_you"),
-        ("I wasn't talking to you. I told you to go to the stand-light mode.", "not_you"),  # Whisper's "stand-light"
-        ("Well I just, why does it really feel like that? That's what you say. What's the worth of healing?", ""),
-        ("Can you explain what standby mode does?", ""),
-        ("I stand by what I said.", ""),
-        ("Go to standby, but first remind me to call mom.", ""),
-        ("Okay standby. What's the weather?", ""),
-        ("Why not you?", ""),
-        ("Nobody was talking to you", ""),
+        ("resume", dict(mode="always_on"), "pass"),
+        ("resume", dict(mode="wake_word"), "resume"),
+        ("resume_and_talk", dict(mode="session"), "pass"),
+        ("resume_and_talk", dict(mode="wake_word"), "resume_and_talk"),
+        ("goodbye", dict(in_session=False), "pass"),
+        ("goodbye", dict(in_session=True), "goodbye"),
+        ("ignore", dict(in_session=True), "pass"),
+        ("ignore", dict(push_to_talk=True), "pass"),
+        ("ignore", dict(), "ignore"),
     ],
 )
-def test_standby_phrases_from_real_logs(text: str, kind: str) -> None:
-    assert standby_request_kind(text, "Mika") == kind
+def test_turn_control_drops_verdicts_the_state_rules_out(answer: str, state: dict, expected: str) -> None:
+    kw = dict(mode="always_on", in_session=False, push_to_talk=False, pomodoro_active=False) | state
+    assert FakeLocalModel(answer).classify_turn_control("whatever", **kw) == expected
+
+
+def test_turn_control_passes_without_a_model_or_words() -> None:
+    brain = FakeLocalModel("standby")
+    brain.warmup = lambda: False  # the model failed to load
+    kw = dict(mode="always_on", in_session=True, push_to_talk=False, pomodoro_active=False)
+    assert brain.classify_turn_control("go quiet", **kw) == "pass"
+    assert FakeLocalModel("standby").classify_turn_control("   ", **kw) == "pass"
 
 
 def test_hub_standby_for_stepping_away_is_overruled(daemon_env) -> None:
@@ -121,6 +140,7 @@ def test_unanswered_checkin_never_enters_standby(daemon_env) -> None:
 def test_goodbye_closes_the_session_without_standby(daemon_env) -> None:
     d, cfg, *_ = daemon_env
     d._in_session = True
+    d.local_brain.classify_turn_control.return_value = "goodbye"
     assert say_turn(d, "thanks Mika") is None
     assert not d._in_session and cfg.conversation.mode == "always_on"
     assert d._listens_without_wake_word(), "always_on: back to the ambient open mic"
@@ -172,27 +192,6 @@ def test_live_state_matches_mic_behaviour(daemon_env, mode: str, in_session: boo
 )
 def test_local_standby_judge_parses_one_word(answer: str, heard: str, expected: bool | None) -> None:
     assert FakeLocalModel(answer).judge_standby_request(heard) is expected
-
-
-@pytest.mark.parametrize(
-    ("text", "resumes"),
-    [
-        ("Go back to conversation.", True),
-        ("Mika, come out of standby please", True),
-        ("you can listen again", True),
-        ("okay, back to conversation mode", True),
-        ("I'm back. You can start listening again.", True),
-        ("stop standby", True),
-        ("what was the conversation about?", False),
-        ("go back to standby", False),
-        ("back to work", False),
-        ("listen to this song again", False),
-        ("I'm back.", False),
-        ("the résumé, opening it now", False),
-    ],
-)
-def test_resume_phrases_fast_path(text: str, resumes: bool) -> None:
-    assert bool(resume_listening_request(text, "Mika")) is resumes
 
 
 # --- Wake detection ---
@@ -330,12 +329,15 @@ def test_wake_log_keeps_only_the_recent_wakes(tmp_path: Path) -> None:
 # --- Standby = the wake_word mode, held in one variable ---
 
 
-@pytest.mark.parametrize("text", ["go quiet for a bit", "No Mika, sorry, I wasn't talking to you."])
-def test_asking_for_quiet_sets_the_one_mode_variable(daemon_env, text: str) -> None:
+@pytest.mark.parametrize(("text", "verdict"), [("go quiet for a bit", "standby"), ("No Mika, sorry, I wasn't talking to you.", "not_you")])
+def test_asking_for_quiet_sets_the_one_mode_variable(daemon_env, text: str, verdict: str) -> None:
     """Standby is config.conversation.mode == wake_word, saved to config.toml and pushed to the UI. Nothing else."""
     d, cfg, memory, *_ = daemon_env
     d._in_session = True
+    d.local_brain.classify_turn_control.return_value = verdict
+    d._local_reply = MagicMock(wraps=d._local_reply)
     assert say_turn(d, text) is None
+    assert d._local_reply.call_args.args[0].startswith("Oops, sorry!" if verdict == "not_you" else "Okay, going quiet.")
     d.t3.execute_route.assert_not_called()  # answered locally
     assert cfg.conversation.mode == "wake_word" and _toml_mode(cfg) == "wake_word"
     assert not d._in_session and not d._listens_without_wake_word() and _live(d) == "wake_word"
@@ -347,7 +349,6 @@ def test_standby_follow_up_window_hears_replies_then_closes(daemon_env) -> None:
     """4:29 PM: in standby the mic closed the moment Mika finished, so the user's natural answer went unheard."""
     d, cfg, *_ = daemon_env
     d.set_mode("wake_word", source="test")
-    d.local_brain.judge_resume_request.return_value = False
     _checkin_then_reply(d, "the résumé, opening it now", hub_text="Nice. Which line first?")
     d.t3.execute_route.assert_called_once()
     assert d._listens_without_wake_word() and "then back to standby" in str(d.live_listen["live_label"])
@@ -377,37 +378,11 @@ def test_hub_standby_in_standby_closes_the_follow_up_window(daemon_env, asked_qu
     assert cfg.conversation.mode == "wake_word" and _toml_mode(cfg) == "wake_word"
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "And we have to start with the question.",
-        "I'm up.",
-        "Now Mika, I need you to tell me a new joke that's really good.",
-        "Visa and Mika 5M. Let's cover.",
-        "Okay, even though you're in standby after you answer me, you don't just go directly off and I have to say "
-        "your name again every single time, that's really annoying and I want it to stay open for a little while.",
-    ],
-)
-def test_real_log_false_resumes_never_reach_the_local_judge(daemon_env, text: str) -> None:
-    """11:29 AM: Qwen judged "And we have to start with the question." a resume request and standby ended."""
-    d = daemon_env.d
-    d.set_mode("wake_word", source="test")
-    d.local_brain.judge_resume_request.return_value = True  # the model's real (wrong) verdict on these
-    assert not has_resume_listening_evidence(text)
-    assert d._judged_resume_request(text) is False
-    d.local_brain.judge_resume_request.assert_not_called()
-    brain = MagicMock()
-    brain._generate_unlocked.return_value = "resume"
-    assert LocalBrain.judge_resume_request(brain, text) is False, "the brain itself refuses without asking the model"
-    brain._generate_unlocked.assert_not_called()
-
-
 @pytest.mark.parametrize("trigger", ["checkin", "wake"])
 def test_hub_conversation_in_standby_never_leaves_standby(daemon_env, trigger: str) -> None:
     """Hub "conversation" after a check-in or wake word only opens the short reply window; the mode stays standby."""
     d, cfg, *_ = daemon_env
     d.set_mode("wake_word", source="test")
-    d.local_brain.judge_resume_request.return_value = True
     if trigger == "checkin":
         _checkin_then_reply(d, "And we have to start with the question.", hub_text="Which question?")
     else:
@@ -457,6 +432,7 @@ def test_cancelled_orb_click_in_standby_leaves_the_mic_closed(daemon_env, heard:
 def test_asking_to_come_back_switches_the_mode_to_always_on(daemon_env, text: str) -> None:
     d, cfg, memory, *_ = daemon_env
     d._in_session = True
+    d.local_brain.classify_turn_control.side_effect = ["standby", "resume"]
     say_turn(d, "go quiet")
     _wake_turn(d, text)
     d.t3.execute_route.assert_not_called()  # answered locally
@@ -464,15 +440,15 @@ def test_asking_to_come_back_switches_the_mode_to_always_on(daemon_env, text: st
     assert memory.load_state().standby_quiet_until is None, "leaving standby ends its check-in pause"
 
 
-def test_local_model_judges_other_ways_of_asking_to_come_back(daemon_env) -> None:
-    """Phrasings the fast path doesn't know are judged by the local model (intent, not keywords)."""
+def test_coming_back_with_a_question_leaves_standby_and_answers_it(daemon_env) -> None:
+    """The local model tells a plain question from "come back, and here's a question" (intent, not keywords)."""
     d, cfg, *_ = daemon_env
     d.set_mode("wake_word", source="test")
-    d.local_brain.judge_resume_request.return_value = None  # unclear is not a yes
     _wake_turn(d, "Mika, what's next on my list?")
     assert cfg.conversation.mode == "wake_word"
-    d.local_brain.judge_resume_request.return_value = True
+    d.local_brain.classify_turn_control.return_value = "resume_and_talk"
     _wake_turn(d, "Mika, I'm off the call so you can hear me again, what's next?")
+    assert d.t3.execute_route.call_count == 2, "the question still reaches the hub"
     assert cfg.conversation.mode == "always_on"
     assert "standby (wake-word mode)" not in d.t3.execute_route.call_args.kwargs["extra_context"]
 
@@ -513,7 +489,7 @@ def test_every_writer_changes_the_same_variable_and_tells_the_ui(daemon_env) -> 
 def test_other_settings_in_standby_keep_standby(daemon_env, monkeypatch: pytest.MonkeyPatch) -> None:
     d, cfg, *_ = daemon_env
     d.set_mode("wake_word", source="test")
-    d.local_brain.judge_resume_request.return_value = False
+    d.local_brain.classify_turn_control.return_value = "setting"
     monkeypatch.setattr(daemon_mod, "apply_setting", lambda cmd, config, daemon=None: MagicMock(reply="Okay, cozy voice.", after=None))
     cozy = MagicMock(source="grammar", setting="voice", value="cozy", heard="cozy")
     monkeypatch.setattr(daemon_mod, "parse_settings", lambda text, config, brain: [cozy])

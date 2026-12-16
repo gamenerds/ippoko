@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -14,7 +14,7 @@ from enum import Enum
 from typing import Any
 
 from ippoko.config import IppokoConfig, set_settings
-from ippoko.voice_settings import normalize_command
+from ippoko.local_llm import CLASSIFIER_SLOT
 
 log = logging.getLogger("ippoko.pomodoro")
 
@@ -288,7 +288,7 @@ def _safe(callback: Callable[..., object] | None, **kwargs: object) -> None:
         log.warning("Pomodoro callback failed: %s", exc)
 
 
-# Voice commands. Zero tokens: a fixed grammar over the transcript, with the usual Whisper mishearings folded in.
+# Voice commands: the local 4B model reads the transcript into one JSON command.
 
 
 class PomodoroAction(str, Enum):
@@ -312,140 +312,121 @@ class PomodoroCommand:
     heard: str = ""
 
 
-_UNITS = {w: i for i, w in enumerate(
-    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen "
-    "eighteen nineteen".split())}
-_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60}
-_UNIT_WORDS = "|".join(w for w in _UNITS if _UNITS[w] < 10 and w != "zero")
-_TEENS_WORDS = "|".join(sorted(_UNITS, key=len, reverse=True))
-_MISHEARD = r"(?:pomodoro|pomadoro|pomodora|pomodore|promodoro|tomodoro|pomidoro|pomo)s?"
-_FOCUS_NAMES = r"focus (?:timer|session|sprint)s?"
+POMODORO_PROMPT = """You turn what a user said to a voice assistant (speech recognition, may be garbled) into a Pomodoro timer command.
+The first line says whether a Pomodoro or break timer is running (active=true) or not.
+
+Reply with ONE JSON object and nothing else:
+{"action": "start|pause|resume|stop|skip|status|adjust|set_defaults|none", "phase": "work|break", "minutes": null, "work_minutes": null, "break_minutes": null}
+
+action:
+start         start a Pomodoro / focus sprint (phase "work") or a break (phase "break")
+pause         pause the running timer
+resume        resume a paused timer
+stop          stop or cancel the timer
+skip          skip ahead to the next phase
+status        how much time is left, how the timer is going
+adjust        change the length of the current timer (needs "minutes")
+set_defaults  change the default focus and break lengths (needs "work_minutes" and/or "break_minutes")
+none          anything that is not about the Pomodoro / focus / break timer, including music, videos, the clock, chat, questions
+
+Minutes are whole numbers; write words as digits ("forty five" -> 45, "half an hour" -> 30). Leave unknown lengths null.
+"timer", "the clock" and "break" alone count as the Pomodoro only when active=true.
+
+Examples:
+active=false
+User: start a pomodoro -> {"action": "start", "phase": "work", "minutes": null, "work_minutes": null, "break_minutes": null}
+active=false
+User: start a 45 minute focus sprint -> {"action": "start", "phase": "work", "minutes": null, "work_minutes": 45, "break_minutes": null}
+active=false
+User: 25 5 pomodoro -> {"action": "start", "phase": "work", "minutes": null, "work_minutes": 25, "break_minutes": 5}
+active=false
+User: take a 5 minute break -> {"action": "start", "phase": "break", "minutes": 5, "work_minutes": null, "break_minutes": null}
+active=true
+User: start a break -> {"action": "start", "phase": "break", "minutes": null, "work_minutes": null, "break_minutes": null}
+active=true
+User: pause the timer -> {"action": "pause", "phase": "work", "minutes": null, "work_minutes": null, "break_minutes": null}
+active=true
+User: resume the pomodoro -> {"action": "resume", "phase": "work", "minutes": null, "work_minutes": null, "break_minutes": null}
+active=true
+User: stop the pomodoro -> {"action": "stop", "phase": "work", "minutes": null, "work_minutes": null, "break_minutes": null}
+active=true
+User: skip to the break -> {"action": "skip", "phase": "work", "minutes": null, "work_minutes": null, "break_minutes": null}
+active=true
+User: how much time is left -> {"action": "status", "phase": "work", "minutes": null, "work_minutes": null, "break_minutes": null}
+active=true
+User: make the timer 15 minutes -> {"action": "adjust", "phase": "work", "minutes": 15, "work_minutes": null, "break_minutes": null}
+active=false
+User: set default pomodoro to 50 and 10 -> {"action": "set_defaults", "phase": "work", "minutes": null, "work_minutes": 50, "break_minutes": 10}
+active=false
+User: tell me about tomatoes -> {"action": "none", "phase": "work", "minutes": null, "work_minutes": null, "break_minutes": null}
+active=true
+User: pause the music -> {"action": "none", "phase": "work", "minutes": null, "work_minutes": null, "break_minutes": null}
+active=false
+User: what time is it -> {"action": "none", "phase": "work", "minutes": null, "work_minutes": null, "break_minutes": null}"""
+
+_TIMED_PHASES = {PomodoroPhase.WORK.value: PomodoroPhase.WORK, PomodoroPhase.BREAK.value: PomodoroPhase.BREAK}
 
 
-def _canonical(text: str, assistant_name: str) -> str:
-    """The transcript in the grammar's words: digits, "minute", and "pomodoro" for every name of the timer."""
-    s = normalize_command(text, assistant_name)
-    s = re.sub(r"\bone more\b", "another", s)  # not "1 more"
-    s = re.sub(r"\bhalf (?:an )?hour\b", "30 minute", s)
-    s = re.sub(r"\b(?:an|one) hour\b", "60 minute", s)
-    tens = "|".join(_TENS)
-    s = re.sub(rf"\b({tens})[- ]({_UNIT_WORDS})\b", lambda m: str(_TENS[m.group(1)] + _UNITS[m.group(2)]), s)
-    s = re.sub(rf"\b({tens})\b", lambda m: str(_TENS[m.group(1)]), s)
-    s = re.sub(rf"\b({_TEENS_WORDS})\b", lambda m: str(_UNITS[m.group(1)]), s)
-    s = re.sub(r"(\d)-(?=[a-z])", r"\1 ", s)
-    s = re.sub(r"\b(?:minutes|mins|min)\b", "minute", s)
-    s = re.sub(rf"\b(?:{_MISHEARD}|{_FOCUS_NAMES})(?: (?:timer|session|sprint|cycle)s?)?\b", "pomodoro", s)
-    return re.sub(r"\s+", " ", s).strip()
+def _minutes(value: Any) -> int | None:
+    """Whole minutes, clamped to the timer's range, or None for a missing or nonsense length."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        minutes = int(value)
+    except (ValueError, OverflowError):
+        return None
+    return clamp_minutes(minutes, MIN_MINUTES) if minutes > 0 else None
 
 
-_N = r"(\d{1,3})"
-_LEAD = r"(?:(?:for|of|at|to|with|and|then|plus|by|a|an|is) )*"
-_LABELS = {"work": "work", "working": "work", "focus": "work", "break": "break", "breaks": "break", "rest": "break"}
-_LABEL = "(" + "|".join(_LABELS) + ")"
-_NUMBER_FIRST = re.compile(rf"{_LEAD}{_N}(?: minute)?(?: of)? {_LABEL}\b")  # "25 minute work", "5 minutes of break"
-_LABEL_FIRST = re.compile(rf"\b{_LABEL}(?: (?:time|period|length|duration))?(?: (?:to|for|of|at|is))? {_N}(?: minute)?\b")  # "break to 10"
-_PLAIN = re.compile(rf"{_LEAD}{_N}(?: minute)?\b")
+def _json_object(raw: str) -> dict[str, Any] | None:
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end < start:
+        return None
+    try:
+        out = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return out if isinstance(out, dict) else None
 
 
-@dataclass(frozen=True)
-class _Durations:
-    work: int | None
-    rest: int | None
-    plain: tuple[int, ...]
-
-    @property
-    def any(self) -> bool:
-        return self.work is not None or self.rest is not None or bool(self.plain)
-
-    @property
-    def pair(self) -> tuple[int | None, int | None]:
-        """(work, break) minutes: labels win, then bare numbers in order ("a 25 5 pomodoro")."""
-        bare = iter(self.plain)
-        return (self.work if self.work is not None else next(bare, None)), (self.rest if self.rest is not None else next(bare, None))
-
-
-def _take_durations(s: str) -> tuple[_Durations, str]:
-    labelled: dict[str, int] = {}
-
-    def take(m: re.Match[str]) -> str:
-        groups = m.groups()
-        label, value = (groups[1], groups[0]) if groups[0].isdigit() else (groups[0], groups[1])
-        labelled.setdefault(_LABELS[label], int(value))
-        return " "
-
-    first_label, first_number = re.search(rf"\b{_LABEL}\b", s), re.search(r"\d", s)
-    order = (_LABEL_FIRST, _NUMBER_FIRST) if first_label and first_number and first_label.start() < first_number.start() else (_NUMBER_FIRST, _LABEL_FIRST)
-    for pattern in order:
-        s = pattern.sub(take, s)
-    plain = tuple(int(m.group(1)) for m in _PLAIN.finditer(s))
-    s = _PLAIN.sub(" ", s)
-    return _Durations(labelled.get("work"), labelled.get("break"), plain), re.sub(r"\s+", " ", s).strip()
-
-
-_ART = r"(?:(?:a|an|the|my|our|this|that|current|another|new|quick|your|next) )*"
-_OBJ = r"(?:pomodoro|timer|break|pomodoro break)"
-_TAIL = r"(?: (?:now|again|please|for now|for a bit|for a sec|for a second|for a moment|real quick))?"
-
-
-def _verb_rule(verbs: str) -> re.Pattern[str]:
-    return re.compile(rf"^(?:(?:{verbs}) {_ART}{_OBJ}|{_ART}{_OBJ} (?:{verbs})){_TAIL}$")
-
-
-_RULES: tuple[tuple[PomodoroAction, re.Pattern[str]], ...] = (
-    (PomodoroAction.PAUSE, _verb_rule(r"pause|hold|freeze")),
-    (PomodoroAction.RESUME, _verb_rule(r"resume|unpause|un pause|continue|keep going with|carry on with|pick up|go back to|back to")),
-    (PomodoroAction.STOP, _verb_rule(r"stop|cancel|end|reset|kill|quit|abort|clear|turn off|scrap|finish")),
-    (PomodoroAction.SKIP, _verb_rule(r"skip|skip to|skip ahead to|jump to|go to|move on to")),
-    (PomodoroAction.STATUS, re.compile(
-        rf"^(?:how much (?:time|longer)(?: is| do i have| have i got| 's)?(?: (?:left|remaining))?"
-        rf"|how long(?: is| do i have)?(?: (?:left|remaining))?|how long until {_ART}break|what's left|what is left"
-        rf"|time (?:left|remaining)|status|check)(?: (?:on|in|for|of|until) {_ART}{_OBJ})?$"
-        rf"|^{_ART}{_OBJ} (?:status|check|time left|time remaining)$"
-        rf"|^how(?:'s| is) {_ART}{_OBJ}(?: going| doing)?$"
-    )),
-    (PomodoroAction.START, re.compile(
-        r"^(?:(?:start|begin|kick off|launch|run|do|go|fire up|set up|start up|give me|i want|i'd like|i wanna|i need|time for"
-        rf"|start me|go for|restart|let's do|lets do) )?{_ART}pomodoro(?: (?:start|time|go|now|again|please))?$"
-    )),
-    (PomodoroAction.SET_DEFAULTS, re.compile(
-        rf"^(?:set|change|make|update|switch|adjust) {_ART}(?:default )?pomodoro(?: (?:default|defaults|length|lengths|duration|time|times))?$"
-    )),
-    (PomodoroAction.ADJUST, re.compile(rf"^(?:set|change|make|adjust|reset) {_ART}timer$")),
-)
-_BREAK_START = re.compile(
-    rf"^(?:start|take|begin|have|do|give me|time for)(?: (?:a|an|my|the|our|another))?(?: pomodoro)?(?: {_N}(?: minute)?)?(?: pomodoro)? break"
-    rf"(?: (?:for|of) {_N}(?: minute)?)?(?: now)?$"
-)
-_TIMED = {PomodoroAction.START, PomodoroAction.SET_DEFAULTS, PomodoroAction.ADJUST}
-_MAX_WORDS = 16
-
-
-def parse_pomodoro_command(text: str, *, assistant_name: str = "Dopa", active: bool = False) -> PomodoroCommand | None:
-    """A Pomodoro command, or None for anything else. Without the word "pomodoro" (or a mishearing of it) only an explicit
-    "take a 5 minute break" counts, unless a Pomodoro is running: then "pause the timer" or "how much time is left" do too."""
+def parse_pomodoro_command(
+    text: str, *, assistant_name: str = "Dopa", active: bool = False, brain: Any | None = None
+) -> PomodoroCommand | None:
+    """The Pomodoro command the local model reads in `text`, or None for anything else or without a model."""
     heard = (text or "").strip()
-    s = _canonical(heard, assistant_name)
-    if not s or len(s.split()) > _MAX_WORDS:
+    if brain is None or not heard:
         return None
-    if m := _BREAK_START.match(s):
-        minutes = next((int(g) for g in m.groups() if g), None)
-        if "pomodoro" in s.split() or minutes is not None or active:
-            return PomodoroCommand(PomodoroAction.START, PomodoroPhase.BREAK, minutes=minutes, heard=heard)
+    raw = brain.chat(
+        [{"role": "system", "content": POMODORO_PROMPT}, {"role": "user", "content": f"active={str(active).lower()}\nUser: {heard}"}],
+        max_tokens=64,
+        temperature=0.0,
+        json_object=True,
+        cache_key=POMODORO_PROMPT,
+        slot=CLASSIFIER_SLOT,
+    )
+    out = _json_object(raw) if isinstance(raw, str) else None
+    if out is None:
         return None
-    durations, rest = _take_durations(s)
-    if "pomodoro" not in rest.split() and not active:
+    try:
+        action = PomodoroAction(str(out.get("action", "")).strip().lower())
+    except ValueError:
         return None
-    action = next((a for a, rule in _RULES if rule.match(rest)), None)
-    if action is None or (durations.any and action not in _TIMED) or (not durations.any and action in (PomodoroAction.SET_DEFAULTS, PomodoroAction.ADJUST)):
-        return None
-    work, rest_minutes = durations.pair
+    phase = _TIMED_PHASES.get(str(out.get("phase") or "").strip().lower(), PomodoroPhase.WORK)
+    minutes, work, rest = (_minutes(out.get(k)) for k in ("minutes", "work_minutes", "break_minutes"))
     if action is PomodoroAction.ADJUST:
-        return PomodoroCommand(action, minutes=work if work is not None else rest_minutes, heard=heard)
+        minutes = next((m for m in (minutes, work, rest) if m is not None), None)
+        return None if minutes is None else PomodoroCommand(action, minutes=minutes, heard=heard)
     if action is PomodoroAction.SET_DEFAULTS:
-        return PomodoroCommand(action, work_minutes=work, break_minutes=rest_minutes, heard=heard)
-    if action is PomodoroAction.START and rest_minutes is None:
-        return PomodoroCommand(action, minutes=work, heard=heard)  # a one-off length, the defaults stay
-    return PomodoroCommand(action, work_minutes=work, break_minutes=rest_minutes, heard=heard)
+        if work is None and rest is None:
+            return None
+        return PomodoroCommand(action, work_minutes=work, break_minutes=rest, heard=heard)
+    if action is not PomodoroAction.START:
+        return PomodoroCommand(action, heard=heard)
+    if phase is PomodoroPhase.BREAK:
+        return PomodoroCommand(action, phase, minutes=next((m for m in (minutes, rest) if m is not None), None), heard=heard)
+    if rest is None:
+        return PomodoroCommand(action, minutes=minutes if work is None else work, heard=heard)  # a one-off length, the defaults stay
+    return PomodoroCommand(action, work_minutes=work, break_minutes=rest, heard=heard)
 
 
 def _plural(n: int, unit: str) -> str:

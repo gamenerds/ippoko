@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import threading
 import time
@@ -14,7 +15,9 @@ import pytest
 import ippoko.daemon as daemon_mod
 from helpers import at, make_daemon, make_host, make_scheduler, say_turn
 from ippoko.config import IppokoConfig, load_config
+from ippoko.local_llm import CLASSIFIER_SLOT
 from ippoko.pomodoro import (
+    POMODORO_PROMPT,
     PomodoroAction,
     PomodoroCommand,
     PomodoroPhase,
@@ -285,135 +288,144 @@ def cmd(action: PomodoroAction, **kw: object) -> PomodoroCommand:
 START = PomodoroAction.START
 
 
-@pytest.mark.parametrize(("heard", "expected"), [
-    ("start a pomodoro", cmd(START)),
-    ("Start pomodoro.", cmd(START)),
-    ("Let's do a pomodoro", cmd(START)),
-    ("Pomodoro.", cmd(START)),
-    ("start focus timer", cmd(START)),
-    ("Mika, start a pomodoro please", cmd(START)),
-    ("one more pomodoro", cmd(START)),
-    ("start a 25 minute pomodoro", cmd(START, minutes=25)),
-    ("pomodoro for 20 minutes", cmd(START, minutes=20)),
-    ("focus session for 30 minutes", cmd(START, minutes=30)),
-    ("start a twenty five minute pomodoro", cmd(START, minutes=25)),
-    ("start a twenty-five minute pomodoro", cmd(START, minutes=25)),
-    ("start a pomodoro for half an hour", cmd(START, minutes=30)),
-    ("start a 25 5 pomodoro", cmd(START, work_minutes=25, break_minutes=5)),
-    ("pomodoro 20 work 5 break", cmd(START, work_minutes=20, break_minutes=5)),
-    ("start a pomodoro, work 20, break ten", cmd(START, work_minutes=20, break_minutes=10)),
-    ("start a pomodoro break", cmd(START, phase=BREAK)),
-    ("take a 5 minute break", cmd(START, phase=BREAK, minutes=5)),
-    ("take a ten-minute break", cmd(START, phase=BREAK, minutes=10)),
-    ("set pomodoro to 25 minutes", cmd(PomodoroAction.SET_DEFAULTS, work_minutes=25)),
-    ("set pomodoro work to 20 minutes", cmd(PomodoroAction.SET_DEFAULTS, work_minutes=20)),
-    ("set pomodoro break to 10 minutes", cmd(PomodoroAction.SET_DEFAULTS, break_minutes=10)),
-    ("how much time is left on my pomodoro", cmd(PomodoroAction.STATUS)),
-    ("pomodoro status", cmd(PomodoroAction.STATUS)),
-    ("pause pomodoro", cmd(PomodoroAction.PAUSE)),
-    ("resume the pomodoro", cmd(PomodoroAction.RESUME)),
-    ("unpause pomodoro", cmd(PomodoroAction.RESUME)),
-    ("continue my pomodoro", cmd(PomodoroAction.RESUME)),
-    ("stop the pomodoro", cmd(PomodoroAction.STOP)),
-    ("cancel pomodoro", cmd(PomodoroAction.STOP)),
-    ("end my pomodoro", cmd(PomodoroAction.STOP)),
-    ("reset pomodoro", cmd(PomodoroAction.STOP)),
-    ("skip pomodoro", cmd(PomodoroAction.SKIP)),
+class PomodoroModel:
+    """Stands in for the local 4B model's `chat`: one canned answer, and every request it was sent."""
+
+    def __init__(self, answer: str | None) -> None:
+        self.answer = answer
+        self.requests: list[tuple[list[dict[str, str]], dict[str, object]]] = []
+
+    def chat(self, messages: list[dict[str, str]], **kw: object) -> str | None:
+        self.requests.append((messages, kw))
+        return self.answer
+
+
+def model_says(action: str, **fields: object) -> str:
+    return json.dumps({"action": action, "phase": "work", "minutes": None, "work_minutes": None, "break_minutes": None} | fields)
+
+
+def parsed(answer: str | None, heard: str = "whatever", *, active: bool = False) -> PomodoroCommand | None:
+    return parse_pomodoro_command(heard, assistant_name="Mika", active=active, brain=PomodoroModel(answer))
+
+
+def fields(got: PomodoroCommand | None) -> tuple | None:
+    return None if got is None else (got.action, got.phase, got.minutes, got.work_minutes, got.break_minutes)
+
+
+@pytest.mark.parametrize(("answer", "expected"), [
+    (model_says("start"), cmd(START)),
+    (model_says("start", minutes=25), cmd(START, minutes=25)),
+    (model_says("start", work_minutes=45), cmd(START, minutes=45)),  # a one-off length, the defaults stay
+    (model_says("start", work_minutes=25, break_minutes=5), cmd(START, work_minutes=25, break_minutes=5)),
+    (model_says("start", phase="break"), cmd(START, phase=BREAK)),
+    (model_says("start", phase="break", minutes=5), cmd(START, phase=BREAK, minutes=5)),
+    (model_says("start", phase="break", break_minutes=10), cmd(START, phase=BREAK, minutes=10)),
+    (model_says("start", phase="lunch"), cmd(START)),
+    (model_says("set_defaults", work_minutes=50, break_minutes=10), cmd(PomodoroAction.SET_DEFAULTS, work_minutes=50, break_minutes=10)),
+    (model_says("set_defaults", break_minutes=10), cmd(PomodoroAction.SET_DEFAULTS, break_minutes=10)),
+    (model_says("adjust", minutes=15), cmd(PomodoroAction.ADJUST, minutes=15)),
+    (model_says("adjust", work_minutes=20), cmd(PomodoroAction.ADJUST, minutes=20)),
+    (model_says("pause"), cmd(PomodoroAction.PAUSE)),
+    (model_says("resume"), cmd(PomodoroAction.RESUME)),
+    (model_says("stop"), cmd(PomodoroAction.STOP)),
+    (model_says("skip"), cmd(PomodoroAction.SKIP)),
+    (model_says(" STATUS "), cmd(PomodoroAction.STATUS)),
+    (model_says("start", minutes=90), cmd(START, minutes=60)),  # the timer's longest
+    (model_says("start", minutes="20"), cmd(START, minutes=20)),
+    (model_says("start", minutes=0), cmd(START)),
+    (model_says("start", minutes=True), cmd(START)),
+    (model_says("start", minutes="soon"), cmd(START)),
+    ("```json\n" + model_says("pause") + "\n```", cmd(PomodoroAction.PAUSE)),
 ])
-def test_pomodoro_phrases_parse_without_a_running_timer(heard: str, expected: PomodoroCommand) -> None:
-    got = parse_pomodoro_command(heard, assistant_name="Mika")
-    assert got is not None and (got.action, got.phase, got.minutes, got.work_minutes, got.break_minutes) == (
-        expected.action, expected.phase, expected.minutes, expected.work_minutes, expected.break_minutes)
+def test_the_models_json_becomes_a_command(answer: str, expected: PomodoroCommand) -> None:
+    assert fields(parsed(answer)) == fields(expected)
 
 
-@pytest.mark.parametrize("misheard", ["pomadoro", "pomodora", "pomo", "pomodore", "promodoro", "tomodoro", "focus session"])
-def test_whisper_mishearings_of_pomodoro_still_start_one(misheard: str) -> None:
-    got = parse_pomodoro_command(f"start a {misheard}")
-    assert got is not None and got.action is START and got.phase is WORK
-
-
-@pytest.mark.parametrize(("heard", "action"), [
-    ("pause the timer", PomodoroAction.PAUSE),
-    ("resume the timer", PomodoroAction.RESUME),
-    ("stop the timer", PomodoroAction.STOP),
-    ("skip the break", PomodoroAction.SKIP),
-    ("skip to break", PomodoroAction.SKIP),
-    ("how much time is left", PomodoroAction.STATUS),
-    ("how much time left?", PomodoroAction.STATUS),
-    ("take a break", START),
-    ("set the timer to 10 minutes", PomodoroAction.ADJUST),
+@pytest.mark.parametrize("answer", [
+    model_says("none"),
+    model_says("snooze"),
+    model_says("adjust"),
+    model_says("set_defaults"),
+    model_says("set_defaults", minutes=25),
+    '{"phase": "work"}',
+    '["start"]',
+    "start",
+    '{"action": "start"',
+    "",
+    None,
 ])
-def test_short_phrases_count_only_while_a_pomodoro_is_running(heard: str, action: PomodoroAction) -> None:
-    assert parse_pomodoro_command(heard, active=False) is None
-    got = parse_pomodoro_command(heard, active=True)
-    assert got is not None and got.action is action
+def test_anything_but_a_whole_command_is_none(answer: str | None) -> None:
+    assert parsed(answer) is None
 
 
-@pytest.mark.parametrize("heard", [
-    "I need a break from debugging",
-    "I need a break from this code",
-    "I read about the pomodoro technique yesterday and it seemed great",
-    "pause",
-    "stop",
-    "pause the music",
-    "what's the weather like",
-    "set a timer for my pasta",
-    "remind me to take a break",
-    "pause pomodoro for 5 minutes",
-])
-@pytest.mark.parametrize("active", [False, True])
-def test_casual_talk_is_never_a_pomodoro_command(heard: str, active: bool) -> None:
-    assert parse_pomodoro_command(heard, active=active) is None
+def test_the_model_gets_the_timer_state_and_the_words() -> None:
+    model = PomodoroModel(model_says("status"))
+    got = parse_pomodoro_command("  how much time is left  ", active=True, brain=model)
+    assert got is not None and got.heard == "how much time is left"
+    ((messages, kw),) = model.requests
+    assert messages == [
+        {"role": "system", "content": POMODORO_PROMPT},
+        {"role": "user", "content": "active=true\nUser: how much time is left"},
+    ]
+    assert kw == dict(max_tokens=64, temperature=0.0, json_object=True, cache_key=POMODORO_PROMPT, slot=CLASSIFIER_SLOT)
 
 
-def say(timer: PomodoroTimer, heard: str) -> str:
-    command = parse_pomodoro_command(heard, active=timer.is_active())
+def test_no_model_or_no_words_is_no_command() -> None:
+    model = PomodoroModel(model_says("start"))
+    assert parse_pomodoro_command("start a pomodoro") is None
+    assert parse_pomodoro_command("   ", brain=model) is None
+    assert model.requests == []
+
+
+def say(timer: PomodoroTimer, heard: str, action: str, **answer: object) -> str:
+    """Execute what the model read in `heard` (`action` and the rest of its JSON answer)."""
+    command = parse_pomodoro_command(heard, active=timer.is_active(), brain=PomodoroModel(model_says(action, **answer)))
     assert command is not None, heard
     return execute_pomodoro_command(command, timer)
 
 
 def test_spoken_replies_follow_the_timer(timer: PomodoroTimer, clock: Clock) -> None:
-    assert say(timer, "pause the pomodoro") == "There's no pomodoro running. Say start a pomodoro whenever you're ready."
-    assert say(timer, "start a pomodoro") == "Pomodoro started. 15 minutes of focus, then a 5-minute break."
+    assert say(timer, "pause the pomodoro", "pause") == "There's no pomodoro running. Say start a pomodoro whenever you're ready."
+    assert say(timer, "start a pomodoro", "start") == "Pomodoro started. 15 minutes of focus, then a 5-minute break."
     clock.advance(220)
-    assert say(timer, "how much time is left") == "11 minutes left on your focus sprint."
-    assert say(timer, "pause the timer") == "Paused with 11 minutes and 20 seconds left."
+    assert say(timer, "how much time is left", "status") == "11 minutes left on your focus sprint."
+    assert say(timer, "pause the timer", "pause") == "Paused with 11 minutes and 20 seconds left."
     assert timer.snapshot().status is PAUSED
-    assert say(timer, "pause pomodoro") == "It's already paused, with 11 minutes and 20 seconds left."
-    assert say(timer, "pomodoro status") == "Paused, with 11 minutes left on your focus sprint."
-    assert say(timer, "resume the timer") == "Back to it. 11 minutes and 20 seconds left on your focus sprint."
+    assert say(timer, "pause pomodoro", "pause") == "It's already paused, with 11 minutes and 20 seconds left."
+    assert say(timer, "pomodoro status", "status") == "Paused, with 11 minutes left on your focus sprint."
+    assert say(timer, "resume the timer", "resume") == "Back to it. 11 minutes and 20 seconds left on your focus sprint."
     clock.advance(620)
-    assert say(timer, "how much time left") == "1 minute left on your focus sprint."
-    assert say(timer, "skip to break") == "Skipping ahead to your 5-minute break."
+    assert say(timer, "how much time left", "status") == "1 minute left on your focus sprint."
+    assert say(timer, "skip to break", "skip") == "Skipping ahead to your 5-minute break."
     assert timer.snapshot().phase is BREAK
-    assert say(timer, "skip the break") == "Break skipped. Ready for the next one when you are."
+    assert say(timer, "skip the break", "skip") == "Break skipped. Ready for the next one when you are."
     assert not timer.is_active()
 
 
 def test_spoken_start_with_custom_lengths(timer: PomodoroTimer) -> None:
-    assert say(timer, "start a 25 minute pomodoro") == "Pomodoro started. 25 minutes of focus, then a 5-minute break."
-    assert say(timer, "start a 30 10 pomodoro") == "Pomodoro started. 30 minutes of focus, then a 10-minute break."
-    assert say(timer, "take a 7 minute break") == "Break started. 7 minutes to recharge."
+    assert say(timer, "start a 25 minute pomodoro", "start", minutes=25) == "Pomodoro started. 25 minutes of focus, then a 5-minute break."
+    assert say(timer, "start a 30 10 pomodoro", "start", work_minutes=30, break_minutes=10) == "Pomodoro started. 30 minutes of focus, then a 10-minute break."
+    assert say(timer, "take a 7 minute break", "start", phase="break", minutes=7) == "Break started. 7 minutes to recharge."
     assert state(timer.snapshot()) == (BREAK, RUNNING, 420, 420)
 
 
 def test_spoken_settings_and_idle_status(timer: PomodoroTimer, clock: Clock, cfg: IppokoConfig) -> None:
-    assert say(timer, "set pomodoro work to 25 minutes") == "Done. Pomodoros are now 25 minutes of focus, then a 5-minute break."
-    assert say(timer, "set pomodoro break to ten minutes") == "Done. Pomodoros are now 25 minutes of focus, then a 10-minute break."
+    assert say(timer, "set pomodoro work to 25 minutes", "set_defaults", work_minutes=25) == "Done. Pomodoros are now 25 minutes of focus, then a 5-minute break."
+    assert say(timer, "set pomodoro break to ten minutes", "set_defaults", break_minutes=10) == "Done. Pomodoros are now 25 minutes of focus, then a 10-minute break."
     assert load_config(cfg.config_file).pomodoro.break_minutes == 10
     timer.start()
     clock.advance(1500)
     timer.tick()
     timer.stop()
-    assert say(timer, "pomodoro status") == (
+    assert say(timer, "pomodoro status", "status") == (
         "No pomodoro running. The next one is 25 minutes of focus, then a 10-minute break. You've done 1 pomodoro today.")
 
 
 def test_spoken_adjust_and_stop(timer: PomodoroTimer) -> None:
     timer.start()
-    assert say(timer, "set the timer to 10 minutes") == "Done. 10 minutes on your focus sprint, starting now."
+    assert say(timer, "set the timer to 10 minutes", "adjust", minutes=10) == "Done. 10 minutes on your focus sprint, starting now."
     assert timer.snapshot().total_sec == 600
-    assert say(timer, "stop the timer") == "Pomodoro stopped."
+    assert say(timer, "stop the timer", "stop") == "Pomodoro stopped."
     assert not timer.is_active()
 
 
@@ -437,14 +449,17 @@ def _hub_calls(d) -> list:  # noqa: ANN001
 def test_voice_pomodoro_commands_are_answered_locally(pomodoro_daemon) -> None:
     d = pomodoro_daemon.d
     d._hub_turn = MagicMock()
+    d.local_brain.classify_turn_control.return_value = "pomodoro"
+    d.local_brain.chat.return_value = model_says("start")
     say_turn(d, "start a pomodoro")
     assert d.pomodoro.snapshot().status is RUNNING
     d._speak_with_optional_barge_in.assert_called_with(
         "Pomodoro started. 15 minutes of focus, then a 5-minute break.", capture_reply=True)
+    d.local_brain.chat.return_value = model_says("pause")
     say_turn(d, "pause the timer")
     assert d.pomodoro.snapshot().status is PAUSED
+    assert d.local_brain.chat.call_args.args[0][1]["content"] == "active=true\nUser: pause the timer"
     assert not d._hub_turn.called and not _hub_calls(d)
-    assert not d.local_brain.mock_calls, "no model call, not even the local one"
     d._on_changed.assert_called()  # the menu bar heard about it
 
 
@@ -452,6 +467,16 @@ def test_casual_talk_about_breaks_still_goes_to_the_hub(pomodoro_daemon) -> None
     d = pomodoro_daemon.d
     d._hub_turn = MagicMock(return_value=None)
     say_turn(d, "I need a break from debugging, this is driving me nuts")
+    assert d._hub_turn.called and not d.pomodoro.is_active()
+    d.local_brain.chat.assert_not_called()
+
+
+def test_a_pomodoro_verdict_the_parser_rejects_goes_to_the_hub(pomodoro_daemon) -> None:
+    d = pomodoro_daemon.d
+    d._hub_turn = MagicMock(return_value=None)
+    d.local_brain.classify_turn_control.return_value = "pomodoro"
+    d.local_brain.chat.return_value = model_says("none")
+    say_turn(d, "tell me about the pomodoro technique")
     assert d._hub_turn.called and not d.pomodoro.is_active()
 
 

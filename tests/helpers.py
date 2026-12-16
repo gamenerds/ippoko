@@ -17,7 +17,7 @@ import numpy as np
 
 from ippoko.config import IppokoConfig, WakeConfig
 from ippoko.daemon import DaemonState, IppokoDaemon
-from ippoko.local_llm import LocalBrain
+from ippoko.local_llm import TURN_CONTROL_PROMPT, LocalBrain
 from ippoko.mac.link import App, Apps, Box, ClickKind, Control, MacError, MacLinkError, Screen, Text
 from ippoko.native_host import NativeHost
 from ippoko.nudges import NudgeContext
@@ -94,6 +94,7 @@ PROMPTS = {
     "music": MUSIC_FREQUENCY_PROMPT,
     "wake": WAKE_REQUEST_PROMPT,
     "hold": HOLD_PROMISE_PROMPT,
+    "turn": TURN_CONTROL_PROMPT,
 }
 
 
@@ -108,6 +109,8 @@ class FakeBrain:
         question = {prompt: name for name, prompt in PROMPTS.items()}[system]
         self.asked[question] += 1
         return self.answers.get(question, "none")
+
+    classify_turn_control = LocalBrain.classify_turn_control  # the real parse over the canned "turn" answer
 
 
 class FakeLocalModel(LocalBrain):
@@ -157,6 +160,7 @@ def make_daemon(config: IppokoConfig | None = None, **attrs) -> IppokoDaemon:
     d.smart_turn = None
     d.music.current.return_value = MagicMock(playing=False, label="")
     d.local_brain.classify_setting.return_value = "none"
+    d.local_brain.classify_turn_control.return_value = "pass"  # an ordinary turn unless a test says otherwise
     d.registry.get_focus.return_value = None  # no thread has the user's voice
     d.pomodoro = PomodoroTimer(d.config)
     for name, value in attrs.items():

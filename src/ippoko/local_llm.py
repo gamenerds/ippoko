@@ -17,7 +17,6 @@ from ippoko.llama_server import LlamaServerBackend, is_llama_model_cached
 from ippoko.models import UTILITY_MODEL, LocalModelChoice, current_local_model, is_complete_mlx_snapshot
 from ippoko.music import NowPlaying, looks_like_music_noise
 from ippoko.screens import SCREEN_DESCRIBE_PROMPT, SCREEN_READ_PROMPT, parse_screen_reading
-from ippoko.stt import has_resume_listening_evidence
 
 log = logging.getLogger("ippoko.local_llm")
 
@@ -123,31 +122,70 @@ good night -> talk
 I'm going to play a game for a bit -> talk"""
 
 
-RESUME_JUDGE_PROMPT = """A voice assistant is in "standby": its mic stays closed until its name is said, because the user asked it to go quiet. Standby lasts across scheduled check-ins, wake-word turns, and the short follow-up windows after it speaks. The user just said something. Decide whether the user is explicitly telling it to leave standby and keep listening without its name.
+TURN_CONTROL_PROMPT = """You sort what a user just said to a voice assistant into ONE word. The text is speech recognition and may be garbled.
+The first line gives the assistant's state:
+mode            always_on (it listens to everything) or wake_word ("standby": it hears only turns that start with its name)
+in_session      true when a conversation with the assistant is open
+push_to_talk    true when the user held a key to talk, so the words are surely for the assistant
+pomodoro_active true when a Pomodoro or break timer is running
 
 Reply with exactly one word:
-resume  the user directly tells the assistant to leave standby: go back to conversation, keep listening, listen again, hear me again, stay on, or be always-on / always-listening (even if they also ask a question)
-stay    anything else, including: talking about standby or how it behaves, complaints, questions, tasks or requests, answering a check-in, status updates ("I'm up", "I'm working"), thanks, goodbye, talking to someone else, background chatter, unclear or garbled text
-
-When unsure, reply stay.
+standby          the user tells the assistant to go quiet, enter standby, or stop responding
+not_you          the user says they were not talking to the assistant (talking to someone else, on a call, "that wasn't for you")
+resume           only when mode=wake_word: the user only tells the assistant to leave standby and keep listening again, with no other request
+resume_and_talk  only when mode=wake_word: the user tells the assistant to leave standby AND asks a question or gives a request
+goodbye          only when in_session=true: the user wraps up the conversation (thanks, bye, all good, talk later)
+cancel           the user takes back what they just started saying (never mind, forget it, cancel that). NOT stopping music, a timer or a video
+ignore           only when in_session=false and push_to_talk=false: a stray filler word not meant for the assistant (um, uh, hmm, yeah)
+pomodoro         start, pause, resume, stop, skip, check, adjust or configure a Pomodoro, focus timer or break timer
+setting          change an assistant setting: AI model, voice, speech speed, listening mode, personality, name, barge-in, backchannels, wake-up alarm time, music comments, check-ins, mute or unmute, stop listening
+pass             everything else: Mac orders ("open Chrome", "click reply", "pause Spotify", "turn the volume up"), questions, chat, notes, reminders, coding work, check-in answers
 
 Examples:
-go back to conversation mode -> resume
-okay you can keep listening now -> resume
-I'm off the call, you can listen again -> resume
-I'm off the call so you can hear me again, what's next? -> resume
-stop the standby thing -> resume
-go back to always listening -> resume
-the résumé, opening it now -> stay
-yeah I'm working on it -> stay
-I'm up -> stay
-and we have to start with the question -> stay
-tell me a new joke that's really good -> stay
-even though you're in standby, after you answer me you don't just go directly off -> stay
-why do you keep going into standby -> stay
-not now -> stay
-what time is it -> stay
-thanks Dopa -> stay"""
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: go quiet for a bit -> standby
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: sorry, I wasn't talking to you -> not_you
+mode=always_on, in_session=false, push_to_talk=false, pomodoro_active=false
+User: hold on, I'm on a call -> not_you
+mode=wake_word, in_session=true, push_to_talk=false, pomodoro_active=false
+User: okay you can keep listening now -> resume
+mode=wake_word, in_session=true, push_to_talk=false, pomodoro_active=false
+User: go back to conversation mode and tell me a joke -> resume_and_talk
+mode=wake_word, in_session=true, push_to_talk=false, pomodoro_active=false
+User: why do you keep going into standby -> pass
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: thanks, that's all for now -> goodbye
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: thanks, can you also build a landing page -> pass
+mode=always_on, in_session=false, push_to_talk=false, pomodoro_active=false
+User: never mind -> cancel
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: stop the music -> pass
+mode=always_on, in_session=false, push_to_talk=false, pomodoro_active=false
+User: hmm -> ignore
+mode=always_on, in_session=false, push_to_talk=false, pomodoro_active=false
+User: yeah, let's build that app -> pass
+mode=always_on, in_session=false, push_to_talk=false, pomodoro_active=false
+User: start a 25 minute pomodoro -> pomodoro
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=true
+User: how much time is left -> pomodoro
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: switch to the Gemini model -> setting
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: talk a little faster -> setting
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: wake me up at 7 tomorrow -> setting
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: open Chrome and click reply -> pass
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: remind me to call mom at five -> pass
+mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
+User: yeah I'm working on it -> pass"""
+
+TURN_CONTROLS = frozenset(
+    {"standby", "not_you", "resume", "resume_and_talk", "goodbye", "cancel", "ignore", "pomodoro", "setting", "pass"}
+)
 
 BUILD_INTENT_PROMPT = """You decide whether a voice assistant should start a coding job. Read what the user just said (speech recognition, may be garbled) and the assistant's previous line.
 
@@ -448,11 +486,13 @@ class LocalBrain:
 
     def _warm_classifiers_unlocked(self) -> None:
         from ippoko.nudges import NUDGE_REPLY_PROMPT
+        from ippoko.pomodoro import POMODORO_PROMPT
         from ippoko.voice_settings import MODEL_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT
         from ippoko.wake_schedule import WAKE_REQUEST_PROMPT
 
         for system_prompt in (
-            MODEL_REQUEST_PROMPT, WAKE_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT, BUILD_INTENT_PROMPT, CONTEXT_NEED_PROMPT, NUDGE_REPLY_PROMPT,
+            TURN_CONTROL_PROMPT, POMODORO_PROMPT, MODEL_REQUEST_PROMPT, WAKE_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT,
+            BUILD_INTENT_PROMPT, CONTEXT_NEED_PROMPT, NUDGE_REPLY_PROMPT,
         ):
             self._generate_unlocked(system_prompt, "hi", max_tokens=1, cache_prefix=True)
 
@@ -845,10 +885,24 @@ class LocalBrain:
     def judge_standby_request(self, text: str) -> bool | None:
         return self._judge(STANDBY_JUDGE_PROMPT, text, "quiet", "talk")
 
-    def judge_resume_request(self, text: str) -> bool | None:
-        if not has_resume_listening_evidence(text):
-            return False
-        return self._judge(RESUME_JUDGE_PROMPT, text, "resume", "stay")
+    def classify_turn_control(self, text: str, *, mode: str, in_session: bool, push_to_talk: bool, pomodoro_active: bool) -> str:
+        """What the user's turn asks of the assistant itself: one of TURN_CONTROLS, "pass" for an ordinary turn."""
+        if not text.strip():
+            return "pass"
+        state = (
+            f"mode={mode}, in_session={str(in_session).lower()}, push_to_talk={str(push_to_talk).lower()}, "
+            f"pomodoro_active={str(pomodoro_active).lower()}"
+        )
+        raw = self.classify_setting(TURN_CONTROL_PROMPT, f"{state}\nUser: {text.strip()}", max_tokens=6)
+        words = raw.split()
+        token = re.sub(r"[^a-z_]", "", words[0].lower()) if words else ""
+        allowed = {
+            "resume": mode == "wake_word",
+            "resume_and_talk": mode == "wake_word",
+            "goodbye": in_session,
+            "ignore": not in_session and not push_to_talk,
+        }
+        return token if token in TURN_CONTROLS and allowed.get(token, True) else "pass"
 
     def judge_memory_pair(self, older: str, newer: str) -> str:
         from ippoko.memory_tidy import MEMORY_PAIR_PROMPT

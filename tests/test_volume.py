@@ -251,6 +251,7 @@ def test_applying_volume_is_brief_and_honest(daemon_env, speaker) -> None:
 
 def test_spoken_volume_command_runs_on_device_without_the_hub(daemon_env, speaker) -> None:
     d = daemon_env.d
+    d.local_brain.classify_turn_control.return_value = "setting"
     say_turn(d, "Also, can you increase your volume just a little bit?")
     assert speaker.volume == 35
     assert d._speak_with_optional_barge_in.call_count == 1

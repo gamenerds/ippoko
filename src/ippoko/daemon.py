@@ -60,13 +60,7 @@ from ippoko.smart_turn import SMART_TURN_TAIL_FRAMES, SmartTurnDetector, has_tra
 from ippoko.stt import (
     WhisperEngine,
     contains_wake_word,
-    has_resume_listening_evidence,
-    is_cancel_phrase,
-    is_goodbye_phrase,
-    is_stray_filler,
-    resume_listening_request,
     split_at_stop_phrase,
-    standby_request_kind,
     strip_leading_wake_word,
 )
 from ippoko.t3_client import ListenControl, T3CodeClient
@@ -1332,13 +1326,8 @@ class IppokoDaemon:
                 return None
             name = self.assistant_name
             cleaned = strip_leading_wake_word(split_at_stop_phrase(user_text, self.config.stt.stop_phrase)[1], name)
-            if not cleaned or is_cancel_phrase(cleaned, name):
-                log.info("Cancelled utterance (%r)", user_text)
-                self.t3.drop_mac_question()
-                if triggered_by_wake:
-                    self._play(self.config.audio.cancel_sound)
-                self._reset_mic()
-                self._set_idle_state()
+            if not cleaned:
+                self._cancel_utterance(user_text, triggered_by_wake=triggered_by_wake)
                 return None
             self._wake_alarm_session = False
             with contextlib.suppress(Exception):
@@ -1346,7 +1335,7 @@ class IppokoDaemon:
             try:
                 with cancellable(self._turn_cancel):
                     check_cancelled()
-                    return self._respond(cleaned, reason, push_to_talk=push_to_talk)
+                    return self._respond(cleaned, reason, push_to_talk=push_to_talk, triggered_by_wake=triggered_by_wake)
             except TurnCancelled:
                 log.info("Thinking cancelled from the orb (%r).", cleaned)
                 self.t3.drop_mac_question()
@@ -1389,49 +1378,71 @@ class IppokoDaemon:
         log.info("User said (%s): %s", reason, cleaned)
         _safe_call(self._on_transcript, cleaned)
 
-    def _respond(self, cleaned: str, reason: str, *, push_to_talk: bool) -> np.ndarray | None:
+    def _cancel_utterance(self, heard: str, *, triggered_by_wake: bool) -> None:
+        log.info("Cancelled utterance (%r)", heard)
+        self.t3.drop_mac_question()
+        if triggered_by_wake:
+            self._play(self.config.audio.cancel_sound)
+        self._reset_mic()
+        self._set_idle_state()
+
+    def _classify_turn_control(self, cleaned: str, *, push_to_talk: bool) -> str:
+        try:
+            return self.local_brain.classify_turn_control(
+                cleaned, mode=self.config.conversation.mode, in_session=self._in_session, push_to_talk=push_to_talk,
+                pomodoro_active=self.pomodoro.is_active(),
+            )
+        except Exception as exc:
+            log.debug("Local turn-control classifier failed: %s", exc)
+            return "pass"
+
+    def _respond(self, cleaned: str, reason: str, *, push_to_talk: bool, triggered_by_wake: bool = False) -> np.ndarray | None:
         name = self.assistant_name
         scheduler = getattr(self, "scheduler", None)
-        standby_kind = standby_request_kind(cleaned, name)
-        if standby_kind:
-            log.info("User asked for standby (%s): %r", standby_kind, cleaned)
+        intent = self._classify_turn_control(cleaned, push_to_talk=push_to_talk)
+        if intent == "cancel":
+            self._cancel_utterance(cleaned, triggered_by_wake=triggered_by_wake)
+            return None
+        if intent in ("standby", "not_you"):
+            log.info("User asked for standby (%s): %r", intent, cleaned)
             _safe_call(self._on_transcript, cleaned)
             if scheduler is not None:
                 scheduler.handle_user_reply(cleaned, goodbye=True)
-            opener = "Oops, sorry! Going quiet." if standby_kind == "not_you" else "Okay, going quiet."
+            opener = "Oops, sorry! Going quiet." if intent == "not_you" else "Okay, going quiet."
             self._local_reply(f"{opener} Say {name} when you need me.", capture_reply=False)
             self._go_quiet(f"asked: {cleaned!r}", quiet_checkins=True)
             return None
-        if self._in_session and is_goodbye_phrase(cleaned, name):
+        if intent == "goodbye":
             log.info("User wrapped up session (%r)", cleaned)
             if scheduler is not None:
                 scheduler.handle_user_reply(cleaned, goodbye=True)
             self._speak_with_optional_barge_in("Got it, holler whenever you need me.", capture_reply=False)
             self._close_session()
             return None
-        if self.config.conversation.mode == "wake_word":
-            if resume_listening_request(cleaned, name):
-                return self._resume_listening(cleaned)
-            if self._judged_resume_request(cleaned):
-                self.set_mode("always_on", source=f"asked to go back to conversation: {cleaned!r}")
-        if not push_to_talk and not self._in_session and is_stray_filler(cleaned, name):
+        if intent == "resume":
+            return self._resume_listening(cleaned)
+        if intent == "resume_and_talk":
+            self.set_mode("always_on", source=f"asked to go back to conversation: {cleaned!r}")
+        if intent == "ignore":
             log.debug("Ignored stray filler (%r)", cleaned)
             self._set_idle_state()
             return None
         if self._state in (DaemonState.RECORDING, DaemonState.TRANSCRIBING):
             self._set_state(DaemonState.THINKING, "Thinking...")
-        pomodoro = parse_pomodoro_command(cleaned, assistant_name=name, active=self.pomodoro.is_active())
-        if pomodoro is not None:
-            self._heard(cleaned, reason)
-            log.info("Pomodoro command (%s): %r", pomodoro.action.value, cleaned)
-            barge = self._local_reply(execute_pomodoro_command(pomodoro, self.pomodoro))
-            self._reply_window()
-            return barge
-        commands = parse_settings(cleaned, self.config, self.local_brain)
-        check_cancelled()
-        if commands:
-            self._heard(cleaned, reason)
-            return self._handle_settings_commands(commands)
+        if intent == "pomodoro":
+            pomodoro = parse_pomodoro_command(cleaned, assistant_name=name, active=self.pomodoro.is_active(), brain=self.local_brain)
+            if pomodoro is not None:
+                self._heard(cleaned, reason)
+                log.info("Pomodoro command (%s): %r", pomodoro.action.value, cleaned)
+                barge = self._local_reply(execute_pomodoro_command(pomodoro, self.pomodoro))
+                self._reply_window()
+                return barge
+        if intent == "setting":
+            commands = parse_settings(cleaned, self.config, self.local_brain)
+            check_cancelled()
+            if commands:
+                self._heard(cleaned, reason)
+                return self._handle_settings_commands(commands)
         nudge = scheduler.handle_user_reply(cleaned) if scheduler is not None else None
         if nudge is not None:
             r = nudge.reply
@@ -1601,9 +1612,6 @@ class IppokoDaemon:
         if self._muted or not self._listening_enabled:
             return None
         return barge
-
-    def _judged_resume_request(self, heard: str) -> bool:
-        return has_resume_listening_evidence(heard) and self._ask_local("judge_resume_request", heard) is True
 
     def _resume_listening(self, heard: str) -> np.ndarray | None:
         _safe_call(self._on_transcript, heard)

@@ -33,9 +33,6 @@ from ippoko.router import ProjectMatch, route_utterance
 from ippoko.stt import (
     WhisperEngine,
     contains_wake_word,
-    is_cancel_phrase,
-    is_goodbye_phrase,
-    is_stray_filler,
     split_at_stop_phrase,
     strip_leading_wake_word,
 )
@@ -85,10 +82,6 @@ def test_stt_text_helpers_and_renaming() -> None:
     assert strip_leading_wake_word("Hey Mika, plan my afternoon", assistant_name="Mika") == "plan my afternoon"
     assert split_at_stop_phrase("Remind me to call mom at 3pm, over and out.") == (True, "Remind me to call mom at 3pm")
     assert split_at_stop_phrase("what's on my schedule over now?") == (True, "what's on my schedule")
-    assert is_cancel_phrase("Hey Mika, never mind.", assistant_name="Mika")
-    assert is_goodbye_phrase("Thanks Mika!", assistant_name="Mika") and is_goodbye_phrase("That's all for now")
-    assert not is_goodbye_phrase("Thanks, can you also build a landing page?")
-    assert is_stray_filler("Yeah.") and not is_stray_filler("Yeah, let's build that app")
 
 
 def test_tts_presets_blending_and_backchannels(tmp_path: Path) -> None:
@@ -717,7 +710,7 @@ def test_voice_settings_apply_live_and_never_reach_cloud(tmp_path: Path, monkeyp
     cfg.t3.provider, cfg.t3.model = "claudeAgent", "claude-sonnet-5-5"
     cfg.conversation.mode, cfg.tts.voice_preset, cfg.assistant.name = "wake_word", "anime_warm", "Mika"
     monkeypatch.setattr(daemon_mod, "play_sound", MagicMock())
-    d = make_daemon(cfg, local_brain=FakeBrain(), _on_changed=MagicMock(), _speak_with_optional_barge_in=MagicMock(return_value=None))
+    d = make_daemon(cfg, local_brain=FakeBrain(turn="setting"), _on_changed=MagicMock(), _speak_with_optional_barge_in=MagicMock(return_value=None))
     on_setting_change(cfg, d._on_setting_changed)  # as IppokoDaemon.__init__ does
 
     def say(text: str) -> str:
@@ -750,12 +743,12 @@ def test_voice_settings_apply_live_and_never_reach_cloud(tmp_path: Path, monkeyp
     assert "don't have a model called llama" in say("switch model to llama")
 
     # The exact transcript that used to leak to the cloud: past tense + "quad" for Claude
-    d.local_brain = FakeBrain(model="model=fable")
+    d.local_brain = FakeBrain(turn="setting", model="model=fable")
     assert "Claude Fable 5.2" in say("changed the model to quad fable.")
     assert saved().t3.model == "claude-fable-5-2"
-    d.local_brain = FakeBrain(model="model=unknown: mistral")
+    d.local_brain = FakeBrain(turn="setting", model="model=unknown: mistral")
     assert "don't have a model called mistral" in say("let's go with mistral for the brain")
-    d.local_brain = FakeBrain()
+    d.local_brain = FakeBrain(turn="setting")
 
     say("stop listening")
     assert not d.listening_enabled and d.state == DaemonState.LISTENING_OFF

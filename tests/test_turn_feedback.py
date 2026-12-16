@@ -125,6 +125,7 @@ def test_orb_shows_thinking_while_settings_are_parsed(daemon_env, monkeypatch: p
     d = daemon_env.d
     seen: list[DaemonState] = []
     monkeypatch.setattr(daemon_mod, "parse_settings", lambda *_a: seen.append(d._state) or [])
+    d.local_brain.classify_turn_control.return_value = "setting"
     d.t3.execute_route.return_value = T3Reply("", "Sure.", "completed")
     d._listen_with_semantic_gate = lambda **_kw: d._set_state(DaemonState.TRANSCRIBING) or ("How is my schedule looking?", "user_sent")
     d._run_conversational_turn(prefix_audio=NO_AUDIO, play_ack=False, triggered_by_wake=False)
@@ -150,6 +151,7 @@ def test_a_thinking_reply_plays_the_thinking_sound_instead_of_the_done_tick(daem
 
 def test_settings_keep_the_done_tick_and_questions_go_to_the_hub(daemon_env) -> None:  # noqa: ANN001
     d = daemon_env.d
+    d.local_brain.classify_turn_control.side_effect = ["setting", "pass"]
     say_turn(d, "turn off backchannels")
     assert _sounds() == ["tick"]
 
@@ -187,3 +189,62 @@ def test_long_thinks_pulse_a_few_times_and_stop_with_the_reply(daemon_env) -> No
         d._state = DaemonState.SPEAKING
         time.sleep(0.15)
     assert _sounds() == ["thinking"]
+
+
+# --- The local model's turn-control verdict decides what a turn is ---
+
+
+def test_the_turn_classifier_hears_the_words_and_the_state(daemon_env) -> None:  # noqa: ANN001
+    d, cfg, *_ = daemon_env
+    d.set_mode("wake_word", source="test")
+    d.pomodoro.start()
+    say_turn(d, "Mika, what's next?", wake=True)
+    d.local_brain.classify_turn_control.assert_called_once_with(
+        "what's next?", mode="wake_word", in_session=False, push_to_talk=False, pomodoro_active=True
+    )
+
+
+@pytest.mark.parametrize("wake", [False, True])
+def test_a_cancel_verdict_drops_the_turn(daemon_env, wake: bool) -> None:  # noqa: ANN001
+    d = daemon_env.d
+    d.local_brain.classify_turn_control.return_value = "cancel"
+    d.t3.drop_mac_question = MagicMock()
+    daemon_mod.play_sound.reset_mock()
+    assert say_turn(d, "never mind", wake=wake) is None
+    d.t3.drop_mac_question.assert_called_once()
+    d.t3.execute_route.assert_not_called()
+    assert ("dismiss" in _sounds()) is wake and d.state is DaemonState.IDLE
+
+
+def test_an_ignore_verdict_answers_nothing(daemon_env) -> None:  # noqa: ANN001
+    d = daemon_env.d
+    d._on_transcript = MagicMock()
+    d.local_brain.classify_turn_control.return_value = "ignore"
+    assert say_turn(d, "hmm") is None
+    d.t3.execute_route.assert_not_called()
+    d._on_transcript.assert_not_called()
+    assert d.state is DaemonState.IDLE
+
+
+@pytest.mark.parametrize("verdict", ["pass", "boom"])
+def test_an_ordinary_turn_goes_to_the_hub_without_parsing_commands(daemon_env, monkeypatch, verdict: str) -> None:  # noqa: ANN001
+    d = daemon_env.d
+    parse_pomodoro, parse_settings = MagicMock(), MagicMock()
+    monkeypatch.setattr(daemon_mod, "parse_pomodoro_command", parse_pomodoro)
+    monkeypatch.setattr(daemon_mod, "parse_settings", parse_settings)
+    if verdict == "boom":
+        d.local_brain.classify_turn_control.side_effect = RuntimeError("model crashed")
+    d.t3.execute_route.return_value = T3Reply("", "It's noon.", "completed")
+    say_turn(d, "set a timer for my pasta and turn the volume up")
+    parse_pomodoro.assert_not_called()
+    parse_settings.assert_not_called()
+    d.t3.execute_route.assert_called_once()
+
+
+def test_a_setting_verdict_with_no_setting_goes_to_the_hub(daemon_env, monkeypatch) -> None:  # noqa: ANN001
+    d = daemon_env.d
+    monkeypatch.setattr(daemon_mod, "parse_settings", lambda *_a: [])
+    d.local_brain.classify_turn_control.return_value = "setting"
+    d.t3.execute_route.return_value = T3Reply("", "Sure.", "completed")
+    say_turn(d, "what voices do you have?")
+    d.t3.execute_route.assert_called_once()
