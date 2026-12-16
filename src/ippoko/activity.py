@@ -171,28 +171,6 @@ def timeline_for_local_hub(config: IppokoConfig, now: datetime) -> str:
     return summarize(read_samples(config, now.date()), now, config.activity.interval_minutes)
 
 
-_DAY_PART = r"(?:day|time|morning|afternoon|evening|hours?|week)"
-_TODAY = r"(?:today|all day|so far|this (?:morning|afternoon|evening)|(?:with|of) (?:my|the) (?:whole )?" + _DAY_PART + r")"
-_DO = r"(?:do|done|did|doing|get done|gotten done|accomplish(?:ed)?|work(?:ed|ing)? on|been up to|up to|spen[dt] \w+ time on)"
-_ABOUT_DAY_RE = re.compile(
-    r"\b(?:"
-    rf"what (?:(?:did|have|was) i|i(?:'ve| did| have| was)?)(?: \w+)? {_DO}\b[^.?!]*\b{_TODAY}|"
-    rf"where (?:did|has|have) (?:all )?(?:my|the)(?: \w+)? {_DAY_PART} (?:go|gone)|"
-    r"how (?:long|much time) (?:(?:have|did|was) i|i(?:'ve| have| was)?)(?: (?:been|spen[dt]|waste[d]?))*"
-    r" (?:on|doing|work(?:ing)?|coding|watching|scrolling|browsing|playing|away|sitting|at (?:this|it|my))\b|"
-    r"(?:did|have) i(?: \w+)? (?:get|got|gotten) (?:anything|something|much|enough|any \w+)(?: \w+)? done|"
-    rf"(?:did|have) i(?: \w+)? (?:do|done|accomplish(?:ed)?) (?:any work|anything|much|enough)(?: \w+)? {_TODAY}|"
-    rf"how (?:did|have) i (?:spen[dt]|used?) (?:my|the)(?: \w+)? {_DAY_PART}|"
-    rf"(?:was i|have i been) productive|how productive (?:was i|have i been)|(?:recap|sum up|summari[sz]e) my (?:whole )?{_DAY_PART}"
-    r")\b",
-    re.IGNORECASE,
-)
-
-
-def asks_about_day(text: str) -> bool:
-    return _ABOUT_DAY_RE.search(text.replace("’", "'")) is not None
-
-
 class ActivityTracker:
     def __init__(self, config: IppokoConfig, brain: Any | None, on_prompt: Callable[[], None]) -> None:
         self.config, self._brain, self._on_prompt = config, brain, on_prompt

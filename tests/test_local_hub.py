@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import ippoko.daemon as daemon_mod
-from helpers import NO_AUDIO, say_turn, wait_for
+from helpers import NO_AUDIO, FakeLocalModel, say_turn, wait_for
 from ippoko.config import IppokoConfig, load_config
 from ippoko.local_hub import LocalVoiceHub, apply_file_updates, build_local_hub_system_prompt, speakable
 from ippoko.local_llm import HUB_SLOT, LocalBrain
@@ -168,7 +168,7 @@ def test_t3_client_uses_local_hub_by_default_and_preserves_t3_build_escalation(t
     monkeypatch.setattr(client, "_run_t3_cli", fake_t3_cli)
 
     # 1. Normal Voice Hub chat: 0 T3 CLI calls, recorded as local usage
-    decision = route_utterance("How are you doing?", cfg, mem, reg, now=NOW)
+    decision = route_utterance("How are you doing?", cfg, reg, now=NOW)
     r1 = client.execute_route(decision)
     assert r1.reply == "Hey! Ready to roll." and r1.thought_level == "local"
     assert t3_cli_calls == []
@@ -205,7 +205,7 @@ def test_cloud_hub_code_still_works_when_explicitly_enabled(tmp_path: Path, monk
         return T3Reply(thread_id="thread:cloud-hub", reply="Hello from cloud!", status="completed")
 
     monkeypatch.setattr(client, "_run_t3_cli", fake_t3_cli)
-    decision = route_utterance("Hey there", cfg, mem, reg, now=NOW)
+    decision = route_utterance("Hey there", cfg, reg, now=NOW)
     reply = client.execute_route(decision)
     assert reply.reply == "Hello from cloud!" and reply.thread_id == "thread:cloud-hub"
     assert len(called) == 1 and brain.calls == []
@@ -507,7 +507,7 @@ def test_broken_json_is_never_spoken(tmp_path: Path, raw: str, said: str) -> Non
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     brain = MagicMock()
     brain.chat.side_effect = lambda _messages, **kw: raw if kw.get("slot") == HUB_SLOT else "still not json"
-    brain.plan_actions.return_value = "{}"
+    brain.plan_actions.return_value, brain.classify_context_need.return_value = "{}", (False, False)
     hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
     assert hub.send("hello").reply == said
 
@@ -517,27 +517,16 @@ def test_speakable_keeps_ordinary_text() -> None:
         assert speakable(text) == text
 
 
-ASKS_ABOUT_SCREEN = [
-    "Check my screen and tell me what you think about it.",
-    "Can you look at my screen?",
-    "take a look at my main monitor",
-    "What's on my screen right now?",
-    "Can you see my screen?",
-    "have a quick look at the display",
-]
-NOT_ABOUT_SCREEN = [
-    "I need a new monitor stand",
-    "my screen time is way too high",
-    "check my calendar",
-    "what do you think about pizza tonight?",
-]
+@pytest.mark.parametrize(
+    ("answer", "needs"),
+    [("screen", (True, False)), ("day", (False, True)), ("both", (True, True)), ("none", (False, False)), ("garbled", (False, False))],
+)
+def test_the_model_says_whether_a_turn_needs_the_screen_or_the_day(answer: str, needs: tuple[bool, bool]) -> None:
+    from ippoko.local_llm import CONTEXT_NEED_PROMPT
 
-
-def test_asks_about_screen_matches_requests_to_look_and_nothing_else() -> None:
-    from ippoko.screens import asks_about_screen
-
-    assert [t for t in ASKS_ABOUT_SCREEN if not asks_about_screen(t)] == []
-    assert [t for t in NOT_ABOUT_SCREEN if asks_about_screen(t)] == []
+    brain = FakeLocalModel(answer)
+    assert brain.classify_context_need("Can you look at my screen?") == needs
+    assert brain.prompts == [(CONTEXT_NEED_PROMPT, "Can you look at my screen?")]
 
 
 def _last_prompt(brain: FakeChatBrain) -> str:
@@ -551,6 +540,7 @@ def test_asking_to_check_the_screen_takes_screenshots_and_gives_the_reply_what_t
     from ippoko.screens import Screenshot
 
     hub, brain = _hub(tmp_path)
+    brain.classify_context_need = lambda text: (True, False)
     brain.describe_screen = lambda path: {"1.jpg": "A Figma mockup of a pricing page titled 'Go Pro'"}.get(path.name, "")
     monkeypatch.setattr(
         local_hub, "capture_screens",
@@ -566,6 +556,7 @@ def test_asking_to_check_the_screen_without_a_screenshot_says_it_cannot_see(
     from ippoko import local_hub
 
     hub, brain = _hub(tmp_path)
+    brain.classify_context_need = lambda text: (True, False)
     brain.describe_screen = lambda path: "anything"
     monkeypatch.setattr(local_hub, "capture_screens", lambda out_dir, now, **_: [])
     hub.send("look at my screen", now=NOW)
@@ -575,7 +566,8 @@ def test_asking_to_check_the_screen_without_a_screenshot_says_it_cannot_see(
 def test_ordinary_turns_take_no_screenshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from ippoko import local_hub
 
-    hub, _ = _hub(tmp_path)
+    hub, brain = _hub(tmp_path)
+    brain.classify_context_need = lambda text: (False, False)
     monkeypatch.setattr(local_hub, "capture_screens", lambda *a, **k: pytest.fail("took a screenshot"))
     hub.send("what should I cook tonight?", now=NOW)
 

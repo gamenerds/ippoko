@@ -163,9 +163,9 @@ def test_smart_three_tier_routing_and_context_switching(tmp_path: Path) -> None:
     now = datetime(2026, 11, 29, 10, 15)
 
     def route(said: str, brain=None):
-        return route_utterance(said, cfg, mem, reg, now=now, local_brain=brain)
+        return route_utterance(said, cfg, reg, now=now, local_brain=brain)
 
-    assert route("What time is it?").tier == "local"
+    assert route("What time is it?").action == "hub_chat", "the hub's model answers, not a phrase match"
     # Being awake is judged by the hub from context, never matched locally on words like "good morning"
     for said in ("Okay I'm up", "Good morning Mika", "I'm not sick. I just said good morning."):
         assert route(said).tier == "low"
@@ -188,8 +188,8 @@ def test_smart_three_tier_routing_and_context_switching(tmp_path: Path) -> None:
     assert route("Switch to web app").action == "hub_chat"
     assert reg.get_focus(now=now) is None, "only the model moves focus, never a phrase"
     reg.set_focus("thread:web-123", now=now)
-    assert route("Back to Mika").tier == "local"
-    assert reg.get_focus(now=now) is None
+    assert route("Back to Mika").target_thread.thread_id == "thread:web-123", "a focused thread hears everything"
+    assert reg.get_focus(now=now).thread_id == "thread:web-123"
 
 
 @pytest.mark.integration

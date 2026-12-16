@@ -267,7 +267,7 @@ def _cmd_gate(config: IppokoConfig, args: argparse.Namespace) -> int | None:
 
 def _cmd_ask(config: IppokoConfig, args: argparse.Namespace) -> int | None:
     brain = LocalBrain(config)
-    memory, registry, t3 = _t3(config, local_brain=brain)
+    _, registry, t3 = _t3(config, local_brain=brain)
     prompt = " ".join(args.message).strip()
     if not prompt:
         console.print("[red]Provide a message to send.[/red]")
@@ -278,7 +278,7 @@ def _cmd_ask(config: IppokoConfig, args: argparse.Namespace) -> int | None:
         console.print("[dim]The running Ippoko picks this up after a restart; saying it out loud applies live.[/dim]")
         _speak(config, reply_text, args.silent)
         return
-    decision = route_utterance(prompt, config, memory, registry, force_tier=None if args.tier == "auto" else args.tier,
+    decision = route_utterance(prompt, config, registry, force_tier=None if args.tier == "auto" else args.tier,
                                force_project=args.project, local_brain=brain)
     decision.async_run = decision.async_run and not args.wait
     console.print(f"[dim]Route: [{decision.tier.upper()}] {decision.action} ({decision.reason})[/dim]")
@@ -299,12 +299,12 @@ def _cmd_route(config: IppokoConfig, args: argparse.Namespace) -> int | None:
         changes = [("Setting", f"{c.setting} = {c.value or f'(unknown: {c.heard})'} (via {c.source})") for c in commands]
         _panel(_kv(("Input", text), *changes), "Local Settings Change Dry-Run (0 tokens)", "cyan")
         return
-    d = route_utterance(text, config, MemoryStore(config), ThreadRegistry(config), local_brain=brain, dry_run=True)
+    d = route_utterance(text, config, ThreadRegistry(config), local_brain=brain, dry_run=True)
     rows = [
         ("Input", text), ("Tier", f"{d.tier.upper()} (thought_level={d.thought_level})"), ("Action", f"{d.action} (async={d.async_run})"),
         ("Reason", d.reason), ("Project", f"{d.project.name} ({d.project.path})" if d.project else "(none)"),
         ("Target Thread", f"{d.target_thread.title} [{d.target_thread.thread_id}]" if d.target_thread else "(new / hub)"),
-        ("Cleaned Message", d.cleaned_message), *([("Local Reply", d.local_reply)] if d.local_reply else []),
+        ("Cleaned Message", d.cleaned_message),
     ]
     _panel(_kv(*rows), "Router Dry-Run", "cyan")
 

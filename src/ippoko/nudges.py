@@ -412,24 +412,27 @@ def _with_why(line: str, ctx: NudgeContext) -> str:
     return f"{line[: cut + 1]} Remember why: {why}.{line[cut + 1 :]}"
 
 
-_NOT_NOW = re.compile(
-    r"\b(not now|not right now|later|leave me alone|stop (?:nagging|bugging|asking|pestering)|back off|"
-    r"i'?m busy|busy right now|in a (?:meeting|call)|on a call|on the phone|(?:taking|on) a break|"
-    r"having (?:lunch|dinner|breakfast)|eating|snooze|give me (?:a (?:bit|sec|second|minute|few)|an hour|\d+)|"
-    r"check (?:back|in) (?:later|in)|ask me (?:again )?later|remind me later|not in the mood)\b",
-    re.IGNORECASE,
-)
-_PROGRESS = re.compile(
-    r"\b(done|finished|completed|i did (?:it|that)|i'?ve (?:started|done|finished|been working|made progress)|"
-    r"i'?m (?:on it|doing it|writing|editing|fixing|coding|building|working)|working on|making progress|"
-    r"almost (?:done|there|finished)|started|halfway|knocked (?:it|that) out|shipped|submitted|crushed it|nailed it)\b",
-    re.IGNORECASE,
-)
-_NO_PROGRESS = re.compile(
-    r"\b(haven'?t|have not|didn'?t|did not|not yet|nothing|no progress|not (?:working|started|done|really)|"
-    r"can'?t (?:start|focus|get)|stuck|procrastinat\w*|scrolling|wasting)\b",
-    re.IGNORECASE,
-)
+NUDGE_REPLY_PROMPT = """A voice assistant just asked the user how their work is going (an accountability check-in). Read the user's reply (speech recognition, may be garbled) and classify it.
+
+Reply with exactly one line:
+progress        they say they did, finished, started or are working on the task
+stuck           they say they haven't started, can't focus, are procrastinating, scrolling or wasting time
+not_now=<min>   they ask to be left alone or checked on later, are busy, on a call, eating or on a break; <min> is the minutes they asked for, or 0 if they named no time
+none            anything else: questions, chat, unclear
+
+Examples:
+I finished the experience section -> progress
+yeah I'm on it, halfway through -> progress
+honestly I haven't started, I've been scrolling -> stuck
+I can't focus at all -> stuck
+not now, I'm on a call -> not_now=0
+give me 30 minutes -> not_now=30
+check back in an hour -> not_now=60
+leave me alone for a couple of hours -> not_now=120
+what should I do first? -> none
+thanks -> none"""
+
+_NUDGE_ANSWER_RE = re.compile(r"^\W*(progress|stuck|none|not[ _]?now\s*=?\s*(\d{1,4})?)", re.IGNORECASE)
 
 
 @dataclass
@@ -439,25 +442,13 @@ class NudgeReply:
     not_now_minutes: int | None = None
 
 
-_SNOOZE_RULES = (
-    (r"\bhalf (?:an )?hour\b", lambda m: 30),
-    (r"\bcouple (?:of )?hours\b", lambda m: 120),
-    (r"\b(\d{1,2})\s*hours?\b", lambda m: min(240, int(m.group(1)) * 60)),
-    (r"\b(?:an|one) hour\b", lambda m: 60),
-    (r"\b(\d{1,3})\s*(?:more\s+)?min(?:ute)?s?\b", lambda m: max(5, min(240, int(m.group(1))))),
-)
-
-
-def _snooze_minutes(text: str, default: int) -> int:
-    low = text.lower()
-    return next((fn(m) for pat, fn in _SNOOZE_RULES if (m := re.search(pat, low))), default)
-
-
-def classify_nudge_reply(text: str, *, default_snooze: int = 20) -> NudgeReply:
-    stuck = bool(_NO_PROGRESS.search(text))
-    not_now = bool(_NOT_NOW.search(text))
-    return NudgeReply(
-        progress=bool(_PROGRESS.search(text)) and not stuck,
-        stuck=stuck,
-        not_now_minutes=_snooze_minutes(text, default_snooze) if not_now else None,
-    )
+def classify_nudge_reply(text: str, *, default_snooze: int = 20, brain: Any | None = None) -> NudgeReply:
+    """What the model makes of a reply to a check-in; nothing without a model."""
+    if brain is None or not text.strip():
+        return NudgeReply()
+    m = _NUDGE_ANSWER_RE.match(brain.classify_setting(NUDGE_REPLY_PROMPT, text, max_tokens=10) or "")
+    verdict = (m.group(1) if m else "none").lower()
+    if verdict.startswith("not"):
+        minutes = int(m.group(2) or 0)
+        return NudgeReply(not_now_minutes=max(5, min(240, minutes)) if minutes else default_snooze)
+    return NudgeReply(progress=verdict == "progress", stuck=verdict == "stuck")

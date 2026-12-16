@@ -59,7 +59,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
         thread_title="Dopa", timeout_seconds=300,
     )),
     "routing": ("RoutingConfig", dict(
-        hub_backend="local", async_builds=True, hub_max_turns=25, focus_auto_return_minutes=15, enable_local_fast_path=True,
+        hub_backend="local", async_builds=True, hub_max_turns=25, focus_auto_return_minutes=15,
         watcher_poll_seconds=15, sleep_start_hour=23, sleep_start_minute=30,
     )),
     "audio": ("AudioConfig", dict(

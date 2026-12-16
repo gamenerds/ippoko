@@ -174,6 +174,7 @@ class T3Reply:
     volume: str = ""
     volume_applied: bool = False  # already changed (or tried) before the reply was written
     silent: bool = False  # done on screen, so nothing is to be said
+    private_log: bool = False  # written from the activity timeline, so logs leave it out
 
 
 def _project_folders(config: IppokoConfig) -> list[tuple[str, list[str]]]:
@@ -474,9 +475,6 @@ class T3CodeClient:
         check_cancelled()
         now = datetime.now()
         self.memory.mark_user_interaction(now)
-        if decision.action == "local_reply":
-            self.registry.record_usage("local", now=now)
-            return T3Reply("", decision.local_reply, "completed", thought_level="local", listen_control=_default_listen(self.config))
         if decision.action == "spawn_build":
             build = self._spawn_build_thread(
                 decision.cleaned_message, project=decision.project or self._scratch, now=now, async_run=decision.async_run,
@@ -583,7 +581,7 @@ class T3CodeClient:
         if eb is None or not eb.task.strip():
             return reply
         check_cancelled()
-        proj = ((match_project_in_text(f"in {eb.project}", self.config) if eb.project else None)
+        proj = ((match_project_in_text(eb.project, self.config) if eb.project else None)
                 or match_project_in_text(eb.task, self.config) or self._scratch)
         log.info(
             "%s Hub requested HIGH build escalation -> project=%s | task=%s",

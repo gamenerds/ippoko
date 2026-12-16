@@ -39,7 +39,7 @@ def env(tmp_path: Path):
 
 def _route(env, text: str, brain=None, last: str = ""):
     cfg, mem, reg = env
-    return route_utterance(text, cfg, mem, reg, now=NOW, local_brain=brain, last_assistant_line=last)
+    return route_utterance(text, cfg, reg, now=NOW, local_brain=brain, last_assistant_line=last)
 
 
 @pytest.mark.parametrize(
@@ -97,13 +97,19 @@ def test_yes_after_a_build_offer_spawns_with_offer_as_context(env) -> None:
     assert f"Assistant: {BUILD_OFFER}" in user_prompt and "Assistant's name: Mika" in user_prompt
 
 
-def test_force_prefixes_still_override_the_model(env) -> None:
-    brain = FakeLocalModel("chat", config=env[0])
-    d = _route(env, "use high reasoning, explain the router", brain)
+def test_only_an_explicit_tier_skips_the_model(env) -> None:
+    cfg, _, reg = env
+    brain, brain_build = FakeLocalModel("chat", config=cfg), FakeLocalModel("build", config=cfg)
+    d = route_utterance("explain the router", cfg, reg, now=NOW, local_brain=brain, force_tier="high")
     assert d.action == "spawn_build" and d.cleaned_message == "explain the router"
-    brain_build = FakeLocalModel("build", config=env[0])
-    assert _route(env, "quick question, how do I build a website?", brain_build).action == "hub_chat"
-    assert brain.prompts == [] and brain_build.prompts == []  # explicit prefixes skip the model
+    d = route_utterance("how do I build a website?", cfg, reg, now=NOW, local_brain=brain_build, force_tier="low")
+    assert d.action == "hub_chat"
+    assert brain.prompts == [] and brain_build.prompts == []
+
+    said = "use high reasoning, explain the router"
+    d = _route(env, said, brain)
+    assert (d.action, d.cleaned_message) == ("hub_chat", said), "a spoken prefix is just words for the model"
+    assert len(brain.prompts) == 1
 
 
 @pytest.mark.parametrize(

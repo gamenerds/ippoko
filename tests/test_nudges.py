@@ -13,11 +13,13 @@ import pytest
 import ippoko.daemon as daemon_mod
 import ippoko.scheduler as scheduler_mod
 import ippoko.screens as screens_mod
-from helpers import DAY, GOALS, at, make_daemon, nudge_ctx, say_turn
+from helpers import DAY, GOALS, at, make_daemon, make_scheduler, nudge_ctx, say_turn
 from ippoko.config import IppokoConfig
 from ippoko.daemon import DaemonState
 from ippoko.memory import MemoryStore
 from ippoko.nudges import (
+    NUDGE_REPLY_PROMPT,
+    NudgeReply,
     big_picture,
     classify_nudge_reply,
     compose_local_nudge,
@@ -177,29 +179,60 @@ def test_schedule_block_start_nudges_for_that_block(checkin_env) -> None:
     assert cur["title"] == "Résumé deep work" and nxt["title"] == "Gym"
 
 
+class NudgeAnswers:
+    """The local model's answer to each check-in reply, by what was said; `asked` lists the questions it got."""
+
+    def __init__(self, **answers: str) -> None:
+        self.answers, self.asked = answers, []
+
+    def classify_setting(self, system: str, text: str, **_kw: object) -> str:
+        self.asked.append(system)
+        return self.answers.get(text, "none")
+
+
+def _scheduler_hearing(checkin_env, brain: NudgeAnswers):  # noqa: ANN001, ANN202
+    """`checkin_env`'s scheduler, with `brain` reading replies (and only replies)."""
+    cfg, memory, t3, *_ = checkin_env
+    cfg.memory_tidy.use_local_llm = False
+    return make_scheduler(cfg, memory, t3, [], local_brain=brain)
+
+
 @pytest.mark.parametrize(
-    ("said", "minutes"),
+    ("answer", "minutes"),
+    [("not_now=0", 20), ("not_now=60", 60), ("not_now=45", 45), ("not_now=1", 5), ("not_now=999", 240), ("not now = 30", 30)],
+)
+def test_not_now_replies_say_how_long(answer: str, minutes: int) -> None:
+    assert classify_nudge_reply("later", brain=NudgeAnswers(later=answer)).not_now_minutes == minutes
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
     [
-        ("not now", 20),
-        ("I'm in a meeting, give me an hour", 60),
-        ("check back in 45 minutes", 45),
-        ("half an hour please, I'm eating", 30),
+        ("progress", NudgeReply(progress=True)),
+        ("stuck", NudgeReply(stuck=True)),
+        ("none", NudgeReply()),
+        ("something else entirely", NudgeReply()),
     ],
 )
-def test_not_now_replies_say_how_long(said: str, minutes: int) -> None:
-    assert classify_nudge_reply(said).not_now_minutes == minutes
+def test_reply_classification_is_the_models(answer: str, expected: NudgeReply) -> None:
+    brain = NudgeAnswers(said=answer)
+    assert classify_nudge_reply("said", brain=brain) == expected
+    assert brain.asked == [NUDGE_REPLY_PROMPT]
 
 
-def test_reply_classification() -> None:
-    r = classify_nudge_reply("I finished the experience section")
-    assert r.progress and r.not_now_minutes is None
-    r = classify_nudge_reply("honestly I haven't started, I've been scrolling")
-    assert r.stuck and not r.progress
-    assert not classify_nudge_reply("what should I do first?").progress
+def test_without_a_model_no_reply_is_read_into() -> None:
+    for said in ("not now, give me an hour", "I finished it", "I haven't started"):
+        assert classify_nudge_reply(said) == NudgeReply()
 
 
 def test_handle_user_reply(checkin_env) -> None:
-    _, memory, _, sched, *_ = checkin_env
+    memory = checkin_env.memory
+    brain = NudgeAnswers(**{
+        "not now": "not_now=0",
+        "I'm working on the résumé, leave me alone": "progress",
+        "I don't know where to start with the résumé honestly, it's a lot": "stuck",
+    })
+    sched = _scheduler_hearing(checkin_env, brain)
     assert sched.handle_user_reply("hello", now=at(9)) is None, "nothing pending"
 
     sched.tick(at(10))
@@ -210,21 +243,24 @@ def test_handle_user_reply(checkin_env) -> None:
 
     sched.tick(at(10, 40))
     out = sched.handle_user_reply("I'm working on the résumé, leave me alone", now=at(10, 41))
-    assert out.reply.progress and out.local_reply.startswith("Love that")
+    assert out.reply.progress and not out.local_reply
     assert memory.load_state().nudge_no_progress_streak == 0
 
     sched.tick(at(11, 20))
     out = sched.handle_user_reply("I don't know where to start with the résumé honestly, it's a lot", now=at(11, 21))
-    assert not out.local_reply and "check-in #3" in out.context_note and "LLM nudge 3" in out.context_note
+    assert out.reply.stuck and not out.local_reply and "check-in #3" in out.context_note and "LLM nudge 3" in out.context_note
 
     sched.tick(at(12))
+    asked = len(brain.asked)
     assert sched.handle_user_reply("hey what's the weather", now=at(12, 30)) is None, "outside reply window"
+    assert len(brain.asked) == asked, "a reply outside the window is not sent to the model"
     assert memory.load_state().nudge_unanswered_streak == 0
     assert sched.back_off_nudges(now=at(13)) == at(13, 20)
 
 
 def test_daemon_not_now_is_local_and_other_replies_get_context(checkin_env, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg, memory, _, sched, *_ = checkin_env
+    cfg, memory, *_ = checkin_env
+    sched = _scheduler_hearing(checkin_env, NudgeAnswers(**{"not now": "not_now=0", "I guess the résumé but I keep putting it off": "stuck"}))
     cfg.conversation.mode = "always_on"
     monkeypatch.setattr(daemon_mod, "play_sound", MagicMock())
     d = make_daemon(

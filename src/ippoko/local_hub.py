@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ippoko.activity import asks_about_day, timeline_for_local_hub
+from ippoko.activity import timeline_for_local_hub
 from ippoko.audio import adjust_macos_volume
 from ippoko.cancel import TurnCancelled, check_cancelled
 from ippoko.computer_use import NotDone
@@ -26,7 +26,7 @@ from ippoko.pronounce import Pronouncer
 from ippoko.registry import ThreadRegistry
 from ippoko.reply_stream import ReplyStream
 from ippoko.router import discover_projects
-from ippoko.screens import asks_about_screen, capture_screens
+from ippoko.screens import capture_screens
 from ippoko.t3_client import (
     T3Reply,
     ThreadMessage,
@@ -1029,6 +1029,11 @@ class LocalVoiceHub:
             return ""
         return "On-device vision reading of those screenshots:\n" + "\n".join(notes)
 
+    def _context_need(self, text: str) -> tuple[bool, bool]:
+        """(look at the screens, read today's timeline): what the model says this turn needs."""
+        classify = getattr(self.brain, "classify_context_need", None)
+        return classify(text) if classify is not None else (False, False)
+
     def _look_at_screens(self, now: datetime) -> str:
         """Screenshot every display and describe each one, for a user who asked what we think of their screen."""
         describe = getattr(self.brain, "describe_screen", None)
@@ -1327,9 +1332,10 @@ class LocalVoiceHub:
                 turns_since_nudge = 0  # asking about goals is a nudge: the next few turns stay clear of it
             done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
             unmet_note = _UNMET_NOTE if done.unmet and plan == {} else ""
-            timeline = timeline_for_local_hub(self.config, now) if not proactive and asks_about_day(spoken_text) else ""
+            needs_screen, needs_day = (False, False) if proactive or done.question else self._context_need(spoken_text)
+            timeline = timeline_for_local_hub(self.config, now) if needs_day else ""
             day_note = _DAY_NOTE.format(timeline=timeline) if timeline else ""
-            screen_note = self._look_at_screens(now) if not proactive and asks_about_screen(spoken_text) else ""
+            screen_note = self._look_at_screens(now) if needs_screen else ""
             build_note = _BUILD_STARTED_NOTE if _escalate_build_from_output(plan) else ""
             worker = (plan or {}).get("send_to_thread")
             send_note = _SEND_TO_THREAD_NOTE.format(title=worker.title) if worker else ""
@@ -1412,4 +1418,5 @@ class LocalVoiceHub:
                 screen_activity=_screen_activity_from_output(out),
                 volume=volume,
                 volume_applied=bool(done.volume) or (bool(volume) and plan is not None),
+                private_log=bool(timeline),
             )

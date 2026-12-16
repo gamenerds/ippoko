@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import contextlib
-import re
 import threading
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any, Iterator
 
 from ippoko.config import IppokoConfig, parse_iso, read_json, read_memory, stamp, write_json_atomic
@@ -56,14 +55,6 @@ class IppokoState:
             return 0, None
         return self.wake_pester_count, parse_iso(self.last_wake_pester_at)
 
-
-SNOOZE_PATTERN = re.compile(
-    r"\b(?:snooze|give\s+me|wait|sleep)?\s*(?:for\s+)?(\d{1,2})\s*(?:more\s+)?min(?:ute)?s?\b",
-    re.IGNORECASE,
-)
-_SNOOZE_CONTEXT = ("not up", "snooze", "more min", "give me")
-_AWAKE_SNOOZE_CONTEXT = ("snooze",)
-_MINUTES_TO_DO_RE = re.compile(r"\bmin(?:ute)?s?\s+to\s+(?!(?:sleep|wake|rest|snooze|get\s+up)\b)\w", re.IGNORECASE)
 
 _DEFAULT_GOALS = (
     "# My Goals\n\n## Long-Term / North Star\n-\n\n"
@@ -142,21 +133,6 @@ class MemoryStore:
             if was_set:
                 state.awake_confirmed_date = None
         return was_set
-
-    def detect_snooze_intent(self, transcript: str, now: datetime | None = None, *, persist: bool = True) -> str | None:
-        now = now or datetime.now()
-        text = transcript.strip()
-        m = SNOOZE_PATTERN.search(text)
-        if not m or _MINUTES_TO_DO_RE.search(text):
-            return None
-        context = _AWAKE_SNOOZE_CONTEXT if self.is_awake_confirmed(now) else _SNOOZE_CONTEXT
-        if not any(k in text.lower() for k in context):
-            return None
-        mins = int(m.group(1))
-        if persist:
-            with self.edit_state() as state:
-                state.snoozed_until = stamp(now + timedelta(minutes=max(1, min(90, mins))))
-        return f"snoozed:{mins}"
 
     def read_goals(self) -> str:
         return _read_text(self.config.goals_path)

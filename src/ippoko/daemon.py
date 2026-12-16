@@ -19,7 +19,6 @@ import numpy as np
 import sounddevice as sd
 
 from ippoko import computer_use
-from ippoko.activity import asks_about_day
 from ippoko.audio import (
     AmbientNoiseFloor,
     adjust_macos_volume,
@@ -52,7 +51,7 @@ from ippoko.models import current as current_model
 from ippoko.music import MusicMonitor, get_now_playing, looks_like_music_noise
 from ippoko.pomodoro import PomodoroPhase, PomodoroSnapshot, PomodoroTimer, execute_pomodoro_command, parse_pomodoro_command
 from ippoko.power import PowerMonitor
-from ippoko.promises import asks_about_schedule, describe_proactive_schedule, honor_reply_promises
+from ippoko.promises import describe_proactive_schedule, honor_reply_promises
 from ippoko.registry import ThreadRegistry
 from ippoko.reply_stream import ReplyStream
 from ippoko.router import RouteDecision, route_utterance
@@ -1451,46 +1450,34 @@ class IppokoDaemon:
         # The local hub reports build requests itself (`escalate_build`), so don't ask the same model twice.
         hub_decides = self.config.uses_local_hub and self.registry.get_focus() is None
         decision = route_utterance(
-            cleaned, self.config, self.memory, self.registry, local_brain=None if hub_decides else self.local_brain,
+            cleaned, self.config, self.registry, local_brain=None if hub_decides else self.local_brain,
             last_assistant_line=self._last_assistant_line,
         )
         target = decision.project.name if decision.project else getattr(decision.target_thread, "title", "local")
         log.info("Routed [%s/%s] -> %s (%s)", decision.tier.upper(), decision.action, target, decision.reason)
-        local = decision.action == "local_reply"
-        if local:
-            self._play(self.config.audio.done_sound)
         local_hub = decision.action == "hub_chat" and self.config.uses_local_hub
-        notes = [nudge.context_note] if nudge is not None and not local else []
+        notes = [nudge.context_note] if nudge is not None else []
         np_info = self.music.current(max_age_sec=12.0)
         if np_info.playing and np_info.label:
             notes.append(f"[Now playing: {np_info.label}]")
-        if not local:
-            if self.config.conversation.mode == "wake_word":
-                notes.append(STANDBY_MODE_NOTE)
-            intent = self.memory.detect_snooze_intent(cleaned)
-            if intent and intent.startswith("snoozed:"):
-                notes.append(f"[Daemon note: Morning wake-up pester snoozed for {intent.split(':', 1)[1]} minutes.]")
-            notes.append(
-                describe_proactive_schedule(
-                    self.config, self.memory.load_state(), datetime.now(), include_off_hours=asks_about_schedule(cleaned)
-                )
-            )
-            build = decision.action == "spawn_build"
-            label = (
-                "Launching HIGH build thread..."
-                if build
-                else "Thinking locally..."
-                if local_hub
-                else f"Asking T3 Code ({decision.thought_level.upper()})..."
-            )
-            self._set_state(DaemonState.THINKING, label)
+        if self.config.conversation.mode == "wake_word":
+            notes.append(STANDBY_MODE_NOTE)
+        notes.append(describe_proactive_schedule(self.config, self.memory.load_state(), datetime.now()))
+        label = (
+            "Launching HIGH build thread..."
+            if decision.action == "spawn_build"
+            else "Thinking locally..."
+            if local_hub
+            else f"Asking T3 Code ({decision.thought_level.upper()})..."
+        )
+        self._set_state(DaemonState.THINKING, label)
         context = "\n".join(n for n in notes if n)
         stream = ReplyStream() if local_hub else None
         barge = None
         if stream is None:
-            reply_text, thread_id, ctrl = self._ask_hub(decision, cleaned, context)
+            reply_text, thread_id, ctrl, private = self._ask_hub(decision, cleaned, context)
         else:
-            (reply_text, thread_id, ctrl), barge = self._ask_hub_aloud(decision, cleaned, context, stream)
+            (reply_text, thread_id, ctrl, private), barge = self._ask_hub_aloud(decision, cleaned, context, stream)
 
         if ctrl.listen_mode == "standby" and self.config.conversation.mode != "wake_word":
             ctrl = self._guard_hub_standby(cleaned, ctrl)
@@ -1498,7 +1485,7 @@ class IppokoDaemon:
         log.info(
             "%s [%s | next=%s/%ds] (%s): %s", self.assistant_name, decision.tier.upper(), ctrl.listen_mode,
             ctrl.session_timeout_sec, thread_id or "local",
-            "(about their day, not logged)" if self.config.activity.enabled and asks_about_day(cleaned) else reply_text or "(silent)",
+            "(about their day, not logged)" if private else reply_text or "(silent)",
         )
         if stream is not None and stream.started:
             unsaid = reply_text[len(stream.text) :].strip() if reply_text.startswith(stream.text) else reply_text.strip()
@@ -1523,7 +1510,7 @@ class IppokoDaemon:
 
     def _ask_hub_aloud(
         self, decision: RouteDecision, cleaned: str, context: str, stream: ReplyStream
-    ) -> tuple[tuple[str, str, ListenControl], np.ndarray | None]:
+    ) -> tuple[tuple[str, str, ListenControl, bool], np.ndarray | None]:
         """`_ask_hub` on a worker thread, while this one says the reply from its first finished sentence on."""
         barge = None
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hub-reply") as pool:
@@ -1540,21 +1527,21 @@ class IppokoDaemon:
 
     def _ask_hub(
         self, decision: RouteDecision, cleaned: str, context: str, stream: ReplyStream | None = None
-    ) -> tuple[str, str, ListenControl]:
-        local = decision.action == "local_reply"
+    ) -> tuple[str, str, ListenControl, bool]:
+        private = False
         try:
-            with contextlib.nullcontext() if local else self._thinking_feedback():
+            with self._thinking_feedback():
                 t3_reply = self.t3.execute_route(decision, extra_context=context, stream=stream)
             if t3_reply.launched_async or (stream is not None and stream.started):
                 self._turn_cancel.clear()  # too late: the build is running, or the reply is being said
             check_cancelled()
-            thread_id, ctrl = t3_reply.thread_id, t3_reply.listen_control
+            thread_id, ctrl, private = t3_reply.thread_id, t3_reply.listen_control, t3_reply.private_log
             silent = t3_reply.silent or (ctrl.listen_mode == "standby" and not t3_reply.reply)
             reply_text = "" if silent else (t3_reply.reply or "Done.")
             if t3_reply.volume and not t3_reply.volume_applied and not self._apply_hub_volume(t3_reply.volume):
                 reply_text = f"{reply_text} Actually, I couldn't change the Mac volume right now.".strip()
             self._apply_awake_signal(t3_reply.awake_confirmed, cleaned, source="hub")
-            if not local and not t3_reply.launched_async and (reply_text or t3_reply.quiet_until):
+            if not t3_reply.launched_async and (reply_text or t3_reply.quiet_until):
                 try:
                     honor_reply_promises(
                         self.config, self.memory, spoken=reply_text, quiet_until=t3_reply.quiet_until, brain=self.local_brain
@@ -1564,8 +1551,7 @@ class IppokoDaemon:
         except Exception as exc:
             local_hub_err = decision.action == "hub_chat" and self.config.uses_local_hub and not is_quota_error(str(exc))
             log.error("%s call failed: %s", "Local Voice Hub" if local_hub_err else "T3 Code", exc)
-            if not local:
-                self._apply_awake_signal(self._local_awake_judgment(cleaned), cleaned, source="local fallback")
+            self._apply_awake_signal(self._local_awake_judgment(cleaned), cleaned, source="local fallback")
             if is_quota_error(str(exc)):
                 reply_text = (
                     f"{current_model(self.config).provider_label} is out of quota. Say 'switch to Sonnet', "
@@ -1582,7 +1568,7 @@ class IppokoDaemon:
         if stream is not None and stream.started:
             reply_text = stream.finish(reply_text)
             _safe_call(self._on_reply, reply_text, thread_id)
-        return reply_text, thread_id, ctrl
+        return reply_text, thread_id, ctrl, private
 
     def _handle_settings_commands(self, commands: list[SettingCommand]) -> np.ndarray | None:
         replies: list[str] = []

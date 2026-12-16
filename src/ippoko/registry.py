@@ -248,24 +248,6 @@ class ThreadRegistry:
             for t in workers
         )
 
-    def format_spoken_status(self, *, persist: bool = True, now: datetime | None = None) -> str:
-        workers = self.list_threads(include_hub=False, limit=6)
-        running = [t for t in workers if t.status in _ACTIVE]
-        waiting = [t for t in workers if t.status == "waiting"]
-        done = [t for t in workers if t.status == "completed"]
-        focus = self.get_focus(now=now, persist=persist)
-        parts: list[str] = []
-        if running:
-            parts.append(f"You've got {len(running)} running right now: {', '.join(f'{t.title} in {t.project_name}' for t in running[:3])}.")
-        if waiting:
-            parts.append(f"{len(waiting)} waiting for your input in T3 Code: {', '.join(t.title for t in waiting[:2])}.")
-        if not running and not waiting:
-            parts.append(f"Nothing's actively running right now. Your latest finished build was {done[0].title} in {done[0].project_name}."
-                         if done else "No build threads are running right now. It's just me on the voice hub.")
-        if focus:
-            parts.append(f"Your voice is currently focused on {focus.title}.")
-        return " ".join(parts)
-
     def load_usage(self, now: datetime | None = None) -> UsageStats:
         today = (now or datetime.now()).date().isoformat()
         stats = UsageStats(**_known(UsageStats, read_json(self.config.usage_path, {})))

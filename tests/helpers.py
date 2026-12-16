@@ -157,6 +157,7 @@ def make_daemon(config: IppokoConfig | None = None, **attrs) -> IppokoDaemon:
     d.smart_turn = None
     d.music.current.return_value = MagicMock(playing=False, label="")
     d.local_brain.classify_setting.return_value = "none"
+    d.registry.get_focus.return_value = None  # no thread has the user's voice
     d.pomodoro = PomodoroTimer(d.config)
     for name, value in attrs.items():
         setattr(d, name, value)

@@ -183,6 +183,33 @@ Assistant: Want me to spin up a build to fix the alarm volume? / User: no, later
 Assistant: Did you drink water? / User: yes -> chat"""
 
 
+CONTEXT_NEED_PROMPT = """A voice assistant can look at the user's screens and read a private timeline of the apps they used today. Read what the user just said (speech recognition, may be garbled) and decide what it needs to answer.
+
+Reply with exactly one word:
+screen  the user asks the assistant to look at, check, read or comment on what is on their screen, display or monitor right now
+day     the user asks how they spent their own time today: what they did, got done, worked on, how long they spent on something, where their time went, whether they were productive
+both    the user asks for both
+none    anything else, including: plans for later, what to do next, telling the assistant what they did, questions about the assistant's day, screen time or monitors as a topic, chat
+
+When unsure, reply none.
+
+Examples:
+can you look at my screen? -> screen
+check my screen and tell me what you think -> screen
+what's on my main monitor right now? -> screen
+what did I do today? -> day
+where did my afternoon go -> day
+how much time did I spend on LinkedIn -> day
+did I actually get any work done today? -> day
+look at my screen, have I been working all day? -> both
+what should I do today -> none
+I got nothing done today -> none
+how was your day -> none
+my screen time is way too high -> none
+I need a new monitor stand -> none
+tell me a joke -> none"""
+
+
 TURN_GATE_PROMPT = """You are the turn-taking gate for voice assistant {name}. Classify the live mic transcript as ONE word:
 IGNORE: song lyrics, TV, garbled noise, or chatter NOT directed at {name} (likely when music plays, the room is noisy, or in_session=false).
 WAIT: the last sentence is cut off before it ends, or trails off.
@@ -420,10 +447,13 @@ class LocalBrain:
         return model, processor, tokenizer
 
     def _warm_classifiers_unlocked(self) -> None:
+        from ippoko.nudges import NUDGE_REPLY_PROMPT
         from ippoko.voice_settings import MODEL_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT
         from ippoko.wake_schedule import WAKE_REQUEST_PROMPT
 
-        for system_prompt in (MODEL_REQUEST_PROMPT, WAKE_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT, BUILD_INTENT_PROMPT):
+        for system_prompt in (
+            MODEL_REQUEST_PROMPT, WAKE_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT, BUILD_INTENT_PROMPT, CONTEXT_NEED_PROMPT, NUDGE_REPLY_PROMPT,
+        ):
             self._generate_unlocked(system_prompt, "hi", max_tokens=1, cache_prefix=True)
 
     def _close_chat_unlocked(self) -> None:
@@ -829,6 +859,11 @@ class LocalBrain:
 
     def classify_setting(self, system_prompt: str, text: str, *, max_tokens: int = 12) -> str:
         return self._ask(system_prompt, text, max_tokens=max_tokens) or ""
+
+    def classify_context_need(self, text: str) -> tuple[bool, bool]:
+        """Whether answering `text` needs (a look at the screens, today's activity timeline)."""
+        token = re.sub(r"[^a-z]", "", self.classify_setting(CONTEXT_NEED_PROMPT, text, max_tokens=4).lower()) if text.strip() else ""
+        return token.startswith(("screen", "both")), token.startswith(("day", "both"))
 
     def classify_route(self, text: str, project_names: list[str], *, last_assistant_line: str = "") -> tuple[str, str]:
         if not text.strip() or not self.config.local_llm.use_for_routing_fallback:

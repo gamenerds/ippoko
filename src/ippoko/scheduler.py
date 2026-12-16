@@ -511,16 +511,19 @@ class ProactiveScheduler:
 
     def handle_user_reply(self, text: str, *, now: datetime | None = None, goodbye: bool = False) -> NudgeReplyOutcome | None:
         now = now or datetime.now()
-        if not self.memory.load_state().nudge_awaiting_reply:
+        state = self.memory.load_state()
+        if not state.nudge_awaiting_reply:
             return None
+        last = parse_iso(state.last_nudge_at)
+        in_window = last is not None and now - last <= timedelta(minutes=REPLY_WINDOW_MIN)
         cfg = self.config.nudges
+        # Ask the model before taking the state lock: an answer can take a while.
+        reply = classify_nudge_reply(text, default_snooze=cfg.not_now_snooze_minutes, brain=self._local_brain) if in_window else None
         with self.memory.edit_state() as state:
             state.nudge_awaiting_reply = False
             state.nudge_unanswered_streak = 0
-            last = parse_iso(state.last_nudge_at)
-            if last is None or now - last > timedelta(minutes=REPLY_WINDOW_MIN):
+            if reply is None:
                 return None
-            reply = classify_nudge_reply(text, default_snooze=cfg.not_now_snooze_minutes)
             if reply.progress:
                 state.nudge_no_progress_streak = 0
                 state.last_progress_at = stamp(now)

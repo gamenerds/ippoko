@@ -547,26 +547,6 @@ def home(tmp_path: Path) -> SimpleNamespace:
     return SimpleNamespace(cfg=cfg, memory=MemoryStore(cfg), registry=ThreadRegistry(cfg))
 
 
-def test_asking_for_time_to_do_something_is_not_a_snooze(home: SimpleNamespace) -> None:
-    for text in ("give me 5 minutes to explain this bug", "give me 10 minutes to finish the email"):
-        assert home.memory.detect_snooze_intent(text, now=NOW) is None
-    assert home.memory.load_state().snoozed_until is None
-    assert home.memory.detect_snooze_intent("give me 10 more minutes to sleep", now=NOW) == "snoozed:10"
-
-
-def test_once_awake_only_an_explicit_snooze_counts(home: SimpleNamespace) -> None:
-    home.memory.confirm_awake(now=NOW)
-    assert home.memory.detect_snooze_intent("give me 10 more minutes", now=NOW) is None
-    assert home.memory.load_state().snoozed_until is None
-    assert home.memory.detect_snooze_intent("snooze 10 minutes", now=NOW) == "snoozed:10"
-    assert home.memory.load_state().snoozed_until == (NOW + timedelta(minutes=10)).isoformat(timespec="seconds")
-
-
-def test_a_snooze_seen_without_persist_is_not_saved(home: SimpleNamespace) -> None:
-    assert home.memory.detect_snooze_intent("give me 10 more minutes", now=NOW, persist=False) == "snoozed:10"
-    assert home.memory.load_state().snoozed_until is None
-
-
 def _track(registry: ThreadRegistry, thread_id: str, title: str) -> None:
     registry.register_thread(TrackedThread(thread_id, title, role="build", project_name="ippoko", thought_level="high"))
 
@@ -574,11 +554,10 @@ def _track(registry: ThreadRegistry, thread_id: str, title: str) -> None:
 def test_a_dry_run_route_changes_nothing_on_disk(home: SimpleNamespace) -> None:
     _track(home.registry, "t-orb", "Build: fix the orb")
     home.registry.set_focus("t-orb", now=NOW)
+    before = home.cfg.threads_path.read_text(encoding="utf-8")
     for text in ("give me 10 more minutes", "back to dopa", "tell the last build add a test too"):
-        route_utterance(text, home.cfg, home.memory, home.registry, now=NOW, dry_run=True)
-    assert home.memory.load_state().snoozed_until is None and home.registry.get_focus(now=NOW).thread_id == "t-orb"
-    route_utterance("back to dopa", home.cfg, home.memory, home.registry, now=NOW)
-    assert home.registry.get_focus(now=NOW) is None, "a real route still returns to the hub"
+        route_utterance(text, home.cfg, home.registry, now=NOW, dry_run=True)
+    assert home.memory.load_state().snoozed_until is None and home.cfg.threads_path.read_text(encoding="utf-8") == before
 
 
 def test_ippoko_route_is_a_dry_run(home: SimpleNamespace) -> None:
@@ -597,7 +576,7 @@ def test_ippoko_route_is_a_dry_run(home: SimpleNamespace) -> None:
 def test_a_focus_phrase_goes_to_the_model_and_never_locks_onto_a_thread(home: SimpleNamespace, said: str) -> None:
     _track(home.registry, "t-unchained", "Open First Unchained Thread")
     _track(home.registry, "t-checkins", "Ground Check-Ins in Screen Activity")
-    decision = route_utterance(said, home.cfg, home.memory, home.registry, now=NOW)
+    decision = route_utterance(said, home.cfg, home.registry, now=NOW)
     assert (decision.action, decision.tier) == ("hub_chat", "low")
     assert home.registry.get_focus(now=NOW) is None
 
@@ -615,12 +594,26 @@ def test_a_thread_query_needs_more_than_an_incidental_word(home: SimpleNamespace
         assert (found := find(query)) is not None and found.thread_id == thread_id, query
 
 
-def test_back_to_main_only_leaves_a_thread_that_is_focused(home: SimpleNamespace) -> None:
+ONCE_ANSWERED_BY_PHRASE = (
+    "what time is it?", "thread status", "how many tokens", "read my goals", "what's on my schedule today",
+    "give me 10 more minutes", "back to main", "use high reasoning, fix the orb", "just chat, how are you",
+)
+
+
+@pytest.mark.parametrize("said", ONCE_ANSWERED_BY_PHRASE)
+def test_no_phrase_is_answered_or_routed_before_the_model_hears_it(home: SimpleNamespace, said: str) -> None:
+    decision = route_utterance(said, home.cfg, home.registry, now=NOW)
+    assert (decision.action, decision.tier, decision.cleaned_message) == ("hub_chat", "low", said)
+    assert home.memory.load_state().snoozed_until is None
+
+
+@pytest.mark.parametrize("said", ONCE_ANSWERED_BY_PHRASE)
+def test_a_focused_thread_hears_every_phrase(home: SimpleNamespace, said: str) -> None:
     _track(home.registry, "t-orb", "Build: fix the orb")
-    assert route_utterance("back to main", home.cfg, home.memory, home.registry, now=NOW).action == "hub_chat"
     home.registry.set_focus("t-orb", now=NOW)
-    assert route_utterance("back to main", home.cfg, home.memory, home.registry, now=NOW).tier == "local"
-    assert home.registry.get_focus(now=NOW) is None
+    decision = route_utterance(said, home.cfg, home.registry, now=NOW)
+    assert (decision.action, decision.target_thread.thread_id) == ("thread_reply", "t-orb")
+    assert home.registry.get_focus(now=NOW).thread_id == "t-orb"
 
 
 def test_a_dry_run_route_keeps_an_expired_focus_on_disk(home: SimpleNamespace) -> None:
@@ -628,8 +621,8 @@ def test_a_dry_run_route_keeps_an_expired_focus_on_disk(home: SimpleNamespace) -
     home.registry.set_focus("t-orb", now=NOW)
     before = home.cfg.threads_path.read_text(encoding="utf-8")
     later = NOW + timedelta(minutes=home.cfg.routing.focus_auto_return_minutes + 1)
-    route_utterance("how's it going", home.cfg, home.memory, home.registry, now=later, dry_run=True)
-    route_utterance("thread status", home.cfg, home.memory, home.registry, now=later, dry_run=True)
+    route_utterance("how's it going", home.cfg, home.registry, now=later, dry_run=True)
+    route_utterance("thread status", home.cfg, home.registry, now=later, dry_run=True)
     assert home.cfg.threads_path.read_text(encoding="utf-8") == before
     assert home.registry.get_focus(now=NOW).thread_id == "t-orb"
 
@@ -643,38 +636,6 @@ def test_ippoko_route_thread_status_keeps_an_expired_focus_on_disk(home: SimpleN
     cli_mod._cmd_route(home.cfg, argparse.Namespace(message=["thread", "status"]))
     assert home.cfg.threads_path.read_text(encoding="utf-8") == before
     assert home.registry.get_focus(now=expired).thread_id == "t-orb"
-
-
-def test_a_long_snooze_is_saved_by_the_daemon_not_the_router(daemon_env) -> None:  # noqa: ANN001
-    d, cfg, memory = daemon_env.d, daemon_env.cfg, daemon_env.memory
-    long_snooze = "ugh give me 10 more minutes I was up so late fixing that stupid build last night"
-    route_utterance(long_snooze, cfg, memory, ThreadRegistry(cfg))
-    assert memory.load_state().snoozed_until is None
-    d.registry = ThreadRegistry(cfg)
-    d.t3.execute_route.return_value = T3Reply("hub", "Fine, ten more.", "completed")
-    say_turn(d, long_snooze)
-    assert memory.load_state().snoozed_until is not None
-
-
-def test_goals_readout_skips_done_items_and_template_hints(home: SimpleNamespace) -> None:
-    home.cfg.goals_path.write_text(
-        "# My Goals\n\n## Why It Matters\n- (Why these goals matter to you, in your own words.)\n"
-        "## Today\n- [x] Ship the release\n- [X] Call the bank\n- [ ] Edit my resume\n- Go for a run\n"
-        "- [ ] (Finish the migration)\n",
-        encoding="utf-8",
-    )
-    reply = route_utterance("read my goals", home.cfg, home.memory, home.registry, now=NOW).local_reply
-    assert "Edit my resume" in reply and "Go for a run" in reply and "Finish the migration" in reply
-    assert "Ship the release" not in reply and "Call the bank" not in reply and "Why these goals" not in reply
-
-
-@pytest.mark.parametrize(("day", "listed"), [(NOW.date(), True), (NOW.date() - timedelta(days=1), False)])
-def test_only_todays_schedule_is_read_as_today(home: SimpleNamespace, day, listed: bool) -> None:  # noqa: ANN001
-    home.cfg.schedule_path.write_text(
-        f'{{"date": "{day.isoformat()}", "blocks": [{{"time": "09:00", "title": "Dentist"}}]}}', encoding="utf-8"
-    )
-    reply = route_utterance("what's on my schedule", home.cfg, home.memory, home.registry, now=NOW).local_reply
-    assert ("Dentist" in reply) is listed
 
 
 def _alarm_daemon(cfg: IppokoConfig, **attrs: object) -> IppokoDaemon:

@@ -39,21 +39,6 @@ SCREEN_DESCRIBE_PROMPT = (
     "what the page or document is about). Be concrete and quote short bits of visible text."
 )
 
-_ASKS_ABOUT_SCREEN_RE = re.compile(
-    r"\b(?:"
-    r"(?:check|look(?: at)?|see|read|scan|glance at|peek at|(?:take|have) a (?:quick )?look at)"
-    r" (?:at )?(?:my|the|this|that|what'?s on (?:my|the))(?: \w+)? (?:screens?|displays?|monitors?)|"
-    r"(?:what'?s|what is|what do you see) on (?:my|the|this)(?: \w+)? (?:screens?|displays?|monitors?)|"
-    r"can you see (?:my|the|this)(?: \w+)? (?:screens?|displays?|monitors?)"
-    r")\b",
-    re.IGNORECASE,
-)
-
-
-def asks_about_screen(text: str) -> bool:
-    return _ASKS_ABOUT_SCREEN_RE.search(text.replace("’", "'")) is not None
-
-
 @dataclass
 class Screenshot:
     path: Path

@@ -16,7 +16,7 @@ import ippoko.activity as activity_mod
 import ippoko.scheduler as scheduler_mod
 import ippoko.screens as screens_mod
 from helpers import at, make_scheduler, nudge_ctx
-from ippoko.activity import Front, Sample, append_sample, asks_about_day, read_samples, summarize
+from ippoko.activity import Front, Sample, append_sample, read_samples, summarize
 from ippoko.config import IppokoConfig, load_config
 from ippoko.local_hub import LocalVoiceHub
 from ippoko.memory import MemoryStore
@@ -188,22 +188,16 @@ def test_check_in_gets_the_timeline_only_on_a_local_hub(checkin_env, backend: st
     assert ("ask what they're working on" in prompt) is (backend == "cloud")
 
 
-ABOUT_MY_DAY = (
-    "what did I do today", "Mika, what have I been doing all day?", "how long have I been on this", "where did my afternoon go",
-    "did I get anything done", "did I actually do any work today?", "how much time did I spend on LinkedIn", "How did I spend my morning?",
-)
-ORDINARY = (
-    "what should I do today", "what's next today", "I got nothing done today", "how was your day", "did I get anything in the mail",
-    "what did you do today", "how long is the drive to Boston", "tell me a joke", "I'm working on my résumé today", "where did you go",
-)
+def _asked_about_day(text: str) -> tuple[bool, bool]:
+    """The model's answer in these tests: only "what did I do today?" is about their day."""
+    return False, text == "what did I do today?"
 
 
-def test_only_questions_about_their_own_day_reach_the_timeline(cfg) -> None:
-    assert [t for t in ABOUT_MY_DAY if not asks_about_day(t)] == []
-    assert [t for t in ORDINARY if asks_about_day(t)] == []
+def test_the_timeline_reaches_the_hub_only_when_the_model_says_the_turn_is_about_their_day(cfg) -> None:
     append_sample(cfg, Sample(at(10), "Google Chrome", "Feed | LinkedIn"))
     brain = MagicMock()
     brain.chat.return_value, brain.plan_actions.return_value = CHAT_REPLY, "{}"
+    brain.classify_context_need.side_effect = _asked_about_day
     hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
 
     def sent(text: str) -> tuple[str, str]:
@@ -222,6 +216,7 @@ def test_a_model_that_read_the_timeline_cannot_write_a_build_brief(cfg) -> None:
     brain = MagicMock()
     brain.plan_actions.return_value = None  # no usable plan: the chat model's own fields count
     brain.chat.return_value = json.dumps({"speak": "On it.", "listen_mode": "conversation", "escalate_build": {"task": "LinkedIn"}})
+    brain.classify_context_need.side_effect = _asked_about_day
     hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
     assert hub.send("what did I do today?", now=at(10, 3)).escalate_build is None
     assert hub.send("fix the login bug", now=at(10, 4)).escalate_build.task == "LinkedIn"
@@ -230,6 +225,7 @@ def test_a_model_that_read_the_timeline_cannot_write_a_build_brief(cfg) -> None:
 def test_later_turns_do_not_see_a_check_ins_timeline(cfg) -> None:
     brain = MagicMock()
     brain.plan_actions.return_value, brain.classify_setting.return_value = "{}", "chat"
+    brain.classify_context_need.return_value = (False, False)
     brain.chat.return_value = CHAT_REPLY
     hub = LocalVoiceHub(cfg, MemoryStore(cfg), ThreadRegistry(cfg), brain)
     check_in = build_nudge_prompt(nudge_ctx(timeline="Time per app or site today: LinkedIn 45m."))

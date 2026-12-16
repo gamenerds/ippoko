@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import datetime
 
 import numpy as np
 import pytest
@@ -44,11 +43,15 @@ def test_local_model_judges_awake_only_when_hub_is_down(daemon_env, monkeypatch:
     assert memory.is_awake_confirmed()
 
 
-def test_snooze_still_local_but_never_confirms(daemon_env) -> None:
-    memory, now = daemon_env.memory, datetime(2026, 11, 30, 6, 40)
-    assert memory.detect_snooze_intent("give me 10 more minutes", now=now) == "snoozed:10"
-    assert memory.detect_snooze_intent("good morning Mika", now=now) is None
-    assert memory.load_state().awake_confirmed_date is None
+def test_a_snooze_request_goes_to_the_hub_and_never_confirms(daemon_env) -> None:
+    d, cfg, memory, *_ = daemon_env
+    cfg.morning_pester.enabled = True
+    d.t3.execute_route.return_value = T3Reply("", "Ten more minutes.", "completed")
+    say_turn(d, "give me 10 more minutes")
+    assert d.t3.execute_route.call_args.args[0].action == "hub_chat"
+    state = memory.load_state()
+    assert state.snoozed_until is None, "only the hub's quiet_until holds the alarm"
+    assert state.awake_confirmed_date is None
 
 
 # --- Bug 2: every reply after Mika speaks is delivered ---

@@ -148,16 +148,14 @@ def test_a_thinking_reply_plays_the_thinking_sound_instead_of_the_done_tick(daem
     assert during == [(["thinking"], DaemonState.THINKING)]
 
 
-def test_local_answers_keep_the_done_tick(daemon_env) -> None:  # noqa: ANN001
+def test_settings_keep_the_done_tick_and_questions_go_to_the_hub(daemon_env) -> None:  # noqa: ANN001
     d = daemon_env.d
     say_turn(d, "turn off backchannels")
     assert _sounds() == ["tick"]
 
-    daemon_mod.play_sound.reset_mock()
     d.t3.execute_route.return_value = T3Reply("", "It's noon.", "completed")
     say_turn(d, "what time is it?")
-    assert _sounds() == ["tick"]
-    assert d.t3.execute_route.call_args.args[0].action == "local_reply"
+    assert d.t3.execute_route.call_args.args[0].action == "hub_chat"
 
 
 @pytest.mark.parametrize("off", ["none", ""])
