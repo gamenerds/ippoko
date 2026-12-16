@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import subprocess
 import tempfile
@@ -27,9 +28,8 @@ from ippoko.ram import BYTES_PER_GIB, SystemMemory
 from ippoko.scheduler import ProactiveScheduler
 from ippoko.t3_client import ListenControl
 from ippoko.updater import Updater
-from ippoko.voice_settings import MODEL_REQUEST_PROMPT, MUSIC_FREQUENCY_PROMPT, SETTINGS_SYSTEM_PROMPT
+from ippoko.voice_settings import SETTINGS_PARSE_PROMPT
 from ippoko.wake import FRAME_SAMPLES, HybridWakeDetector
-from ippoko.wake_schedule import WAKE_REQUEST_PROMPT
 
 DAY = datetime(2026, 11, 30)  # a Monday
 GOALS = """# My Goals
@@ -89,17 +89,19 @@ def nudge_ctx(**kw) -> NudgeContext:
 # --- Local model fakes ----------------------------------------------------------------------------
 
 PROMPTS = {
-    "settings": SETTINGS_SYSTEM_PROMPT,
-    "model": MODEL_REQUEST_PROMPT,
-    "music": MUSIC_FREQUENCY_PROMPT,
-    "wake": WAKE_REQUEST_PROMPT,
+    "settings": SETTINGS_PARSE_PROMPT,
     "hold": HOLD_PROMISE_PROMPT,
     "turn": TURN_CONTROL_PROMPT,
 }
 
 
+def settings_json(*commands: tuple[str, str] | tuple[str, str, str]) -> str:
+    """The settings model's JSON answer listing `(setting, value[, heard])` commands."""
+    return json.dumps({"changes_settings": bool(commands), "commands": [dict(zip(("setting", "value", "heard"), c)) for c in commands]})
+
+
 class FakeBrain:
-    """Stands in for Qwen3-4B's `classify_setting`: a canned answer per question ('none' to the rest), counting each."""
+    """Stands in for Qwen3-4B: a canned answer per prompt ('none' to the rest), counting each question."""
 
     def __init__(self, **answers: str) -> None:
         self.answers = answers
@@ -109,6 +111,9 @@ class FakeBrain:
         question = {prompt: name for name, prompt in PROMPTS.items()}[system]
         self.asked[question] += 1
         return self.answers.get(question, "none")
+
+    def chat(self, messages: list[dict[str, str]], **_kw: object) -> str:
+        return self.classify_setting(messages[0]["content"], messages[-1]["content"])
 
     classify_turn_control = LocalBrain.classify_turn_control  # the real parse over the canned "turn" answer
 

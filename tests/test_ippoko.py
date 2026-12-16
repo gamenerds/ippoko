@@ -18,7 +18,7 @@ import pytest
 
 import ippoko.daemon as daemon_mod
 import ippoko.native_host as native_host_mod
-from helpers import FakeBrain, feed, frame, make_daemon, say_turn, synth_phrase, wait_for
+from helpers import FakeBrain, feed, frame, make_daemon, say_turn, settings_json, synth_phrase, wait_for
 from ippoko.audio import is_virtual_device, play_sound, select_input_device
 from ippoko.bridge import NativeBridge, get_active_bridge
 from ippoko.config import IppokoConfig, load_config, on_setting_change
@@ -46,7 +46,7 @@ from ippoko.tts import (
     soften_backchannel,
     split_sentences,
 )
-from ippoko.voice_settings import apply_setting, parse_settings
+from ippoko.voice_settings import SettingCommand, apply_setting, parse_settings
 from ippoko.wake import FRAME_SAMPLES, SAMPLE_RATE, HybridWakeDetector
 
 
@@ -591,116 +591,88 @@ def mika_cfg() -> IppokoConfig:
 
 
 @pytest.mark.parametrize(
-    ("text", "expected"),
+    ("commands", "expected"),
     [
-        ("Switch model to Claude Opus.", ("model", "opus")),
-        ("switch model to Claude Sonat", ("model", "sonnet")),
-        ("Switch to a GPT solve.", ("model", "sol")),
-        ("Switch model to GPT Soul, S-O-L.", ("model", "sol")),
-        ("use GPT astro instead", ("model", "astra")),
-        ("switch model to Gemini Nia", ("model", "neon")),
-        ("switch model to carbon", ("model", "carbon")),
-        ("Switch to quads on it.", ("model", "sonnet")),
-        ("Hey Mika, please switch to Terra", ("model", "terra")),
-        ("change to GPT 6.1 Terra", ("model", "terra")),
-        ("switch voice to cozy", ("voice", "cozy")),
-        ("Change voice to anime warm.", ("voice", "anime_warm")),
-        ("change your voice to the British guy", ("voice", "ippoko")),
-        ("use the soft anime voice", ("voice", "anime_soft")),
-        ("switch to a different voice", ("voice", "next")),
-        ("Switch mode to wake, also known as prompt.", ("mode", "wake_word")),
-        ("switch mode to session", ("mode", "session")),
-        ("switch mode to all this on", ("mode", "always_on")),
-        ("switch to always-on", ("mode", "always_on")),
-        ("stop listening", ("listening", "off")),
-        ("mute yourself", ("mute", "on")),
-        ("stop saying mm-hmm", ("backchannels", "off")),
-        ("turn off music comments", ("music_comments", "off")),
-        ("disable the morning pestering", ("morning_pester", "off")),
-        ("talk a bit faster", ("speed", "faster")),
-        ("set build reasoning to max", ("build_reasoning", "max")),
-        ("switch personality to cozy pal", ("personality", "cozy_pal")),
-        ("change your name to Nova", ("name", "Nova")),
-        ("Switch model to cloth opus.", ("model", "opus")),
-        ("Switch model to clods on it.", ("model", "sonnet")),
-        ("Switch model to cords on it.", ("model", "sonnet")),
-        ("Switch model to cloud-oppress.", ("model", "opus")),
-        ("Switch model to GPT saw.", ("model", "sol")),
-        ("Switch mode to all was on.", ("mode", "always_on")),
-        ("switch model to llama", ("model", "")),  # unknown value: answered locally, never sent to the cloud
+        ([("model", "opus"), ("speed", "faster")], [("model", "opus"), ("speed", "faster")]),
+        ([("model", "Sonnet")], [("model", "sonnet")]),
+        ([("voice", "anime_warm")], [("voice", "anime_warm")]),
+        ([("voice", "next")], [("voice", "next")]),
+        ([("mode", "always_on")], [("mode", "always_on")]),
+        ([("listening", "off")], [("listening", "off")]),
+        ([("mute", "on")], [("mute", "on")]),
+        ([("backchannels", "off")], [("backchannels", "off")]),
+        ([("music_frequency", "less")], [("music_frequency", "less")]),
+        ([("barge_in", "always")], [("barge_in", "always")]),
+        ([("personality", "cozy_pal")], [("personality", "cozy_pal")]),
+        ([("build_reasoning", "xhigh")], [("build_reasoning", "xhigh")]),
+        ([("name", " Nova ")], [("name", "Nova")]),
+        ([("app_only", "orb")], [("app_only", "")]),
+        # Unknown option the user named: kept empty so apply_setting lists the real ones
+        ([("voice", "", "pirate")], [("voice", "")]),
+        ([("model", "", "llama")], [("model", "")]),
+        # Whatever the model invents is dropped, one command at a time
+        ([("model", "gpt-9"), ("speed", "faster")], [("speed", "faster")]),
+        ([("voice", "pirate")], []),
+        ([("model", "")], []),  # empty without saying what they asked for
+        ([("speed", "", "warp")], []),  # on/off-style settings have no options to offer
+        ([("dark_mode", "on")], []),
+        ([("tracking", "yes")], []),
+        ([("music_frequency", "sometimes")], []),
+        ([("chat_reasoning", "extreme")], []),
+        ([("name", "")], []),
+        ([("name", "x" * 31)], []),
+        ([], []),
     ],
 )
-def test_voice_settings_grammar_needs_no_model(mika_cfg: IppokoConfig, text: str, expected: tuple[str, str]) -> None:
-    """Spoken settings: exact phrases and real Whisper mishearings need no model."""
-    assert _settings(parse_settings(text, mika_cfg)) == [expected]
+def test_parse_settings_keeps_only_commands_the_assistant_can_apply(
+    mika_cfg: IppokoConfig, commands: list[tuple[str, ...]], expected: list[tuple[str, str]]
+) -> None:
+    assert _settings(parse_settings("switch it", mika_cfg, FakeBrain(settings=settings_json(*commands)))) == expected
+
+
+def test_parse_settings_keeps_what_the_user_called_an_unknown_option(mika_cfg: IppokoConfig) -> None:
+    (cmd,) = parse_settings("switch voice to pirate", mika_cfg, FakeBrain(settings=settings_json(("voice", "", "pirate"))))
+    assert cmd.heard == "pirate" and cmd.source == "local_llm"
+    assert apply_setting(cmd, mika_cfg).reply.startswith("I don't have a voice called pirate. You can pick ippoko, anime")
 
 
 @pytest.mark.parametrize(
-    "text",
+    "answer",
     [
-        "switch to the web app",
-        "switch back to Ippoko",
-        "switch to dark mode",
-        "switch careers",
-        "what's on my schedule",
-        "use the opus of Bach as a reference",
-        "switch to opus and fix the website",
-        "change the voice of the landing page copy",
-        "change the model to include a user id field",
-        "stop listening to that song",
-        "stop pestering me",
-        "For this project I want you to add local model triggered settings changes, so if I say switch model to opus you do it",
+        "none",
+        "",
+        "{not json",
+        '["model", "opus"]',
+        '{"changes_settings": true, "commands": "model=opus"}',
+        '{"changes_settings": true, "commands": ["model=opus"]}',
+        '{"changes_settings": true, "command": [{"setting": "model", "value": "opus"}]}',
+        '{"commands": [{"setting": "model", "value": "opus"}]}',  # never decided it was a settings change
+        '{"changes_settings": false, "commands": [{"setting": "model", "value": "opus"}]}',
+        '{"changes_settings": "yes", "commands": [{"setting": "model", "value": "opus"}]}',
     ],
 )
-def test_voice_settings_grammar_leaves_everything_else_untouched(mika_cfg: IppokoConfig, text: str) -> None:
-    assert parse_settings(text, mika_cfg) == []
+def test_parse_settings_reads_nothing_from_a_malformed_answer(mika_cfg: IppokoConfig, answer: str) -> None:
+    assert parse_settings("switch to opus", mika_cfg, FakeBrain(settings=answer)) == []
 
 
-def test_voice_settings_guards(mika_cfg: IppokoConfig) -> None:
-    cfg = mika_cfg
-    assert _settings(parse_settings("switch model to opus and voice to cozy", cfg)) == [("model", "opus"), ("voice", "cozy")]
-    # Local model answers are only trusted when they name a listed value AND the words are about that setting
-    ok = FakeBrain(settings="voice=bro")
-    assert _settings(parse_settings("can you sound like a guy", cfg, ok)) == [("voice", "bro")] and ok.asked["settings"] == 1
-    for text, answer in (
-        ("what's up", "backchannels=on"),
-        ("stop speaking over me", "backchannels=on"),  # asked, but the words say nothing about backchannels
-        ("I'd like to set up a session", "mode=session"),
-        ("stop reminding me to drink water", "checkins=off"),
-        ("switch to the GPT one for coding", "model=opus"),  # wrong vendor
-        ("switch your voice to something nice", "voice=morgan"),  # not a real value
-        ("switch to the website thread", "model=opus"),  # content words: model never consulted
-        ("switch model to zebra crossing", "model=terra"),  # guess that sounds nothing like what was said
-    ):
-        got = parse_settings(text, cfg, FakeBrain(settings=answer))
-        assert all(not c.value for c in got), (text, got)
-    unused = FakeBrain(settings="voice=bro")
-    assert parse_settings("what should I eat for lunch", cfg, unused) == [] and unused.asked["settings"] == 0
-    # ...and nothing here could name a model, so the local model isn't asked about a model switch either
-    assert unused.asked["model"] == 0
+def test_parse_settings_finds_the_json_inside_extra_text(mika_cfg: IppokoConfig) -> None:
+    answer = f"```json\n{settings_json(('model', 'opus'))}\n```"
+    assert _settings(parse_settings("switch to opus", mika_cfg, FakeBrain(settings=answer))) == [("model", "opus")]
 
 
-@pytest.mark.parametrize(
-    ("text", "answer", "expected"),
-    [
-        ("Changed the model to quad opus.", "model=opus", ("model", "opus")),  # past tense + Claude misheard
-        ("changed the model to quad opus", "model=unknown: quad opus", ("model", "opus")),
-        ("go with the hiker one", "model=haiku", ("model", "haiku")),
-        ("make yourself run on GPT soul", "model=unknown: soul", ("model", "sol")),
-        ("could we go with the llama model from now on", "model=unknown: llama", ("model", "")),
-        ("changed the model to zebra crossing", "model=terra", ("model", "")),  # guessed name: say we don't have it
-        ("swap yourself over to the GPT one", "model=opus", ("model", "")),  # wrong vendor
-        ("which model are you on", "none", None),
-        ("the opus of Bach is great", "none", None),
-        ("changed the model to quad opus", "", None),  # local model unavailable: falls through exactly as before
-    ],
-)
-def test_model_switch_is_judged_by_local_model_not_keywords(text: str, answer: str, expected: tuple | None) -> None:
-    """Any phrasing the local model judges to be a model switch is handled on-device, never routed to the cloud."""
-    brain = FakeBrain(model=answer)
-    got = parse_settings(text, load_config(None), brain)
-    assert _settings(got) == ([expected] if expected else [])
-    assert brain.asked["model"] == 1
+def test_parse_settings_needs_the_local_model(mika_cfg: IppokoConfig) -> None:
+    assert parse_settings("switch model to opus", mika_cfg) == []
+    brain = FakeBrain(settings=settings_json(("model", "opus")))
+    assert parse_settings("   ", mika_cfg, brain) == [] and brain.asked["settings"] == 0
+    assert _settings(parse_settings("switch model to opus", mika_cfg, brain)) == [("model", "opus")] and brain.asked["settings"] == 1
+
+
+def test_parse_settings_survives_a_failing_local_model(mika_cfg: IppokoConfig) -> None:
+    brain = MagicMock()
+    brain.chat.side_effect = RuntimeError("model crashed")
+    assert parse_settings("switch model to opus", mika_cfg, brain) == []
+    brain.chat.side_effect, brain.chat.return_value = None, None  # reloading: no answer
+    assert parse_settings("switch model to opus", mika_cfg, brain) == []
 
 
 def test_voice_settings_apply_live_and_never_reach_cloud(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -713,46 +685,42 @@ def test_voice_settings_apply_live_and_never_reach_cloud(tmp_path: Path, monkeyp
     d = make_daemon(cfg, local_brain=FakeBrain(turn="setting"), _on_changed=MagicMock(), _speak_with_optional_barge_in=MagicMock(return_value=None))
     on_setting_change(cfg, d._on_setting_changed)  # as IppokoDaemon.__init__ does
 
-    def say(text: str) -> str:
+    def say(text: str, *commands: tuple[str, ...]) -> str:
+        d.local_brain = FakeBrain(turn="setting", settings=settings_json(*commands))
         say_turn(d, text, wake=True)
         return d._speak_with_optional_barge_in.call_args[0][0]
 
     def saved() -> IppokoConfig:
         return load_config(str(cfg_path))
 
-    assert "Claude Opus 5.5" in say("Mika, switch model to Claude Opus.")
+    assert "Claude Opus 5.5" in say("Mika, switch model to Claude Opus.", ("model", "opus"))
     assert saved().t3.model == "claude-opus-5-5"
     d.t3.reset_thread.assert_not_called()
-    assert "already" in say("switch to opus")
+    assert "already" in say("switch to opus", ("model", "opus"))
 
-    say("switch voice to cozy")
+    say("switch voice to cozy", ("voice", "cozy"))
     assert saved().tts.voice_preset == "cozy"
     d.tts.warmup_backchannels.assert_called()
 
-    say("switch mode to all this on")
+    say("switch mode to all this on", ("mode", "always_on"))
     assert saved().conversation.mode == "always_on" and d._in_session
-    say("switch mode to wake word")
+    say("switch mode to wake word", ("mode", "wake_word"))
     assert saved().conversation.mode == "wake_word" and not d._in_session
 
-    for text in ("turn off backchannels", "talk faster", "turn off music comments"):
-        say(text)
+    say("turn off backchannels, talk faster and turn off music comments", ("backchannels", "off"), ("speed", "faster"), ("music_comments", "off"))
     after = saved()
     assert after.conversation.backchannels_enabled is False and after.music.occasional_comments is False
     assert after.tts.kokoro_speed > 1.0 and cfg.music.occasional_comments is False
 
-    assert "don't have a model called llama" in say("switch model to llama")
+    assert "don't have a model called llama" in say("switch model to llama", ("model", "", "llama"))
 
     # The exact transcript that used to leak to the cloud: past tense + "quad" for Claude
-    d.local_brain = FakeBrain(turn="setting", model="model=fable")
-    assert "Claude Fable 5.2" in say("changed the model to quad fable.")
+    assert "Claude Fable 5.2" in say("changed the model to quad fable.", ("model", "fable"))
     assert saved().t3.model == "claude-fable-5-2"
-    d.local_brain = FakeBrain(turn="setting", model="model=unknown: mistral")
-    assert "don't have a model called mistral" in say("let's go with mistral for the brain")
-    d.local_brain = FakeBrain(turn="setting")
 
-    say("stop listening")
+    say("stop listening", ("listening", "off"))
     assert not d.listening_enabled and d.state == DaemonState.LISTENING_OFF
-    say("turn listening on")  # reachable via push-to-talk
+    say("turn listening on", ("listening", "on"))  # reachable via push-to-talk
     assert d.listening_enabled
 
     d.t3.execute_route.assert_not_called()
@@ -799,27 +767,25 @@ def test_local_qwen3_settings_understanding_real_model(tmp_path: Path) -> None:
 
 
 def test_music_comment_frequency_by_voice(tmp_path: Path) -> None:
-    """"Comment on my music more / less" moves the per-song chance, judged by the local model and grounded in music words."""
+    """"Comment on my music more / less" moves the per-song chance, as judged by the local model."""
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text("[music]\noccasional_comments = true\ncomment_chance = 0.40\n", encoding="utf-8")
     cfg = load_config(str(cfg_path))
     assert cfg.music.comment_cooldown_minutes == 5
 
-    more = parse_settings("can you talk about my songs more often", cfg, FakeBrain(music="music_comments=more"))
+    more = parse_settings("can you talk about my songs more often", cfg, FakeBrain(settings=settings_json(("music_frequency", "more"))))
     assert _settings(more) == [("music_frequency", "more")]
-    # The model saying yes isn't enough: the words have to be about music
-    assert parse_settings("speak to me like a coach", cfg, FakeBrain(music="music_comments=more")) == []
 
     assert "more often" in apply_setting(more[0], cfg, daemon=MagicMock()).reply
     assert cfg.music.comment_chance == 0.55 and "comment_chance = 0.55" in cfg_path.read_text(encoding="utf-8")
 
-    less = parse_settings("fewer music remarks", cfg, FakeBrain(music="music_comments=less"))[0]
+    (less,) = parse_settings("fewer music remarks", cfg, FakeBrain(settings=settings_json(("music_frequency", "less"))))
     for _ in range(5):
         apply_setting(less, cfg)
     assert cfg.music.comment_chance == 0.05  # never rounds down to silently off
     assert "already" in apply_setting(less, cfg).reply
 
-    apply_setting(parse_settings("normal amount of music comments", cfg, FakeBrain(music="music_comments=normal"))[0], cfg)
+    apply_setting(SettingCommand("music_frequency", "normal"), cfg)
     assert cfg.music.comment_chance == 0.40
 
     # Asking for more while comments are off turns them back on

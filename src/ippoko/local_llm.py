@@ -32,30 +32,11 @@ class TurnDecision:
     reason: str = ""
 
 
-_INCOMPLETE_TAIL_RE = re.compile(
-    r"\b(is|are|was|were|be|been|to|of|for|with|about|into|from|and|but|or|so|because|since|while|if|when|that|which|"
-    r"who|like|um|uh|uhh|umm|well|actually|basically|mean|think|thinking)\s*[,.:;-]*\s*$",
-    re.IGNORECASE,
-)
-_EXPLICIT_END_RE = re.compile(
-    r"\b(?:over\s*(?:and|&|n)?\s*out|over\s+now|that'?s\s+it|that'?s\s+all|go\s+ahead)\s*[.!?]*\s*$", re.IGNORECASE
-)
-_QUESTION_START_RE = re.compile(
-    r"^\s*(?:what|where|when|why|how|who|can\s+you|could\s+you|would\s+you|do\s+you|did\s+you|are\s+you|is\s+there|"
-    r"tell\s+me|check|remind|build|fix|switch|focus)\b",
-    re.IGNORECASE,
-)
-_CONFIRM_REPLY_RE = re.compile(
-    r"^(?:yeah|yep|yes|sure|do\s+it|go\s+ahead|no|nope|nah|cancel|skip|wait)\b", re.IGNORECASE
-)
-
-
 def _fast_heuristic_gate(
     transcript: str,
     *,
     assistant_name: str,
     in_session: bool,
-    listen_mode: str,
     pause_sec: float,
     pause_tolerance_sec: float,
     smart_turn_complete: bool = False,
@@ -63,13 +44,7 @@ def _fast_heuristic_gate(
     clean = transcript.strip()
     if not clean or looks_like_music_noise(clean):
         return TurnDecision("IGNORE", reason="music/noise artifact")
-    if _EXPLICIT_END_RE.search(clean):
-        return TurnDecision("SEND", reason="explicit end phrase")
     words = clean.split()
-    if in_session and listen_mode == "confirm" and len(words) <= 4 and _CONFIRM_REPLY_RE.match(clean):
-        return TurnDecision("SEND", reason="short confirmation reply")
-    if _INCOMPLETE_TAIL_RE.search(clean) and pause_sec < max(pause_tolerance_sec * 2.2, 6.0):
-        return TurnDecision("WAIT", reason="incomplete trailing clause")
     addressed = assistant_name.lower() in clean.lower()
     if (
         len(words) <= 2
@@ -259,6 +234,8 @@ in_session=true "I was going to call her but I" -> WAIT
 in_session=true "What's on my schedule today?" -> SEND
 in_session=true "I finished the laundry and now I'm making lunch." -> SEND
 in_session=true "Yeah, that sounds nice." -> SEND
+in_session=true, listen_mode=confirm "Yep, do it" -> SEND
+in_session=true "That's it, go ahead." -> SEND
 in_session=false, music playing "Under the bridge downtown is where I drew some blood" -> IGNORE
 in_session=true, noisy "Often sizeMI Pow Sang Kas rated" -> IGNORE
 in_session=false, music playing "Hey {name}, remind me to call Mom at three." -> SEND
@@ -487,12 +464,10 @@ class LocalBrain:
     def _warm_classifiers_unlocked(self) -> None:
         from ippoko.nudges import NUDGE_REPLY_PROMPT
         from ippoko.pomodoro import POMODORO_PROMPT
-        from ippoko.voice_settings import MODEL_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT
-        from ippoko.wake_schedule import WAKE_REQUEST_PROMPT
+        from ippoko.voice_settings import SETTINGS_PARSE_PROMPT
 
         for system_prompt in (
-            TURN_CONTROL_PROMPT, POMODORO_PROMPT, MODEL_REQUEST_PROMPT, WAKE_REQUEST_PROMPT, SETTINGS_SYSTEM_PROMPT,
-            BUILD_INTENT_PROMPT, CONTEXT_NEED_PROMPT, NUDGE_REPLY_PROMPT,
+            TURN_CONTROL_PROMPT, POMODORO_PROMPT, SETTINGS_PARSE_PROMPT, BUILD_INTENT_PROMPT, CONTEXT_NEED_PROMPT, NUDGE_REPLY_PROMPT,
         ):
             self._generate_unlocked(system_prompt, "hi", max_tokens=1, cache_prefix=True)
 
@@ -798,7 +773,6 @@ class LocalBrain:
             transcript,
             assistant_name=assistant_name,
             in_session=in_session,
-            listen_mode=listen_mode,
             pause_sec=pause_sec,
             pause_tolerance_sec=pause_tolerance_sec,
             smart_turn_complete=smart_turn_complete,
@@ -869,7 +843,7 @@ class LocalBrain:
         if token.startswith("SEND"):
             if smart_turn_complete:
                 return TurnDecision("SEND", reason="local_llm+smart_turn: complete turn")
-            crisp = clean.endswith("?") or (len(words) <= 10 and (addressed or bool(_QUESTION_START_RE.search(clean))))
+            crisp = clean.endswith("?") or (len(words) <= 10 and addressed)
             if listen_mode == "confirm":
                 required_pause = 0.85
             else:

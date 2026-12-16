@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 import ippoko.daemon as daemon_mod
-from helpers import NO_AUDIO, feed, make_host, say_turn, wait_for
+from helpers import NO_AUDIO, feed, make_host, say_turn, settings_json, wait_for
 from ippoko.audio import AmbientNoiseFloor
 from ippoko.daemon import DaemonState
 from ippoko.t3_client import T3Reply
@@ -152,6 +152,7 @@ def test_a_thinking_reply_plays_the_thinking_sound_instead_of_the_done_tick(daem
 def test_settings_keep_the_done_tick_and_questions_go_to_the_hub(daemon_env) -> None:  # noqa: ANN001
     d = daemon_env.d
     d.local_brain.classify_turn_control.side_effect = ["setting", "pass"]
+    d.local_brain.chat.return_value = settings_json(("backchannels", "off"))
     say_turn(d, "turn off backchannels")
     assert _sounds() == ["tick"]
 

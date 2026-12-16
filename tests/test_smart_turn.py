@@ -711,6 +711,20 @@ def test_window_restarts_when_the_user_talked_but_no_words_came_out(monkeypatch:
     assert not d._in_session, "silence after that closes it"
 
 
+@pytest.mark.parametrize(
+    ("text", "listen_mode", "verdict"),
+    [
+        ("Rename the file and push it, over and out", "conversation", "WAIT"),
+        ("yep, do it", "confirm", "WAIT"),
+        ("So the first thing I need is", "conversation", "SEND"),
+    ],
+)
+def test_turn_endings_are_judged_by_the_model_not_by_phrases(text: str, listen_mode: str, verdict: str) -> None:
+    brain = FakeLocalModel(verdict)
+    got = brain.evaluate_turn(text, assistant_name="Dopa", in_session=True, listen_mode=listen_mode, pause_sec=3.0)
+    assert got.action == verdict and len(brain.prompts) == 1
+
+
 @pytest.mark.integration
 def test_real_qwen_gate_tells_finished_replies_from_unfinished_ones() -> None:
     """The gate once answered WAIT to nearly every finished statement, holding each reply for 6.5s."""

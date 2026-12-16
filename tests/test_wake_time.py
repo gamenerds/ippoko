@@ -8,58 +8,35 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from helpers import FakeBrain, make_host
+from helpers import FakeBrain, make_host, settings_json
 from ippoko.config import IppokoConfig, load_config
 from ippoko.local_llm import LocalBrain
 from ippoko.nudges import is_up_today
 from ippoko.scheduler import should_pester_morning
 from ippoko.voice_settings import SettingCommand, apply_setting, parse_settings
-from ippoko.wake_schedule import interpret_wake_answer, set_wake_time, wake_summary, wake_window
+from ippoko.wake_schedule import set_wake_time, wake_summary, wake_window
 from ippoko.watcher import _is_sleep_hours
 
 
 @pytest.mark.parametrize(
-    ("answer", "said", "expected"),
+    ("answer", "expected"),
     [
-        ("wake=08:00 once", "wake me up at 8 tomorrow", ("08:00", False)),
-        ("wake=06:30 once", "can you get me up at half past six", ("06:30", False)),
-        ("wake=06:30 once", "wake me up at 630", ("06:30", False)),  # how Whisper writes 6:30
-        ("wake=09:30 once", "I'm sleeping in, wake me at 9.30", ("09:30", False)),
-        ("wake=06:45 once", "get me up at quarter to seven", ("06:45", False)),
-        ("wake=07:15 once", "wake me at seven fifteen", ("07:15", False)),
-        ("wake=09:00 once", "can you wake me at like 9ish", ("09:00", False)),
-        ("wake=05:45 daily", "change my wake up time to forty five past five", ("05:45", True)),
-        # Scope: "every day" / "from now on" always means the usual time, whatever the model said
-        ("wake=07:00 once", "set my alarm for 7 every day", ("07:00", True)),
-        ("wake=07:00", "from now on wake me up at 7", ("07:00", True)),
-        # AM/PM comes from what was said, not the model's arithmetic
-        ("wake=19:00 once", "wake me up at 7", ("07:00", False)),
-        ("wake=07:00 once", "wake me at 7 pm", ("19:00", False)),
-        ("wake=unknown", "change my wake up time", ("?", False)),
-        # A time nobody said, or not a wake-up request at all
-        ("wake=07:00 once", "wake me up at 8", None),
-        ("wake=06:30 once", "wake me up at 7", None),
-        ("none", "what time is it", None),
-        ("", "wake me up at 8", None),  # local model unavailable
+        (("wake_once", "08:00"), [("wake_once", "08:00")]),
+        (("wake_daily", "6:00"), [("wake_daily", "06:00")]),
+        (("wake_daily", ""), [("wake_daily", "")]),  # asked to change it without a time: apply_setting asks for one
+        (("wake_once", "25:00"), []),
+        (("wake_once", "eight"), []),
+        (("wake_once", "8 am"), []),
     ],
 )
-def test_interpret_answer_trusts_only_times_that_were_said(answer: str, said: str, expected: tuple | None) -> None:
-    r = interpret_wake_answer(answer, said)
-    assert (None if r is None else (r.when.strftime("%H:%M") if r.when else "?", r.every_day)) == expected
+def test_parse_settings_keeps_only_real_wake_times(morning_env, answer: tuple[str, str], expected: list) -> None:
+    got = parse_settings("wake me up at 8 tomorrow", morning_env.cfg, FakeBrain(settings=settings_json(answer)))
+    assert [(c.setting, c.value) for c in got] == expected
 
 
-def test_parse_settings_asks_the_local_model(morning_env) -> None:
-    cfg = morning_env.cfg
-    got = parse_settings("Mika, wake me up at 8 tomorrow.", cfg, FakeBrain(wake="wake=08:00 once"))
-    assert [(c.setting, c.value) for c in got] == [("wake_once", "08:00")]
-    got = parse_settings("I want to get up at 6 from now on", cfg, FakeBrain(wake="wake=06:00 daily"))
-    assert [(c.setting, c.value) for c in got] == [("wake_daily", "06:00")]
-    # Nothing about waking up or a time: routed as usual without asking the local model
-    brain = FakeBrain()
-    assert parse_settings("what should I eat for lunch", cfg, brain) == [] and brain.asked["wake"] == 0
-    # Named some other setting: the wake question isn't asked
-    brain = FakeBrain(wake="wake=08:00 once")
-    assert [c.setting for c in parse_settings("switch voice to cozy", cfg, brain)] == ["voice"] and brain.asked["wake"] == 0
+def test_wake_request_without_a_time_asks_for_one(morning_env) -> None:
+    (cmd,) = parse_settings("change my wake up time", morning_env.cfg, FakeBrain(settings=settings_json(("wake_daily", ""))))
+    assert apply_setting(cmd, morning_env.cfg).reply == "I didn't catch the time. Say something like, wake me up at 7:30."
 
 
 def test_one_off_wake_up_only_moves_the_next_morning(morning_env) -> None:

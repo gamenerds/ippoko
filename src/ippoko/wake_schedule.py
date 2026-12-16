@@ -59,46 +59,12 @@ def spoken_clock(t: time) -> str:
     return f"{hour} {suffix}" if t.minute == 0 else f"{hour}:{t.minute:02d} {suffix}"
 
 
-WAKE_REQUEST_PROMPT = """You check whether a voice command asks the assistant to change what time it wakes the user up in the morning. Judge the intent, not particular words: "wake me up at", "get me up at", "set my alarm for", "I want to get up at", "change my wake up time to" all count. The text comes from speech recognition.
-
-Reply with exactly one line:
-wake=HH:MM once    wake the user at that time just the next morning (the default: "wake me up at 8", "tomorrow", "I'm sleeping in")
-wake=HH:MM daily   change the usual wake-up time for every day ("every day", "from now on", "usually", "my wake up time", "on weekdays")
-wake=unknown       the user wants to change the wake-up time but did not say a time
-none               anything else: questions about the time, snoozing for some minutes, being awake, reminders, chat, or a wake-up request mixed with another task
-
-Use 24-hour time. Morning unless they say pm, afternoon or evening.
-
-Examples:
-wake me up at 8 tomorrow -> wake=08:00 once
-can you get me up at half past six -> wake=06:30 once
-I'm sleeping in, wake me at 9.30 -> wake=09:30 once
-set an alarm for 8 -> wake=08:00 once
-set my alarm for 7 am every day -> wake=07:00 daily
-from now on I want to get up at 6 -> wake=06:00 daily
-change my wake up time to 5:45 -> wake=05:45 daily
-change my wake up time -> wake=unknown
-what time is it -> none
-what time are you waking me up -> none
-give me ten more minutes -> none
-I'm up -> none
-stop waking me up -> none
-wake me up at 7 and add gym to my schedule -> none
-remind me to call mom at 7 -> none"""
-
-_ANSWER_RE = re.compile(r"^\W*wake\s*=\s*(?:(?P<unknown>unknown)|(?P<h>\d{1,2})\s*:\s*(?P<m>\d{2})\s*(?P<scope>once|daily)?)\b")
 _NUMBER_WORDS = {
     "oh": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
     "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
     "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
 }
 _WORD_EXTRAS = {"half": (30,), "quarter": (15, 45), "noon": (12,)}
-_PM_RE = re.compile(r"\b(?:p\.?\s?m\b\.?|afternoon|evening|tonight)", re.IGNORECASE)
-_DAILY_RE = re.compile(
-    r"\b(?:every ?day|every (?:morning|weekday)|each (?:day|morning)|daily|from now on|usual(?:ly)?|normally|"
-    r"on weekdays|going forward)\b",
-    re.IGNORECASE,
-)
 
 
 def _spoken_numbers(text: str) -> set[int]:
@@ -126,21 +92,6 @@ def _time_was_said(t: time, text: str) -> bool:
     return t.minute == 0 or t.minute in said or (to_words and (60 - t.minute) in said)
 
 
-def _fix_meridiem(t: time, text: str) -> time:
-    pm = bool(_PM_RE.search(text)) or "noon" in text.lower()
-    if pm and t.hour < 12:
-        return time(t.hour + 12, t.minute)
-    if not pm and t.hour > 12 and not re.search(rf"\b{t.hour}\b", text):
-        return time(t.hour - 12, t.minute)
-    return t
-
-
-@dataclass(frozen=True)
-class WakeRequest:
-    when: time | None
-    every_day: bool
-
-
 def first_line(answer: str | None) -> str:
     return ((answer or "").strip().lower().splitlines() or [""])[0]
 
@@ -153,19 +104,6 @@ def ask_local(brain, prompt: str, text: str, *, max_tokens: int = 12) -> str:
     except Exception as exc:
         logging.getLogger("ippoko.local_llm").debug("Local classification failed (%s)", exc)
         return ""
-
-
-def interpret_wake_answer(answer: str, raw_text: str) -> WakeRequest | None:
-    m = _ANSWER_RE.match(first_line(answer))
-    if not m:
-        return None
-    daily = bool(_DAILY_RE.search(raw_text))
-    if m.group("unknown"):
-        return WakeRequest(None, daily)
-    if int(m.group("h")) > 23 or int(m.group("m")) > 59:
-        return None
-    t = _fix_meridiem(time(int(m.group("h")), int(m.group("m"))), raw_text)
-    return WakeRequest(t, m.group("scope") == "daily" or daily) if _time_was_said(t, raw_text) else None
 
 
 def _day_label(day: date, t: time, now: datetime) -> str:
