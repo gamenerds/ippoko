@@ -38,7 +38,7 @@ from ippoko.t3_client import (
     _volume_from_output,
     build_hub_core_prompt,
 )
-from ippoko.wake_schedule import wake_pending
+from ippoko.wake_schedule import in_wake_window
 
 if TYPE_CHECKING:
     from ippoko.local_llm import LocalBrain
@@ -869,6 +869,7 @@ class LocalVoiceHub:
 
     def reset(self) -> None:
         self.mac.drop_question()
+        self.mac.clear_recent()
         with self._lock:
             self._history.clear()
             self._compacting.clear()
@@ -1307,7 +1308,7 @@ class LocalVoiceHub:
             else:
                 done = self._control_mac(spoken_text)
                 # While the alarm is on, the planner also hears "I'm up, play some music".
-                ask_planner = done.ask_planner or wake_pending(self.config, self.memory.load_state(), now)
+                ask_planner = done.ask_planner or in_wake_window(self.config, self.memory.load_state(), now)
                 plan = self._plan_turn(spoken_text, time_header, done) if ask_planner else {}
             check_cancelled()
             # `plan is None` means the planner failed, and then the chat model decides what else to do.

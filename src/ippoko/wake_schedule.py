@@ -52,6 +52,12 @@ def wake_pending(config: IppokoConfig, state: IppokoState, at: datetime) -> bool
     return wake_active(config, state, at.date()) and state.awake_confirmed_date != at.date().isoformat()
 
 
+def in_wake_window(config: IppokoConfig, state: IppokoState, at: datetime) -> bool:
+    """The alarm is still waiting for them to get up, and it is the time of day it rings."""
+    window = wake_window(config, state, at.date())
+    return wake_pending(config, state, at) and window.start <= at.time() <= window.end
+
+
 def spoken_clock(t: time) -> str:
     if t == time(12, 0):
         return "noon"

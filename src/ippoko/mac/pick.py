@@ -60,14 +60,18 @@ def copy_prompt(lines: tuple[Line, ...]) -> str:
     return COPY_RULES + "\n".join(line.text for line in lines)
 
 
-def pick(brain: LocalBrain, lines: tuple[Line, ...], order: str) -> Line | None:
-    """The control both answers agree on, or the one a tie-break chooses. None when either answer says nothing fits."""
-    counted = re.search(r"\d+", _ask(brain, number_prompt(lines), order, NUMBER_CACHE, max_tokens=4))
+def pick(brain: LocalBrain, lines: tuple[Line, ...], order: str, recent: str = "") -> Line | None:
+    """
+    The control both answers agree on, or the one a tie-break chooses. None when either answer says nothing fits. `recent` lists
+    what was just done on the Mac, so "the other one" knows which one was clicked.
+    """
+    said = f"{recent}\nThey say: {order}" if recent else f"They say: {order}"
+    counted = re.search(r"\d+", _ask(brain, number_prompt(lines), said, NUMBER_CACHE, max_tokens=4))
     number = int(counted[0]) if counted else 0
     if not 0 < number <= len(lines):
         return None
     by_number = lines[number - 1]
-    by_name = find(_ask(brain, copy_prompt(lines), order, COPY_CACHE, max_tokens=30), lines)
+    by_name = find(_ask(brain, copy_prompt(lines), said, COPY_CACHE, max_tokens=30), lines)
     if by_name is None or by_name is by_number:
         return by_name
     either = f"They said: {order}\nA: {by_number.text[:_TIE_LINE_CHARS]}\nB: {by_name.text[:_TIE_LINE_CHARS]} ->"
@@ -75,6 +79,6 @@ def pick(brain: LocalBrain, lines: tuple[Line, ...], order: str) -> Line | None:
     return by_number if answer.startswith("a") else by_name if answer.startswith("b") else None
 
 
-def _ask(brain: LocalBrain, rules: str, order: str, cache_key: str, *, max_tokens: int) -> str:
-    messages = [{"role": "system", "content": rules}, {"role": "user", "content": f"They say: {order}"}]
+def _ask(brain: LocalBrain, rules: str, said: str, cache_key: str, *, max_tokens: int) -> str:
+    messages = [{"role": "system", "content": rules}, {"role": "user", "content": said}]
     return brain.chat(messages, max_tokens=max_tokens, temperature=0.0, cache_key=cache_key, slot=CLASSIFIER_SLOT) or ""

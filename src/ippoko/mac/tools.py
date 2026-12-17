@@ -21,6 +21,7 @@ chat    everything else: questions, opinions, stories, jokes, feelings, complain
 
 Only a specific order or request to the assistant counts. A complaint, question, wish or remark is chat, even when it names an app, a button, the sound or a goal and even when an action would help: do not guess what they might want.
 If one message has both a complaint and an order, it is do.
+Recent Mac actions, when listed, are what the assistant just did on this computer. A short follow-up that corrects or continues one of them is do, even with no verb.
 
 User: bring up my email -> do
 User: my email app is so slow -> chat
@@ -37,19 +38,30 @@ User: how is the landing page going -> chat
 User: scroll down a bit -> do
 User: type see you at noon -> do
 User: write running a bit late -> do
-User: i have to write an essay -> chat"""
+User: i have to write an essay -> chat
+Recent Mac actions:
+- User: "go to the gmail tab" -> Clicked the "Gmail" tab in Chrome.
+User: the other one -> do
+Recent Mac actions:
+- User: "write a new email" -> Clicked the "Compose" button in Chrome.
+User: to sam at example dot com -> do"""
 
 TOOLS_RULES = """You turn the user's order to a Mac voice assistant (speech recognition, may be garbled) into tool calls. You only choose the tools; other programs carry them out, and the one behind `mouse` sees the screen and finds its target by itself. So always call a tool for an order, and never say you can't.
 
-Call one tool for EACH part of the order, all in this one reply, in the order the user said them: "close Mail and open Maps" is two calls. Prefer a direct tool; use `mouse` for buttons, links, files and anything else on the screen. Add nothing that was not ordered. Every order has a tool, however short it is. Only if the message is no order at all, such as a complaint or a question, call none and reply: chat"""
+Call one tool for EACH part of the order, all in this one reply, in the order the user said them: "close Mail and open Maps" is two calls. Prefer a direct tool; use `mouse` for buttons, links, tabs, files and anything else on the screen. Add nothing that was not ordered. Every order has a tool, however short it is. Only if the message is no order at all, such as a complaint or a question, call none and reply: chat
+
+To fill in a form or write a message (recipient, subject, body), call `mouse` to click each field and `type_text` to type into it, one call per step in order. Do not stop after the first click.
+
+Recent Mac actions, when listed above the order, were already done: never repeat them. Use them to tell what a short follow-up means, such as "the other one", "and to sam", or "I meant the Calendar app"."""
 
 TOOLS_CACHE = "mac-tools"
 MEDIA_ACTIONS = ("play", "pause", "next", "previous")
 _LAST_LINE_CHARS = 300
 _CONTROL_CHARS = 130
 _ON_SCREEN = (
-    "[The closest match on the screen is {}. Call `mouse` if that does what they said. But a whole tab or window is closed, opened "
-    "or minimized with `press_keys`, and an app they name is opened or quit with `open_app` or `quit_app`.]"
+    "[The closest match on the screen is {}. Call `mouse` if that does what they said. But a new blank tab, or closing, reopening "
+    "or minimizing a whole tab or window, is `press_keys`; going to a tab that is already open, such as the Gmail tab, is `mouse`; "
+    "and an app they name is opened or quit with `open_app` or `quit_app`.]"
 )
 
 
@@ -65,9 +77,10 @@ class Tool(StrEnum):
     NOTES = "change_records"  # called "notes", it drew orders about the Notes app, the calendar and typing
     START_BUILD = "start_build"
     MESSAGE_BUILD = "message_build"
+    ANSWER = "answer"
 
 
-HUB_TOOLS = frozenset((Tool.NOTES, Tool.START_BUILD, Tool.MESSAGE_BUILD))  # the hub's planner carries these out
+HUB_TOOLS = frozenset((Tool.NOTES, Tool.START_BUILD, Tool.MESSAGE_BUILD, Tool.ANSWER))  # the hub's planner carries these out
 
 
 @dataclass(frozen=True)
@@ -91,8 +104,9 @@ TOOL_SCHEMAS = [
     _tool(Tool.OPEN_URL, "Open a website in the default browser, such as Gmail, YouTube or Reddit.", "url", "Full https:// address"),
     _tool(
         Tool.PRESS_KEYS,
-        "Press a standard macOS keyboard shortcut in the front app, for anything that has one: closing a tab, reopening a closed "
-        "tab, windows, undo, copy, screenshots.",
+        "Press a standard macOS keyboard shortcut in the front app, for anything that has one: a new blank tab, closing a tab, "
+        "reopening a closed tab, windows, undo, copy, screenshots. Not for going to a tab that is already open, such as the Gmail "
+        "tab: click that tab with `mouse`.",
         "keys",
         "The right shortcut for exactly that, such as cmd+w, cmd+shift+t to reopen a closed tab, or cmd+[ to go back a page",
     ),
@@ -117,6 +131,13 @@ TOOL_SCHEMAS = [
     ),
     _tool(Tool.START_BUILD, "Have a coding agent write, fix or build software.", "task", "What to build or fix"),
     _tool(Tool.MESSAGE_BUILD, "Pass a message to a coding agent that is already working.", "message", "The message"),
+    _tool(
+        Tool.ANSWER,
+        "Also answer a question or read/tell the user something from the screen after any other steps finish (for example, "
+        "'open Calendar and tell me my next event').",
+        "question",
+        "What the user wants answered",
+    ),
 ]
 
 
@@ -128,8 +149,10 @@ _BY_ARGUMENT = {
 }
 
 
-def is_order(brain: LocalBrain, said: str, last_line: str) -> bool:
+def is_order(brain: LocalBrain, said: str, last_line: str, recent: str = "") -> bool:
+    """`recent` lists what was just done on the Mac, so a follow-up such as "the other one" reads as an order."""
     heard = f"Assistant: {last_line[-_LAST_LINE_CHARS:]}\nUser: {said}" if last_line else f"User: {said}"
+    heard = f"{recent}\n{heard}" if recent else heard
     return brain.classify_setting(GATE_PROMPT, heard, max_tokens=4).lower().startswith("do")
 
 
@@ -138,15 +161,19 @@ def tools_prompt(apps: Apps | None, projects: str) -> str:
     return f"{TOOLS_RULES}\n\n{front}The user's software projects (code to build or fix, not apps to open): {projects}."
 
 
-def pick_tools(brain: LocalBrain, said: str, last_line: str, apps: Apps | None, projects: str, on_screen: str = "") -> list[Call]:
+def pick_tools(
+    brain: LocalBrain, said: str, last_line: str, apps: Apps | None, projects: str, on_screen: str = "", recent: str = ""
+) -> list[Call]:
     """
     One call per part of the order, in its order; none when the model sees no order. `on_screen` is the control in the front
-    window that fits what they said best: without it, "back to the inbox" becomes cmd+w.
+    window that fits what they said best: without it, "back to the inbox" becomes cmd+w. `recent` lists what was just done on
+    the Mac: without it, "I meant the Calendar app" after a click in Chrome has nothing to correct.
     """
+    order = f"{said}\n\n{_ON_SCREEN.format(on_screen[:_CONTROL_CHARS])}" if on_screen else said
     messages = [
         {"role": "system", "content": tools_prompt(apps, projects)},
         *([{"role": "assistant", "content": last_line[-_LAST_LINE_CHARS:]}] if last_line else []),
-        {"role": "user", "content": f"{said}\n\n{_ON_SCREEN.format(on_screen[:_CONTROL_CHARS])}" if on_screen else said},
+        {"role": "user", "content": f"{recent}\n\n{order}" if recent else order},
     ]
     answer = brain.chat(
         messages, max_tokens=200, temperature=0.0, cache_key=TOOLS_CACHE, slot=CLASSIFIER_SLOT, tools=TOOL_SCHEMAS

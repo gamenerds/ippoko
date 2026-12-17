@@ -16,6 +16,7 @@ import ippoko.computer_use as cu
 import ippoko.local_hub as hub_mod
 import ippoko.mac.control as control_mod
 import ippoko.music as music
+import ippoko.wake_schedule as wake_schedule
 from helpers import INSTALLED, FakeLink, frame, make_screen, say_turn
 from ippoko.cancel import TurnCancelled
 from ippoko.computer_use import NotDone
@@ -50,6 +51,7 @@ class Brain:
         self.plan = "{}"
         self.asked: list[str] = []
         self.ordered = ""  # what the tool picker was told
+        self.heard: list[str] = []  # what the order-or-talk gate was told
         self.told: list[str] = []
         self.looked_for: set[str] = set()
 
@@ -57,6 +59,8 @@ class Brain:
         question = {GATE_PROMPT: "gate", DANGER_PROMPT: "danger", guard.ORDER_PROMPT: "wants", guard.KEYS_PROMPT: "keys",
                     guard.REPLY_PROMPT: "reply"}.get(system, "other")
         self.asked.append(question)
+        if question == "gate":
+            self.heard.append(_text)
         return self.answers.get(question, "none")
 
     def chat(self, messages: list[dict], *, cache_key: str = "", slot: int | None = None, tools: list[dict] | None = None, **_kw) -> str:
@@ -96,7 +100,7 @@ def start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[Brain, F
     """`start(brain, link)` gives a conversation: `say(text)` is one turn, `clock.now` the time it happens."""
     monkeypatch.setattr(cu, "unavailable_reason", lambda _cfg: "too small")
     monkeypatch.setattr(control_mod, "control_player", lambda _action: None)
-    monkeypatch.setattr(hub_mod, "wake_pending", lambda *_a: False)
+    monkeypatch.setattr(hub_mod, "in_wake_window", lambda *_a: False)
 
     def begin(brain: Brain, link: FakeLink, *, enabled: bool = True) -> SimpleNamespace:
         cfg = IppokoConfig(root_dir=tmp_path)
@@ -388,8 +392,19 @@ def test_a_spoken_volume_change_is_made_once_and_replaces_the_saved_wake_volume(
     assert reply.volume == "30" and reply.volume_applied, "the daemon must not change it again"
 
 
+@pytest.mark.parametrize(("hour", "planned"), [(17, False), (8, True)], ids=["in the evening", "while the alarm rings"])
+def test_the_planner_hears_an_order_done_on_screen_only_while_the_alarm_rings(
+    start, monkeypatch: pytest.MonkeyPatch, hour: int, planned: bool
+) -> None:
+    monkeypatch.setattr(hub_mod, "in_wake_window", wake_schedule.in_wake_window)
+    talk = start(Brain(("mouse", 'Click the "Reply" button'), button="Reply"), FakeLink())
+    assert talk.hub.memory.load_state().awake_confirmed_date is None, "they never said they were up today"
+    assert talk.hub.send("click reply", now=NOW.replace(hour=hour)).silent
+    assert ("planner" in talk.brain.asked) is planned
+
+
 def test_saying_youre_up_in_an_order_still_ends_the_alarm(start, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(hub_mod, "wake_pending", lambda *_a: True)
+    monkeypatch.setattr(hub_mod, "in_wake_window", lambda *_a: True)
     brain = Brain(("media", "play"))
     brain.plan = '{"awake_confirmed":true}'
     brain.judge_awake = lambda _text: True
@@ -403,6 +418,21 @@ def test_nothing_is_clicked_when_nothing_on_the_screen_fits(start) -> None:
     talk = start(Brain(("mouse", 'Click the "Archive" button')), FakeLink())
     talk.say("archive it")
     assert talk.link.did == [] and "Nothing on the screen in Mail fits that" in talk.brain.told[0]
+
+
+@pytest.mark.parametrize(("room", "pointed"), [("", True), ("too small", False)], ids=["the pointer model runs here", "too small for it"])
+def test_an_icon_with_no_name_in_an_app_that_names_its_buttons_is_left_to_the_pointer_model(
+    start, monkeypatch: pytest.MonkeyPatch, room: str, pointed: bool
+) -> None:
+    sent: list[str] = []
+    talk = start(Brain(("mouse", "Click the x on the Gmail tab"), wants="no"), FakeLink(make_screen("Reply", app="Google Chrome")))
+    monkeypatch.setattr(cu, "unavailable_reason", lambda _cfg: room)
+    monkeypatch.setattr(cu, "run", lambda instruction, _cfg: sent.append(instruction) or f'Did "{instruction}" on the screen.')
+    reply = talk.say("click the x on the gmail tab")
+    assert talk.link.did == [] and sent == (["Click the x on the Gmail tab"] if pointed else [])
+    assert reply.silent is pointed
+    if not pointed:
+        assert "Nothing on the screen in Google Chrome fits that, so nothing was clicked." in talk.brain.told[0]
 
 
 def test_a_dangerous_button_they_asked_for_waits_for_a_yes(start) -> None:
@@ -501,7 +531,7 @@ def test_the_tool_picker_hears_which_control_fits_and_may_choose_it(start) -> No
     assert talk.link.did == [("click", "Reply", "click")]
     talk.brain.button = ""
     talk.say("close this tab")
-    assert talk.brain.ordered == "close this tab"
+    assert talk.brain.ordered == 'Recent Mac actions:\n- (just now) User: "answer this one" -> Clicked the "Reply" button in Mail.\n\nclose this tab'
 
 
 def test_a_button_that_fits_gives_way_to_what_they_meant_instead(start) -> None:
@@ -517,6 +547,44 @@ def test_an_unreadable_tool_call_does_not_lose_the_button(start) -> None:
     talk = start(Brain(("fly", "to the moon"), button="Reply"), FakeLink())
     talk.say("answer this one")
     assert talk.link.did == [("click", "Reply", "click")]
+
+
+# --- What was just done ----------------------------------------------------------------------------
+
+JUST_DONE = 'Recent Mac actions:\n- (just now) User: "click reply" -> Clicked the "Reply" button in Mail.'
+
+
+def test_what_was_just_done_on_the_mac_explains_a_follow_up(start) -> None:
+    talk = start(Brain(("mouse", 'Click the "Reply" button'), button="Reply"), FakeLink(make_screen("Reply", "Forward")))
+    talk.say("click reply")
+    talk.brain.calls, talk.brain.button = (("mouse", "Click the other one"),), "Forward"
+    assert talk.say("the other one").silent
+    assert talk.brain.heard[-1] == f"{JUST_DONE}\nUser: the other one"
+    assert talk.brain.ordered.startswith(f"{JUST_DONE}\n\nthe other one")
+    assert f"{JUST_DONE}\nThey say: the other one" in talk.brain.looked_for
+    assert talk.link.did == [("click", "Reply", "click"), ("click", "Forward", "click")]
+
+
+def test_a_click_by_gesture_also_hears_what_was_just_done(start) -> None:
+    talk = start(Brain(("mouse", 'Click the "Reply" button'), button="Reply"), FakeLink(make_screen("Reply", "Forward")))
+    talk.say("click reply")
+    talk.brain.calls = (("mouse", 'Click the "Forward" button'), ("type_text", "hi"))
+    talk.brain.button = "Forward"
+    talk.say("forward it and type hi")
+    assert f'{JUST_DONE}\nThey say: Click the "Forward" button' in talk.brain.looked_for
+
+
+def test_recent_mac_actions_show_their_age_and_clear_on_reset(start) -> None:
+    talk = start(Brain(("mouse", 'Click the "Reply" button'), button="Reply"), FakeLink())
+    talk.say("click reply")
+    talk.clock.now += 185
+    talk.say("the other one")
+    assert '(3m ago) User: "click reply"' in talk.brain.heard[-1]
+    talk.hub.reset()
+    talk.brain.looked_for.clear()
+    talk.say("the other one")
+    assert talk.brain.heard[-1] == "User: the other one" and "Recent" not in talk.brain.ordered
+    assert talk.brain.looked_for == {"They say: the other one"}
 
 
 # --- The answer to a question -----------------------------------------------------------------------
@@ -687,6 +755,23 @@ def test_after_a_question_the_rest_is_left_and_said_so(start) -> None:
     assert talk.say("delete this and close mail").reply == 'Press "Delete"?'
     talk.say("yes")
     assert talk.link.did == [("click", "Delete", "click")] and f"{NOT_DONE}: quit mail." in talk.brain.told[0]
+
+
+def test_a_question_about_what_an_order_brings_up_is_answered_once_it_is_up(start) -> None:
+    talk = start(Brain(("open_app", "calendar"), ("answer", "my next event")), FakeLink())
+    reply = talk.say("open my calendar and tell me my next event")
+    assert talk.link.did == [("open_app", "test.Calendar")]
+    assert not reply.silent and reply.reply == "There you go." and "planner" in talk.brain.asked
+    assert "Opened Calendar." in talk.brain.told[0]
+
+
+def test_a_question_is_not_answered_from_the_old_app_when_the_new_one_never_came_up(start) -> None:
+    link = FakeLink()
+    link.open_app = lambda bundle: link.did.append(("open_app", bundle))  # it launches, and stays behind Mail
+    talk = start(Brain(("open_app", "calendar"), ("answer", "my next event")), link)
+    talk.say("open my calendar and tell me my next event")
+    assert "it didn't come to the front" in talk.brain.told[0]
+    assert f'{NOT_DONE}: answer "my next event".' in talk.brain.told[0]
 
 
 def test_text_is_not_typed_into_the_old_app_when_the_new_one_never_came_up(start) -> None:
@@ -900,5 +985,6 @@ def test_no_order_puts_private_words_in_the_log(start, caplog: pytest.LogCapture
                  FakeLink(make_screen("secret", window="secret window")))
     with caplog.at_level("INFO"):
         assert talk.say("do all that").silent
-    assert len(talk.link.did) == 3
+        assert len(talk.link.did) == 3
+        talk.say("and the other secret one")
     assert not [r for r in caplog.records if r.name in ("ippoko.mac", "ippoko.local_hub") and re.search("secret", r.getMessage())]

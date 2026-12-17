@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -55,6 +56,7 @@ _JOINS = re.compile(r"[,;]|\b(?:and|then|also|plus|after|before)\b", re.IGNORECA
 FRONT_WAIT_S = 3.0  # an app that was just opened has this long to come to the front before the next step
 _SETTLE_S = {Tool.OPEN_URL: 2.0}  # before the next step reads the screen; a page needs longer than a click
 _SETTLE_DEFAULT_S = 0.4
+_RECENT_CHARS = 200
 
 _WHY = {
     MacError.NO_WINDOW: "the app in front shows no window",
@@ -78,6 +80,7 @@ _TRY = {
     Tool.NOTES: "{}",
     Tool.START_BUILD: "have this built: {}",
     Tool.MESSAGE_BUILD: 'pass on "{}"',
+    Tool.ANSWER: 'answer "{}"',
 }
 
 
@@ -153,6 +156,7 @@ class MacControl:
         self._set_volume, self._projects = set_volume, projects
         self._clock, self._pause = clock, pause
         self._asking: Asking | None = None
+        self._recent: deque[tuple[float, str, str]] = deque(maxlen=4)  # (when, what they said, what was done); never logged
         self._turn_began = threading.Event()
         self._preparing = threading.Lock()
 
@@ -220,17 +224,37 @@ class MacControl:
                         return self._click(screen, line, kind)
                 raise NotDone(changed)
 
+    # --- What was just done -----------------------------------------------------------------------
+
+    def clear_recent(self) -> None:
+        self._recent.clear()
+
+    def _recent_note(self) -> str:
+        """Last few Mac actions with their age, so the models judge whether a follow-up refers to them; empty when none."""
+        if not self._recent:
+            return ""
+        now = self._clock()
+        lines = [f'- ({_age(now - at)}) User: "{said}" -> {done}' for at, said, done in self._recent]
+        return "Recent Mac actions:\n" + "\n".join(lines)
+
     # --- Orders ------------------------------------------------------------------------------------
 
     def handle(self, said: str, last_line: str) -> Report:
         """Do what they ordered, after `last_line` from the assistant. May raise before anything was done, never after."""
+        report = self._handle(said, last_line)
+        if report.lines:
+            self._recent.append((self._clock(), said[:_RECENT_CHARS], " ".join(report.lines)[:_RECENT_CHARS]))
+        return report
+
+    def _handle(self, said: str, last_line: str) -> Report:
         self._turn_began.set()
         if (settled := self._answer(said)) is not None:
             return settled
-        if not is_order(self._brain, said, last_line):
+        recent = self._recent_note()
+        if not is_order(self._brain, said, last_line, recent):
             log.info("Order or talk: talk")
             return Report(ask_planner=True)
-        calls, fits = self._decide(said, last_line)
+        calls, fits = self._decide(said, last_line, recent)
         log.info("Order or talk: order for %s", ", ".join(call.tool.value for call in calls) or ("a button" if fits else "no tool"))
         if fits is not None and (kind := _click_meant(calls)) is not None:
             return self._press_for(said, *fits, kind)
@@ -242,11 +266,12 @@ class MacControl:
             return Report(ask_planner=True, unmet=True)
         return self._run(steps, tuple(call for call in calls if call.tool in HUB_TOOLS), said)
 
-    def _decide(self, said: str, last_line: str) -> tuple[list[Call], tuple[Screen, Line] | None]:
+    def _decide(self, said: str, last_line: str, recent: str) -> tuple[list[Call], tuple[Screen, Line] | None]:
         """The tool calls for an order, and the control in front of them that fits it best."""
-        fits = self._find_on_screen(said, last_line)
+        fits = self._find_on_screen(said, last_line, recent)
         try:
-            calls = pick_tools(self._brain, said, last_line, self._apps(), self._projects(), fits[1].text if fits else "")
+            on_screen = fits[1].text if fits else ""
+            calls = pick_tools(self._brain, said, last_line, self._apps(), self._projects(), on_screen, recent)
         except ValueError as exc:  # it says nothing against the button or an everyday action
             log.info("Tools: %s", exc)
             calls = []
@@ -256,7 +281,7 @@ class MacControl:
             calls = _settle(calls, pick_action(self._brain, said))
         return calls, fits
 
-    def _find_on_screen(self, said: str, last_line: str) -> tuple[Screen, Line] | None:
+    def _find_on_screen(self, said: str, last_line: str, recent: str) -> tuple[Screen, Line] | None:
         """The front window and the control in it that fits their words best, if one does."""
         if last_line.rstrip().endswith("?") and len(said.split()) <= _ANSWER_WORDS:
             return None
@@ -265,7 +290,7 @@ class MacControl:
         except MacLinkError as exc:
             log.debug("No screen to look at: %s", exc.error.value)
             return None
-        if screen is None or not screen.labelled or (line := pick(self._brain, list_controls(screen), said)) is None:
+        if screen is None or not screen.labelled or (line := pick(self._brain, list_controls(screen), said, recent)) is None:
             return None
         return screen, line
 
@@ -285,9 +310,10 @@ class MacControl:
         """Do the steps in order, then leave the planner its part. After one that failed or needs a yes, all the rest is left undone."""
         lines: list[str] = []
         volume = ""
+        reads_screen = any(call.tool is Tool.ANSWER for call in for_planner)  # the answer needs what the steps brought up
         for i, call in enumerate(steps):
             check_cancelled()
-            more, left = i + 1 < len(steps), (*steps[i + 1 :], *for_planner)
+            more, left = i + 1 < len(steps) or reads_screen, (*steps[i + 1 :], *for_planner)
             outcome, done = self._attempt(lambda call=call, more=more: self._do(call, said, more=more), _TRY[call.tool].format(call.value))
             if isinstance(outcome, Asking):
                 log.info("Step %d of %d (%s): asked first", i + 1, len(steps), call.tool.value)
@@ -403,11 +429,12 @@ class MacControl:
                 raise
             here, screen = None, None
         if gesture.click is not None and screen is not None and screen.labelled:
-            line = pick(self._brain, list_controls(screen), gesture.text)
+            line = pick(self._brain, list_controls(screen), gesture.text, self._recent_note())
             check_cancelled()
-            if line is None:
+            if line is not None:
+                return self._press(screen, line, gesture.click, said)
+            if computer_use.unavailable_reason(self._config):  # an icon with no name is left to the pointer model, if it runs here
                 raise NotDone(f"Nothing on the screen in {screen.app} fits that, so nothing was clicked.")
-            return self._press(screen, line, gesture.click, said)
         return self._point(gesture, here, said)
 
     def _press(self, screen: Screen, line: Line, kind: ClickKind, said: str) -> str | Asking:
@@ -568,6 +595,17 @@ def _volume_spec(change: str) -> str:
 
 def _called(line: Line) -> str:
     return f'the "{line.name[:80]}" {line.control.kind}' if line.name else f"the {line.control.kind}"
+
+
+def _age(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 5:
+        return "just now"
+    if s < 60:
+        return f"{s}s ago"
+    if s < 3600:
+        return f"{s // 60}m ago"
+    return f"{s // 3600}h ago"
 
 
 def _left_undone(left: tuple[Call, ...]) -> list[str]:
