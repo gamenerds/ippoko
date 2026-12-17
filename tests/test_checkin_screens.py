@@ -23,6 +23,24 @@ SHOTS = [
 # --- Prompt wording -----------------------------------------------------------------------------
 
 
+def test_a_screen_question_reaches_the_vision_model_with_grounding_rules() -> None:
+    from helpers import FakeLocalModel
+    from ippoko.screens import SCREEN_DESCRIBE_PROMPT
+
+    brain, sent = FakeLocalModel(""), []
+    brain._read_screen_unlocked = lambda image, prompt, max_tokens: sent.append((prompt, max_tokens)) or "  Calendar:\n Dec 18 Dentist  "
+    question = "Can you see it   coming up in my calendar or not?"
+
+    assert brain.describe_screen(Path("shot.jpg"), question=question) == "Calendar: Dec 18 Dentist"
+    brain.describe_screen(Path("shot.jpg"))
+    (focused, focused_tokens), (generic, _) = sent
+    assert '"Can you see it coming up in my calendar or not?"' in focused
+    assert "front, active window" in focused and "background window" in focused
+    assert "not visible" in focused and "Never guess, infer or invent" in focused
+    assert focused_tokens >= 350
+    assert generic == SCREEN_DESCRIBE_PROMPT
+
+
 # --- Front app / verdict ------------------------------------------------------------------------
 
 

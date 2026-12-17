@@ -16,7 +16,7 @@ from ippoko.config import IppokoConfig
 from ippoko.llama_server import LlamaServerBackend, is_llama_model_cached
 from ippoko.models import UTILITY_MODEL, LocalModelChoice, current_local_model, is_complete_mlx_snapshot
 from ippoko.music import NowPlaying, looks_like_music_noise
-from ippoko.screens import SCREEN_DESCRIBE_PROMPT, SCREEN_READ_PROMPT, parse_screen_reading
+from ippoko.screens import SCREEN_READ_PROMPT, parse_screen_reading, screen_describe_prompt
 
 log = logging.getLogger("ippoko.local_llm")
 
@@ -198,6 +198,8 @@ Assistant: Did you drink water? / User: yes -> chat"""
 
 CONTEXT_NEED_PROMPT = """A voice assistant can look at the user's screens and read a private timeline of the apps they used today. Read what the user just said (speech recognition, may be garbled) and decide what it needs to answer.
 
+It may also get the assistant's previous line; then judge the last "User:" line in light of it.
+
 Reply with exactly one word:
 screen  the user asks the assistant to look at, check, read or comment on what is on their screen, display or monitor right now
 day     the user asks how they spent their own time today: what they did, got done, worked on, how long they spent on something, where their time went, whether they were productive
@@ -220,7 +222,10 @@ I got nothing done today -> none
 how was your day -> none
 my screen time is way too high -> none
 I need a new monitor stand -> none
-tell me a joke -> none"""
+tell me a joke -> none
+Assistant: Your calendar shows a team sync at 3 PM. / User: where does it say that? -> screen
+Assistant: I can see your calendar is open on this week. / User: can you see it coming up or not? -> screen
+Assistant: Opened Calendar. / User: what's the next event on this calendar? -> screen"""
 
 
 TURN_GATE_PROMPT = """You are the turn-taking gate for voice assistant {name}. Classify the live mic transcript as ONE word:
@@ -728,9 +733,9 @@ class LocalBrain:
         out = self._look(image_path, SCREEN_READ_PROMPT, max_tokens=70)
         return parse_screen_reading(out) if out else ("", "")
 
-    def describe_screen(self, image_path: Path) -> str:
-        """What's on that screenshot in some detail, for when the user asks for an opinion on it."""
-        return " ".join(self._look(image_path, SCREEN_DESCRIBE_PROMPT, max_tokens=200).split())
+    def describe_screen(self, image_path: Path, *, question: str = "") -> str:
+        """What's on that screenshot in some detail, focused on `question` when the user asked one about it."""
+        return " ".join(self._look(image_path, screen_describe_prompt(question), max_tokens=350).split())
 
     def _look(self, image_path: Path, prompt: str, *, max_tokens: int) -> str:
         if not self.warmup():
@@ -888,9 +893,12 @@ class LocalBrain:
     def classify_setting(self, system_prompt: str, text: str, *, max_tokens: int = 12) -> str:
         return self._ask(system_prompt, text, max_tokens=max_tokens) or ""
 
-    def classify_context_need(self, text: str) -> tuple[bool, bool]:
+    def classify_context_need(self, text: str, *, last_assistant_line: str = "") -> tuple[bool, bool]:
         """Whether answering `text` needs (a look at the screens, today's activity timeline)."""
-        token = re.sub(r"[^a-z]", "", self.classify_setting(CONTEXT_NEED_PROMPT, text, max_tokens=4).lower()) if text.strip() else ""
+        if not text.strip():
+            return False, False
+        said = f"Assistant: {last_assistant_line[-240:]}\nUser: {text}" if last_assistant_line.strip() else text
+        token = re.sub(r"[^a-z]", "", self.classify_setting(CONTEXT_NEED_PROMPT, said, max_tokens=4).lower())
         return token.startswith(("screen", "both")), token.startswith(("day", "both"))
 
     def classify_route(self, text: str, project_names: list[str], *, last_assistant_line: str = "") -> tuple[str, str]:

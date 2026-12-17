@@ -188,7 +188,7 @@ def test_check_in_gets_the_timeline_only_on_a_local_hub(checkin_env, backend: st
     assert ("ask what they're working on" in prompt) is (backend == "cloud")
 
 
-def _asked_about_day(text: str) -> tuple[bool, bool]:
+def _asked_about_day(text: str, **_) -> tuple[bool, bool]:
     """The model's answer in these tests: only "what did I do today?" is about their day."""
     return False, text == "what did I do today?"
 

@@ -540,14 +540,45 @@ def test_asking_to_check_the_screen_takes_screenshots_and_gives_the_reply_what_t
     from ippoko.screens import Screenshot
 
     hub, brain = _hub(tmp_path)
-    brain.classify_context_need = lambda text: (True, False)
-    brain.describe_screen = lambda path: {"1.jpg": "A Figma mockup of a pricing page titled 'Go Pro'"}.get(path.name, "")
-    monkeypatch.setattr(
-        local_hub, "capture_screens",
-        lambda out_dir, now, **_: [Screenshot(out_dir / "1.jpg", "external monitor, their main work screen")],
-    )
+    asked, sizes = [], []
+    brain.classify_context_need = lambda text, **_: (True, False)
+
+    def describe_screen(path: Path, *, question: str = "") -> str:
+        asked.append(question)
+        return {"1.jpg": "A Figma mockup of a pricing page titled 'Go Pro'"}.get(path.name, "")
+
+    def capture_screens(out_dir: Path, now: datetime, *, max_px: int) -> list[Screenshot]:
+        sizes.append(max_px)
+        return [Screenshot(out_dir / "1.jpg", "external monitor, their main work screen")]
+
+    brain.describe_screen = describe_screen
+    monkeypatch.setattr(local_hub, "capture_screens", capture_screens)
     hub.send("Check my screen and tell me what you think about it.", now=NOW)
     assert "external monitor, their main work screen: A Figma mockup of a pricing page titled 'Go Pro'" in _last_prompt(brain)
+    assert asked == ["Check my screen and tell me what you think about it."]
+    assert sizes[0] >= 1600 > hub.config.nudges.screenshot_max_px
+
+
+def test_a_follow_up_question_is_judged_with_the_assistants_last_line(tmp_path: Path) -> None:
+    from ippoko.local_llm import CONTEXT_NEED_PROMPT
+
+    model = FakeLocalModel("screen")
+    assert model.classify_context_need("Where on the calendar does it say that?", last_assistant_line="Your calendar says 'Invalid Credentials'.") == (True, False)
+    assert model.prompts == [(CONTEXT_NEED_PROMPT, "Assistant: Your calendar says 'Invalid Credentials'.\nUser: Where on the calendar does it say that?")]
+
+    hub, brain = _hub(tmp_path, ['{"speak":"Your calendar says Invalid Credentials.","listen_mode":"conversation"}'])
+    judged: list[tuple[str, str]] = []
+    brain.classify_context_need = lambda text, *, last_assistant_line="": judged.append((text, last_assistant_line)) or (False, False)
+    hub.send("what's on my calendar?", now=NOW)
+    hub.send("Where on the calendar does it say that?", now=NOW)
+    assert judged == [("what's on my calendar?", ""), ("Where on the calendar does it say that?", "Your calendar says Invalid Credentials.")]
+
+
+def test_the_chat_prompt_has_no_example_tasks_a_small_model_could_take_as_real(tmp_path: Path) -> None:
+    prompt = build_local_hub_system_prompt(IppokoConfig(root_dir=tmp_path))
+    for leak in ("Call Ana", "Nguyen", "fix the Ippoko menu", "Fix menu"):
+        assert leak not in prompt
+    assert "Never claim you clicked, typed" in prompt
 
 
 def test_asking_to_check_the_screen_without_a_screenshot_says_it_cannot_see(
@@ -556,8 +587,8 @@ def test_asking_to_check_the_screen_without_a_screenshot_says_it_cannot_see(
     from ippoko import local_hub
 
     hub, brain = _hub(tmp_path)
-    brain.classify_context_need = lambda text: (True, False)
-    brain.describe_screen = lambda path: "anything"
+    brain.classify_context_need = lambda text, **_: (True, False)
+    brain.describe_screen = lambda path, **_: "anything"
     monkeypatch.setattr(local_hub, "capture_screens", lambda out_dir, now, **_: [])
     hub.send("look at my screen", now=NOW)
     assert "no screenshot could be read" in _last_prompt(brain)
@@ -567,7 +598,7 @@ def test_ordinary_turns_take_no_screenshot(tmp_path: Path, monkeypatch: pytest.M
     from ippoko import local_hub
 
     hub, brain = _hub(tmp_path)
-    brain.classify_context_need = lambda text: (False, False)
+    brain.classify_context_need = lambda text, **_: (False, False)
     monkeypatch.setattr(local_hub, "capture_screens", lambda *a, **k: pytest.fail("took a screenshot"))
     hub.send("what should I cook tonight?", now=NOW)
 

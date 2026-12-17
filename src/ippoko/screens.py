@@ -39,6 +39,23 @@ SCREEN_DESCRIBE_PROMPT = (
     "what the page or document is about). Be concrete and quote short bits of visible text."
 )
 
+
+def screen_describe_prompt(question: str = "") -> str:
+    """The vision prompt for a screenshot the user asked about; `question` is what they said, when there is one."""
+    if not question.strip():
+        return SCREEN_DESCRIBE_PROMPT
+    return (
+        "This is a screenshot of one of the user's displays. They asked (speech recognition, may be garbled): "
+        f"\"{' '.join(question.split())}\"\n"
+        "Answer that question directly from what is visibly written on this screenshot. Quote the exact visible "
+        "names, dates, times, titles, fields or error messages that bear on it.\n"
+        "Say which app is the front, active window and which windows are behind it, and never mix them up: text in "
+        "a background window does not belong to the front app.\n"
+        "If something they ask about is not visible on this screen, say plainly that it is not visible. Never guess, "
+        "infer or invent text or UI elements that are not there.\n"
+        "Under 180 words."
+    )
+
 @dataclass
 class Screenshot:
     path: Path

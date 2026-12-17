@@ -654,11 +654,11 @@ file_updates: list, ONLY when user asks to save/change/remember (never log argum
 "file":"pronunciations" set(word, said), remove(word)
 all, memory_review: remove(match)
 CHECK-INS: screen_activity work|non_work|unclear; judge screens, not checkboxes. Editors/terminals/T3/résumé = work; music OK; if working, cheer, never say no progress.
+GROUNDING: never invent screen text, calendar events, error messages, names or UI actions that are not in the notes above. Never claim you clicked, typed, opened or updated anything on screen unless [What already happened before your reply] says it was done.
 
-User: Add a goal to call Ana, say Nguyen as Win.
-{{"speak":"Added.","listen_mode":"conversation","file_updates":[{{"file":"goals","action":"add","text":"Call Ana"}},{{"file":"pronunciations","action":"set","word":"Nguyen","said":"Win"}}]}}
-User: Speak up, fix the Ippoko menu.
-{{"speak":"On it.","listen_mode":"conversation","volume":"up","escalate_build":{{"task":"Fix menu","project":"ippoko"}}}}"""
+Format only (placeholders, not real tasks):
+{{"speak":"<short reply>","listen_mode":"conversation"}}
+{{"speak":"<short reply>","listen_mode":"conversation","file_updates":[{{"file":"<file>","action":"<action>","text":"<what the user asked to save>"}}]}}"""
 
 
 def build_tool_planner_prompt(config: IppokoConfig) -> str:
@@ -812,8 +812,9 @@ _EXECUTED_NOTE = (
     "done: never say 'let me do that' or 'increasing volume'. If something wasn't done, say so plainly.]"
 )
 _UNMET_NOTE = (
-    "[If they just ordered something done on their Mac: no action fit it and nothing was done, so say that plainly and never "
-    "claim it. If they were just talking, ignore this.]"
+    "[If they just ordered something done on their Mac: no action fit it and nothing was done. Say plainly that you "
+    "couldn't do it. Never say or imply you clicked, typed, opened, changed or updated anything. If they were just "
+    "talking, ignore this.]"
 )
 _SEND_TO_THREAD_NOTE = (
     "[You are sending a message to the build thread \"{title}\". It can't see this chat: put the complete message for "
@@ -825,9 +826,12 @@ _BUILD_STARTED_NOTE = (
 )
 
 
+ON_REQUEST_SCREENSHOT_MIN_PX = 1600
+
 _SCREEN_NOTE = (
     "[They asked you to look at their screen. Screenshots of every display were taken just now and an on-device "
-    "model described them (you don't get the images). Answer from this, and give your honest opinion:\n{notes}]"
+    "model described them (you don't get the images). Answer only from this, and give your honest opinion. If it "
+    "doesn't show what they asked about, say you can't see it there:\n{notes}]"
 )
 _NO_SCREEN_NOTE = (
     "[They asked you to look at their screen, but no screenshot could be read just now (no Screen Recording "
@@ -1030,19 +1034,21 @@ class LocalVoiceHub:
             return ""
         return "On-device vision reading of those screenshots:\n" + "\n".join(notes)
 
-    def _context_need(self, text: str) -> tuple[bool, bool]:
-        """(look at the screens, read today's timeline): what the model says this turn needs."""
+    def _context_need(self, text: str, last_reply: str = "") -> tuple[bool, bool]:
+        """(look at the screens, read today's timeline): what the model says this turn needs, given what we last said."""
         classify = getattr(self.brain, "classify_context_need", None)
-        return classify(text) if classify is not None else (False, False)
+        return classify(text, last_assistant_line=last_reply) if classify is not None else (False, False)
 
-    def _look_at_screens(self, now: datetime) -> str:
-        """Screenshot every display and describe each one, for a user who asked what we think of their screen."""
+    def _look_at_screens(self, now: datetime, *, question: str = "") -> str:
+        """Screenshot every display and describe each one with `question` in mind, for a user who asked about their screen."""
         describe = getattr(self.brain, "describe_screen", None)
         notes: list[str] = []
         if describe is not None:
+            # Sharper than check-in shots: month grids and mail fields are small text for the vision model.
+            max_px = max(self.config.nudges.screenshot_max_px, ON_REQUEST_SCREENSHOT_MIN_PX)
             with tempfile.TemporaryDirectory(prefix="ippoko-screen-") as tmp:
-                for shot in capture_screens(Path(tmp), now, max_px=self.config.nudges.screenshot_max_px):
-                    if seen := describe(shot.path):
+                for shot in capture_screens(Path(tmp), now, max_px=max_px):
+                    if seen := describe(shot.path, question=question):
                         notes.append(f"- {shot.label}: {seen}")
         log.info("Looked at the screen on request: %d display(s) described", len(notes))
         return _SCREEN_NOTE.format(notes="\n".join(notes)) if notes else _NO_SCREEN_NOTE
@@ -1333,10 +1339,13 @@ class LocalVoiceHub:
                 turns_since_nudge = 0  # asking about goals is a nudge: the next few turns stay clear of it
             done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
             unmet_note = _UNMET_NOTE if done.unmet and plan == {} else ""
-            needs_screen, needs_day = (False, False) if proactive or done.question else self._context_need(spoken_text)
+            needs_screen, needs_day = (
+                (False, False) if proactive or done.question else self._context_need(spoken_text, self._last_reply())
+            )
             timeline = timeline_for_local_hub(self.config, now) if needs_day else ""
             day_note = _DAY_NOTE.format(timeline=timeline) if timeline else ""
-            screen_note = self._look_at_screens(now) if needs_screen else ""
+            # After `_control_mac`, so a window it just opened is the one in front.
+            screen_note = self._look_at_screens(now, question=spoken_text) if needs_screen else ""
             build_note = _BUILD_STARTED_NOTE if _escalate_build_from_output(plan) else ""
             worker = (plan or {}).get("send_to_thread")
             send_note = _SEND_TO_THREAD_NOTE.format(title=worker.title) if worker else ""
