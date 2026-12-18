@@ -55,9 +55,12 @@ struct SettleTracker {
 
     var changeThreshold = 2
     /// How long it must hold still after a change, and when nothing changed at all.
-    var postChangeQuietMs = 160, noChangeQuietMs = 320
+    var postChangeQuietMs = 160, noChangeQuietMs: Int
     private var stable: (hash: UInt64, sinceMs: Int)?
     private var sawChange = false
+
+    /// Written out because before Swift 6.4 the private properties make the automatic one private too.
+    init(noChangeQuietMs: Int = 320) { self.noChangeQuietMs = noChangeQuietMs }
 
     mutating func observe(hash: UInt64, elapsedMs: Int) -> Status {
         guard let stable else {
