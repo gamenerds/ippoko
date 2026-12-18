@@ -8,13 +8,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from helpers import FakeBrain, make_host, settings_json
+from helpers import FakeBrain, make_daemon, make_host, settings_json
 from ippoko.config import IppokoConfig, load_config
 from ippoko.local_llm import LocalBrain
 from ippoko.nudges import is_up_today
 from ippoko.scheduler import should_pester_morning
 from ippoko.voice_settings import SettingCommand, apply_setting, parse_settings
-from ippoko.wake_schedule import set_wake_time, wake_summary, wake_window
+from ippoko.wake_schedule import count_late_start_as_awake, set_wake_time, wake_summary, wake_window
 from ippoko.watcher import _is_sleep_hours
 
 
@@ -63,6 +63,56 @@ def test_one_off_after_midnight_rearms_this_morning(morning_env) -> None:
     assert reply.startswith("Okay, I'll wake you up at 8 AM this morning.")
     assert memory.load_state().awake_confirmed_date is None
     assert should_pester_morning(cfg, memory, datetime(2026, 11, 30, 8, 0)) == (True, 1)
+
+
+@pytest.mark.parametrize(
+    ("started", "rings_today"),
+    [(time(0, 30), True), (time(6, 29), True), (time(6, 30), False), (time(9, 0), False), (time(15, 0), False)],
+)
+def test_starting_after_the_wake_up_time_counts_as_awake_for_that_day_only(morning_env, started: time, rings_today: bool) -> None:
+    cfg, memory, _ = morning_env  # 6:30-11:30
+    day = datetime(2026, 11, 30)
+    count_late_start_as_awake(cfg, memory, now=datetime.combine(day, started))
+    assert memory.is_awake_confirmed(now=day) is not rings_today
+    assert should_pester_morning(cfg, memory, day.replace(hour=10))[0] is rings_today
+    assert should_pester_morning(cfg, memory, datetime(2026, 12, 1, 6, 30)) == (True, 1)
+
+
+def test_starting_before_a_later_one_off_wake_up_still_rings(morning_env) -> None:
+    cfg, memory, _ = morning_env
+    set_wake_time(cfg, memory, time(9, 0), every_day=False, now=datetime(2026, 11, 29, 23, 0))
+    count_late_start_as_awake(cfg, memory, now=datetime(2026, 11, 30, 7, 0))
+    assert should_pester_morning(cfg, memory, datetime(2026, 11, 30, 9, 0)) == (True, 1)
+
+
+@pytest.mark.parametrize(("every_day", "rings_today"), [(False, True), (True, False)])
+def test_new_wake_up_time_after_a_late_start(morning_env, every_day: bool, rings_today: bool) -> None:
+    """"Wake me at 9" rings today; moving the everyday alarm does not bring today's back."""
+    cfg, memory, _ = morning_env
+    count_late_start_as_awake(cfg, memory, now=datetime(2026, 11, 30, 7, 0))
+    set_wake_time(cfg, memory, time(9, 0), every_day=every_day, now=datetime(2026, 11, 30, 7, 5))
+    assert should_pester_morning(cfg, memory, datetime(2026, 11, 30, 9, 0))[0] is rings_today
+
+
+def test_daemon_started_late_is_awake_before_the_scheduler_runs(morning_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, memory, _ = morning_env
+    cfg.conversation.backchannels_enabled = cfg.checkin.prevent_idle_sleep = False
+    cfg.morning_pester.start_hour = cfg.morning_pester.start_minute = 0  # any time of day is after it
+
+    class SchedulerStarted(Exception):
+        pass
+
+    seen: list[bool] = []
+
+    def start() -> None:
+        seen.append(memory.is_awake_confirmed())
+        raise SchedulerStarted
+
+    d = make_daemon(cfg, memory=memory, whisper=MagicMock(), smart_turn=MagicMock(), scheduler=MagicMock(start=start))
+    monkeypatch.setattr(d, "_restore_wake_volume", lambda: None)
+    with pytest.raises(SchedulerStarted):
+        d.run_forever()
+    assert seen == [True]
 
 
 def test_one_off_works_even_with_morning_wake_ups_off(morning_env) -> None:

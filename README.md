@@ -133,6 +133,8 @@ Say a settings change and Ippoko applies it locally (`src/ippoko/voice_settings.
 | “start tracking”, “pause / stop tracking” | Activity timeline (off by default) |
 | “stop listening”, “mute yourself” | Pause mic until push-to-talk or unmute hotkey |
 
+If Ippoko starts after today's wake-up time, it counts you as awake and the alarm stays silent until tomorrow. Asking for a later wake-up today ("wake me up at 9") still rings.
+
 ## Standby (wake word only)
 
 Ippoko enters **standby** only when you ask or imply it (`"go to standby"`, `"go quiet"`, `"I wasn't talking to you"`). In standby the mic listens for the wake word only, even in `always_on` mode.

@@ -58,6 +58,17 @@ def in_wake_window(config: IppokoConfig, state: IppokoState, at: datetime) -> bo
     return wake_pending(config, state, at) and window.start <= at.time() <= window.end
 
 
+def count_late_start_as_awake(config: IppokoConfig, memory: MemoryStore, now: datetime | None = None) -> bool:
+    """Ippoko was started after today's wake-up time: the user is already up, so no alarm today."""
+    now = now or datetime.now()
+    today = now.date()
+    with memory.edit_state() as state:
+        if state.awake_confirmed_date == today.isoformat() or now.time() < wake_window(config, state, today).start:
+            return False
+        state.awake_confirmed_date = today.isoformat()
+    return True
+
+
 def spoken_clock(t: time) -> str:
     if t == time(12, 0):
         return "noon"
@@ -120,11 +131,11 @@ def _clear_once(state: IppokoState) -> None:
     state.wake_override_date = state.wake_override_time = None
 
 
-def _rearm_if_today(state: IppokoState, day: date, before: WakeWindow, now: datetime) -> None:
+def _rearm_if_today(state: IppokoState, day: date, before: WakeWindow, now: datetime, *, asked_for_today: bool) -> None:
     if day != now.date():
         return
     state.wake_pester_count, state.last_wake_pester_at, state.wake_volume_step, state.snoozed_until = 0, None, -1, None
-    if now.time() < before.start and state.awake_confirmed_date == day.isoformat():
+    if (asked_for_today or now.time() < before.start) and state.awake_confirmed_date == day.isoformat():
         state.awake_confirmed_date = None
 
 
@@ -149,14 +160,14 @@ def set_wake_time(
             set_settings(config, [("morning_pester", k, v) for k, v in values.items()], source="wake-up time")
             if not keep_once:
                 _clear_once(state)
-            _rearm_if_today(state, day, before, now)
+            _rearm_if_today(state, day, before, now, asked_for_today=False)
             extra = "" if enabled else " Morning wake-ups were off, so I turned them back on."
             return f"Done, I'll wake you up at {clock} every day.{extra}"
         if when == usual.start and enabled:
             _clear_once(state)
             return f"{clock} is already your usual wake-up time, so you're set."
         state.wake_override_date, state.wake_override_time = day.isoformat(), f"{when:%H:%M}"
-        _rearm_if_today(state, day, before, now)
+        _rearm_if_today(state, day, before, now, asked_for_today=True)
     after = f" After that it's back to your usual {spoken_clock(usual.start)}." if enabled else " Just that once, since morning wake-ups are off."
     return f"Okay, I'll wake you up at {clock} {_day_label(day, when, now)}.{after}"
 

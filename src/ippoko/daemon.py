@@ -68,7 +68,7 @@ from ippoko.tts import SpeechSynthesizer
 from ippoko.updater import mark_good
 from ippoko.voice_settings import MODES, SettingCommand, apply_setting, parse_settings, switch_model
 from ippoko.wake import FRAME_SAMPLES, FRAME_SECONDS, PREROLL_FRAMES, SAMPLE_RATE, HybridWakeDetector, WakeLog, wake_prompt
-from ippoko.wake_schedule import wake_active
+from ippoko.wake_schedule import count_late_start_as_awake, wake_active
 from ippoko.wake_train import (
     TrainingCancelled,
     WakeTrainStage,
@@ -1083,6 +1083,8 @@ class IppokoDaemon:
 
     def run_forever(self) -> None:
         self._stop_event.clear()
+        if count_late_start_as_awake(self.config, self.memory):
+            log.info("Started after today's wake-up time: counting you as awake, no alarm today")
         self._set_state(DaemonState.STARTING, "Warming up audio & voice...")
         self.whisper.warmup()
         self.smart_turn.warmup(auto_download=True)
