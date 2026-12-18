@@ -132,9 +132,10 @@ enum ScreenVision {
 
     /// Returns once the screen holds still, or after `maxMs`.
     static func waitForSettle(maxMs: Int, preferredWindowFrame: CGRect?, cursorPoint: CGPoint?, deadline: Date) throws {
-        let start = Date(), end = min(deadline, start.addingTimeInterval(Double(min(max(maxMs, 100), 4000)) / 1000))
+        let clampedMs = min(max(maxMs, 100), 4000)
+        let start = Date(), end = min(deadline, start.addingTimeInterval(Double(clampedMs) / 1000))
         let view = try DisplayView(preferredWindowFrame: preferredWindowFrame, cursorPoint: cursorPoint, maxWidth: 256)
-        var tracker = SettleTracker()
+        var tracker = SettleTracker(noChangeQuietMs: clampedMs >= 2000 ? 800 : 320)
         while Date() < end {
             let shot = Date(), hash = computeDHash(try view.capture())
             if tracker.observe(hash: hash, elapsedMs: Int(shot.timeIntervalSince(start) * 1000)) == .settled { return }

@@ -62,7 +62,7 @@ PROJECTS = "ippoko, web app, unchained"
 def plan(brain: LocalBrain) -> Plan:
     """`plan(said, last_line)`: the tool calls for what they said, none when it is talk."""
     mac = _mac(brain, FakeLink(make_screen("Reload", app="Google Chrome"), running=RUNNING))
-    return lambda said, last_line="": mac._decide(said, last_line)[0] if is_order(brain, said, last_line) else []
+    return lambda said, last_line="": mac._decide(said, last_line, "")[0] if is_order(brain, said, last_line) else []
 
 
 def _mac(brain: LocalBrain, link: FakeLink, set_volume: Callable[[str], str] = str) -> MacControl:
