@@ -1,7 +1,7 @@
 // Adapted from Benson (MIT, Kenvero): Sources/Jarvis/Hands/AccessibilityEngine.swift
 import Foundation
 
-/// Apps Ippoko never reads, clicks or types in. `PROTECTED_APP_PREFIXES` in src/ippoko/pointer/mac.py is the same list.
+/// Apps Ippoko never reads, clicks or types in, itself among them. `PROTECTED_APP_PREFIXES` in src/ippoko/pointer/mac.py is the same list.
 enum PrivacyShield {
     static let ownBundle = "com.ippoko.assistant.app"
 
@@ -46,7 +46,7 @@ enum PrivacyShield {
     }
 
     static func isProtected(appName: String, bundleID: String) -> Bool {
-        systemSecurityBundles.contains(bundleID.lowercased()) || [appName, bundleID].map(normalized).contains { name in
+        isSystemSecurityOrSelf(bundleID: bundleID) || [appName, bundleID].map(normalized).contains { name in
             sensitivePrefixes.contains { prefix in
                 name == prefix || [".", "-", " "].contains { name.hasPrefix(prefix + $0) }
             }

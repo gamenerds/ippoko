@@ -9,7 +9,10 @@
     {"type": "mac_request", "id": "a7", "op": "open_app", "within": 12, "bundle": "com.apple.Notes"},
     {"type": "mac_request", "id": "a8", "op": "quit_app", "within": 4, "bundle": "com.spotify.client"},
     {"type": "mac_request", "id": "a9", "op": "open_url", "within": 12, "url": "https://www.youtube.com"},
-    {"type": "mac_request", "id": "b1", "op": "media", "within": 4, "action": "next"}
+    {"type": "mac_request", "id": "b1", "op": "media", "within": 4, "action": "next"},
+    {"type": "mac_request", "id": "b2", "op": "menu", "within": 4, "item": "Export as PDF"},
+    {"type": "mac_request", "id": "b3", "op": "ocr_click", "within": 6, "text": "Send", "kind": "click"},
+    {"type": "mac_request", "id": "b4", "op": "wait_settle", "within": 4, "max_ms": 800}
   ],
   "replies": [
     {
@@ -28,6 +31,8 @@
       "running": [{"name": "Discord", "bundle": "com.hnc.Discord"}],
       "installed": [{"name": "Notes", "bundle": "com.apple.Notes"}, {"name": "Discord", "bundle": "com.hnc.Discord"}]
     },
-    {"type": "mac_reply", "id": "a8", "error": "still_open", "detail": ""}
+    {"type": "mac_reply", "id": "a8", "error": "still_open", "detail": ""},
+    {"type": "mac_reply", "id": "b2", "error": "", "detail": "", "matched": "File > Export as PDF…"},
+    {"type": "mac_reply", "id": "b3", "error": "", "detail": "", "matched": "Send"}
   ]
 }

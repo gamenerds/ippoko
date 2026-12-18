@@ -233,7 +233,7 @@ def unavailable_reason(config: IppokoConfig, memory: SystemMemory | None = None)
     if memory.total_bytes <= 0 or memory.total_gb >= needed:
         return ""
     return (
-        f"Dragging, and clicking in apps that don't share their button names, needs a Mac with at least {needed} GB of RAM: "
+        f"Dragging, and clicking things that have neither a name nor words on them, needs a Mac with at least {needed} GB of RAM: "
         f"the pointer model peaks near {WORKER_PEAK_GB:g} GB on top of "
         f"{config.assistant.name.strip() or 'Dopa'}'s own models, macOS and your apps. This Mac has {memory.total_gb:.0f} GB."
     )

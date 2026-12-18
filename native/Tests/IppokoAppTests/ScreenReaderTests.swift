@@ -172,12 +172,18 @@ final class ScreenReaderTests: XCTestCase {
         XCTAssertEqual(walk.names, ["Save"])
     }
 
-    func testOnlyTheFirstFewToolbarControlsAreListed() {
+    func testNextToAPageOnlyTheFirstFewToolbarControlsAreListed() {
         let last = Element("AXButton", [.text("Sixth")])
         let bar = Element("AXToolbar", (1...5).map { Element("AXButton", title: "Tool \($0)") } + [last, Element("AXGroup", [Element("AXButton", title: "Tool 7")])])
-        let walk = read([bar, toolbar(8...9), Element("AXButton", title: "Content")])
+        let page = Element("AXWebArea", [Element("AXButton", title: "Content")])
+        let walk = read([bar, toolbar(8...9), page])
         XCTAssertEqual(walk.names, ["Content", "Tool 1", "Tool 2", "Tool 3", "Tool 4", "Tool 5", "Sixth"])
         XCTAssertFalse(walk.cut)
+    }
+
+    func testANativeWindowKeepsItsWholeToolbar() {
+        let walk = read([toolbar(1...9), Element("AXButton", title: "Content")])
+        XCTAssertEqual(walk.names, ["Content"] + (1...9).map { "Tool \($0)" })
     }
 
     func testAPageAndAnOpenPopoverAreNotToolbar() {

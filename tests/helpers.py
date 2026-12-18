@@ -233,15 +233,18 @@ def make_screen(*names: str, app: str = "Mail", window: str = "Inbox", snapshot:
 class FakeLink:
     """Ippoko.app on a pretend Mac: shows `screen`, notes what it was told to do, and answers an op in `errors` with that error."""
 
-    def __init__(self, screen: Screen | None = None, *, running: tuple[str, ...] = ("Mail", "Spotify"), **errors: MacError) -> None:
+    def __init__(self, screen: Screen | None = None, *, running: tuple[str, ...] = ("Mail", "Spotify"), **errors: MacError | MacLinkError) -> None:
         self.screen = screen or make_screen("Reply", "Send", "Delete")
         self.running = [app for app in INSTALLED if app.name in running]
         self.errors = errors
         self.did: list[tuple[object, ...]] = []
+        self.ocr_texts: list[str] = []  # what can be read in the picture of the screen
+        self.settles: list[int] = []
 
     def _answer(self, op: str) -> None:
         if op in self.errors:
-            raise MacLinkError(self.errors[op])
+            error = self.errors[op]
+            raise error if isinstance(error, MacLinkError) else MacLinkError(error)
 
     def _do(self, op: str, *what: object) -> None:
         self._answer(op)
@@ -280,3 +283,18 @@ class FakeLink:
 
     def media(self, action: str) -> None:
         self._do("media", action)
+
+    def menu(self, item: str) -> str:
+        self._do("menu", item)
+        return f"File > {item}"
+
+    def ocr_click(self, text: str, kind: ClickKind) -> str:
+        self._answer("ocr_click")
+        if (found := next((shown for shown in self.ocr_texts if shown.lower() == text.lower()), None)) is None:
+            raise MacLinkError(MacError.NOT_FOUND)
+        self.did.append(("ocr_click", found, kind.value))
+        return found
+
+    def wait_settle(self, max_ms: int) -> None:
+        self._answer("wait_settle")
+        self.settles.append(max_ms)

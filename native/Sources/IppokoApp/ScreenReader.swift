@@ -100,7 +100,7 @@ struct ScreenWalk<Element: Hashable> {
     let focused: Element?
     /// Whether it can be pressed, for one whose role doesn't say.
     let supportsPress: (Element) -> Bool
-    /// The most controls listed from toolbars.
+    /// The most controls listed from toolbars next to a page. A browser's are many and seldom meant; a native app's are its buttons.
     let chromeCap: Int
     let deadline = Date().addingTimeInterval(1.5)
 
@@ -137,7 +137,7 @@ struct ScreenWalk<Element: Hashable> {
         }
         let isOverlay = Self.overlays.contains(item.role), box = item.box
         let inToolbar = !place.web && !isOverlay && (place.inToolbar || item.role == "AXToolbar")
-        let isCapped = inToolbar && chromeControls >= chromeCap
+        let isCapped = inToolbar && web > 0 && chromeControls >= chromeCap
         if isCapped, !place.inControl { return [] }
         read += 1
         if place.web { web += 1 }
@@ -285,6 +285,17 @@ enum AX {
         return ElementInfo(role: text(0), subrole: text(1), title: text(2), description: text(3), value: text(4), help: text(5), placeholder: text(6),
                            box: finite ? box : .zero, children: v[9] as? [AXUIElement] ?? [],
                            titleUIElement: CFGetTypeID(v[10]) == AXUIElementGetTypeID() ? (v[10] as! AXUIElement) : nil)
+    }
+
+    static func element(at point: CGPoint) -> AXUIElement? {
+        var hit: AXUIElement?
+        AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit)
+        return hit
+    }
+
+    static func app(_ element: AXUIElement) -> NSRunningApplication? {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success ? NSRunningApplication(processIdentifier: pid) : nil
     }
 
     static func walk(focused: AXUIElement? = nil) -> ScreenWalk<AXUIElement> {

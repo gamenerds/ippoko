@@ -118,6 +118,9 @@ def test_every_request_goes_out_as_the_file_says(app: FakeApp) -> None:
         lambda: link.quit_app("com.spotify.client"),
         lambda: link.open_url("https://www.youtube.com"),
         lambda: link.media("next"),
+        lambda: link.menu("Export as PDF"),
+        lambda: link.ocr_click("Send", ClickKind.CLICK),
+        lambda: link.wait_settle(800),
     ]
     for call, wanted in zip(calls, MESSAGES["requests"], strict=True):
         sent: list[dict] = []
@@ -134,6 +137,13 @@ def test_every_request_goes_out_as_the_file_says(app: FakeApp) -> None:
 def test_the_answer_to_this_request_is_the_one_that_counts(app: FakeApp) -> None:
     app.answers({"id": "another", "error": "failed"}, {k: v for k, v in REPLIES["a6"].items() if k != "id"})
     assert BridgeLink(lambda: app.bridge).apps().front == "Discord"
+
+
+def test_the_app_says_which_command_or_text_it_took(app: FakeApp) -> None:
+    link = BridgeLink(lambda: app.bridge)
+    for call, reply in ((lambda: link.menu("export as pdf"), "b2"), (lambda: link.ocr_click("send", ClickKind.CLICK), "b3")):
+        app.answers({k: v for k, v in REPLIES[reply].items() if k != "id"})
+        assert call() == REPLIES[reply]["matched"]
 
 
 def test_nothing_goes_out_once_the_turn_is_cancelled(app: FakeApp) -> None:

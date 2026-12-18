@@ -13,10 +13,11 @@ final class BrowserTabsTests: XCTestCase {
         }
     }
 
-    func testAskingForAPageTakesTheSitesTabThere() throws {
-        let windows = [["https://github.com/a"]]
+    func testAskingForAPageLeavesAnotherPageOfTheSiteAlone() throws {
+        let windows = [["https://github.com/a", ""]]
         for target in ["https://www.github.com/b", "https://github.com/?tab=repos", "https://github.com/#top"] {
-            XCTAssertEqual(try action(target, windows), .focus(window: 1, tab: 1, navigateTo: target), target)
+            XCTAssertEqual(try action(target, windows, active: "https://github.com/a"), .openNew, target)
+            XCTAssertEqual(try action(target, windows, active: ""), .replaceActive(url: target), target)
         }
     }
 

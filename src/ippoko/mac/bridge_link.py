@@ -11,7 +11,7 @@ from ippoko.mac.link import Apps, ClickKind, MacError, MacLinkError, Screen, dec
 
 T = TypeVar("T")
 
-READ_TIMEOUT_S = 6.0  # an app that hides its labels may need seconds to show them
+READ_TIMEOUT_S = 6.0  # an app that hides its labels may need seconds to show them, and so may reading a picture of the screen
 ACT_TIMEOUT_S = 4.0
 OPEN_TIMEOUT_S = 12.0  # macOS itself can take this long to start an app
 
@@ -50,6 +50,15 @@ class BridgeLink:
     def media(self, action: str) -> None:
         self._ask("media", action=action)
 
+    def menu(self, item: str) -> str:
+        return _decoded(_matched, self._ask("menu", item=item))
+
+    def ocr_click(self, text: str, kind: ClickKind) -> str:
+        return _decoded(_matched, self._ask("ocr_click", READ_TIMEOUT_S, text=text, kind=kind.value))
+
+    def wait_settle(self, max_ms: int) -> None:
+        self._ask("wait_settle", max_ms=max_ms)
+
     def _ask(self, op: str, timeout_s: float = ACT_TIMEOUT_S, **arguments: Any) -> dict[str, Any]:
         check_cancelled()  # a screen read or the app before this may have taken seconds
         bridge = self._bridge()
@@ -60,6 +69,10 @@ class BridgeLink:
             known = error in MacError
             raise MacLinkError(MacError(error) if known else MacError.FAILED, str(reply.get("detail") or "") if known else error)
         return reply
+
+
+def _matched(reply: dict[str, Any]) -> str:
+    return str(reply["matched"])
 
 
 def _decoded(decode: Callable[[dict[str, Any]], T], reply: dict[str, Any]) -> T:

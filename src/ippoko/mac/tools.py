@@ -74,6 +74,7 @@ class Tool(StrEnum):
     SET_VOLUME = "set_volume"
     MEDIA = "media"
     MOUSE = "mouse"
+    MENU = "menu"
     NOTES = "change_records"  # called "notes", it drew orders about the Notes app, the calendar and typing
     START_BUILD = "start_build"
     MESSAGE_BUILD = "message_build"
@@ -122,6 +123,12 @@ TOOL_SCHEMAS = [
         "gesture",
         'The whole gesture with its target, such as: Click the "Send" button / Drag the "Report" file to the "Work" folder / '
         'Scroll down until "Reviews" is visible / Scroll to the bottom',
+    ),
+    _tool(
+        Tool.MENU,
+        'Use a command from the menu bar of the front app by its name, such as "Export as PDF", "New Incognito Window" or "Show Sidebar".',
+        "item",
+        "The command's name as the menu bar shows it",
     ),
     _tool(
         Tool.NOTES,

@@ -21,7 +21,7 @@ from ippoko.mac import guard
 from ippoko.mac.actions import ACTIONS_PROMPT, is_listed_key, names_keys, pick_action, read_combo
 from ippoko.mac.apps import match_app
 from ippoko.mac.danger_prompt import DANGER_PROMPT
-from ippoko.mac.gesture import Gesture, read_gesture
+from ippoko.mac.gesture import Gesture, ocr_target, read_gesture
 from ippoko.mac.guard import Answer, Spot
 from ippoko.mac.link import App, Apps, ClickKind, MacError, MacLink, MacLinkError, Screen
 from ippoko.mac.pick import COPY_CACHE, NUMBER_CACHE, copy_prompt, number_prompt, pick
@@ -54,7 +54,9 @@ _FRONT = re.compile(r"\b(?:it|this|that|these|those|one)\b", re.IGNORECASE)  # w
 _DICTATION = re.compile(r"\W*(?:(?:ok|okay|please|now)\W+)*(?:(type)(?: in| out)?|write(?: down| out)?(?! (?:in|into|on|to|under)\b))\W+(.+)", re.IGNORECASE | re.DOTALL)
 _JOINS = re.compile(r"[,;]|\b(?:and|then|also|plus|after|before)\b", re.IGNORECASE)  # between the parts of an order
 FRONT_WAIT_S = 3.0  # an app that was just opened has this long to come to the front before the next step
-_SETTLE_S = {Tool.OPEN_URL: 2.0}  # before the next step reads the screen; a page needs longer than a click
+_SETTLE_MAX_MS = {Tool.OPEN_URL: 2500}  # the screen has this long to hold still before the next step reads it
+_SETTLE_DEFAULT_MAX_MS = 800
+_SETTLE_S = {Tool.OPEN_URL: 2.0}  # the wait when the app can't see the screen; a page needs longer than a click
 _SETTLE_DEFAULT_S = 0.4
 _RECENT_CHARS = 200
 
@@ -77,11 +79,14 @@ _TRY = {
     Tool.SET_VOLUME: "set the volume to {}",
     Tool.MEDIA: "tell the music to {}",
     Tool.MOUSE: "{}",
+    Tool.MENU: 'use menu "{}"',
     Tool.NOTES: "{}",
     Tool.START_BUILD: "have this built: {}",
     Tool.MESSAGE_BUILD: 'pass on "{}"',
     Tool.ANSWER: 'answer "{}"',
 }
+_CLICKED = {ClickKind.CLICK: "Clicked", ClickKind.DOUBLE: "Double-clicked", ClickKind.RIGHT: "Right-clicked"}
+_CLICK_VERB = {ClickKind.CLICK: "Click", ClickKind.DOUBLE: "Double-click", ClickKind.RIGHT: "Right-click"}
 
 
 @dataclass(frozen=True)
@@ -118,11 +123,27 @@ class Point:
 
 
 @dataclass(frozen=True)
+class Menu:
+    item: str
+
+
+@dataclass(frozen=True)
+class OcrPress:
+    """Click these words where they are written on the screen."""
+
+    text: str
+    kind: ClickKind
+
+
+type Act = Press | Keys | Quit | Point | Menu | OcrPress
+
+
+@dataclass(frozen=True)
 class Asking:
     """The open question: only a yes to it, in time and at the same place, does `act`."""
 
     question: str
-    act: Press | Keys | Quit | Point
+    act: Act
     place: Place | None  # None when no Ippoko.app is connected to say
     until: float
     left: tuple[Call, ...] = ()  # the parts of the order after this one
@@ -218,6 +239,14 @@ class MacControl:
                 return self._press_keys(combo, here.app)
             case Quit(app):
                 return self._quit(app)
+            case Menu(item):
+                return self._use_menu(item, here.app)
+            case OcrPress(text, kind):
+                if (line := self._click_text(text, kind)) is not None:
+                    return line
+                if computer_use.unavailable_reason(self._config):
+                    raise NotDone(f'"{text}" isn\'t on the screen, so nothing was clicked.')
+                return computer_use.run(f'{_CLICK_VERB[kind]} "{text}"', self._config)
             case Press(text, spot, kind):
                 for line in list_controls(screen):
                     if line.text == text and guard.look_around(line, screen) == spot:
@@ -325,8 +354,16 @@ class MacControl:
             if call.tool is Tool.SET_VOLUME:
                 volume = _volume_spec(call.value)
             if more:
-                self._pause(_SETTLE_S.get(call.tool, _SETTLE_DEFAULT_S))
+                self._settle(call.tool)
         return Report(tuple(lines), volume=volume, ask_planner=bool(for_planner), silent=not for_planner)
+
+    def _settle(self, tool: Tool) -> None:
+        """Wait for what `tool` did to show, so the next step doesn't read the old screen."""
+        try:
+            self._link.wait_settle(_SETTLE_MAX_MS.get(tool, _SETTLE_DEFAULT_MAX_MS))
+        except MacLinkError as exc:
+            log.debug("Can't see the screen settle: %s", exc.error.value)
+            self._pause(_SETTLE_S.get(tool, _SETTLE_DEFAULT_S))
 
     def _attempt[T](self, step: Callable[[], T], what: str) -> tuple[T | str, bool]:
         """What a step returned and True, or the line that says why it didn't happen and False."""
@@ -337,7 +374,7 @@ class MacControl:
         except MacLinkError as exc:
             log.info("Ippoko.app answered %s", exc.error.value)
             if exc.error is MacError.NO_PERMISSION:
-                return computer_use.blocked_line(("accessibility",)), False
+                return computer_use.blocked_line(("screen_recording" if exc.detail == "screen_recording" else "accessibility",)), False
             return f"Couldn't {what}: {_WHY[exc.error]}.", False
         except Exception as exc:
             log.warning("A step failed (%s)", type(exc).__name__)
@@ -395,6 +432,14 @@ class MacControl:
                 return self._control_media(value)
             case Tool.MOUSE:
                 return self._use_mouse(value, said)
+            case Tool.MENU:
+                spot = Spot(value, "menu item", (), ())
+                if not guard.is_dangerous(self._brain, spot):
+                    return self._use_menu(value, self._link.apps().front)
+                if not self._asked_for(said, spot):
+                    raise NotDone(f'The menu command "{value}" can\'t be taken back, and they didn\'t clearly ask for that, so nothing was done.')
+                here, _ = self._look()
+                return self._ask(f'Use menu "{value}" in {here.app}?', Menu(value), here)
         raise AssertionError(call.tool)
 
     def _control_media(self, action: str) -> str:
@@ -433,16 +478,41 @@ class MacControl:
             check_cancelled()
             if line is not None:
                 return self._press(screen, line, gesture.click, said)
-            if computer_use.unavailable_reason(self._config):  # an icon with no name is left to the pointer model, if it runs here
-                raise NotDone(f"Nothing on the screen in {screen.app} fits that, so nothing was clicked.")
-        return self._point(gesture, here, said)
+        if gesture.click is not None and (target := ocr_target(gesture)):
+            outcome = self._ocr_click(target, gesture.click, here, said)
+            if outcome is not None:
+                return outcome
+        if gesture.click is not None and screen is not None and screen.labelled and computer_use.unavailable_reason(self._config):
+            raise NotDone(f"Nothing on the screen in {screen.app} fits that, so nothing was clicked.")
+        return self._point(gesture, here, said)  # such as an icon with no name
+
+    def _ocr_click(self, text: str, kind: ClickKind, here: Place | None, said: str) -> str | Asking | None:
+        """Click words written on the screen, or ask first when that can't be taken back. None when they aren't there."""
+        spot = Spot(text, "button", (), ())
+        if kind is ClickKind.RIGHT or not guard.is_dangerous(self._brain, spot):
+            return self._click_text(text, kind)
+        if self._asked_for(said, spot):
+            return self._ask(f'{_CLICK_VERB[kind]} "{text}"?', OcrPress(text, kind), here)
+        raise NotDone(f'Nothing was clicked: "{text}" can\'t be taken back, and they didn\'t clearly ask for that.')
+
+    def _click_text(self, text: str, kind: ClickKind) -> str | None:
+        """None when the words aren't on the screen, or the app can't look and the pointer model can."""
+        try:
+            return f'{_CLICKED[kind]} "{self._link.ocr_click(text, kind)}" on screen.'
+        except MacLinkError as exc:
+            if exc.error is MacError.NO_PERMISSION and computer_use.unavailable_reason(self._config):
+                raise  # nothing else here can find it, so they should hear what to turn on
+            if exc.error not in (MacError.NOT_FOUND, MacError.NO_PERMISSION, MacError.NO_ANSWER):
+                raise
+            log.info("No text to click: %s", exc.error.value)
+            return None
 
     def _press(self, screen: Screen, line: Line, kind: ClickKind, said: str) -> str | Asking:
         """Click it, or ask first when that can't be taken back."""
         spot = guard.look_around(line, screen)
         if kind is ClickKind.RIGHT or not guard.is_dangerous(self._brain, spot):
             return self._click(screen, line, kind)
-        if guard.names(said, spot) or guard.wants(self._brain, said):
+        if self._asked_for(said, spot):
             return self._ask(guard.click_question(line, spot), Press(line.text, spot, kind), _place(screen))
         raise NotDone(
             f"Nothing was clicked: the closest match in {screen.app} was {_called(line)}, which can't be taken back, and they didn't "
@@ -451,8 +521,7 @@ class MacControl:
 
     def _click(self, screen: Screen, line: Line, kind: ClickKind) -> str:
         self._link.click(screen.snapshot, line.control.id, kind)
-        verb = {ClickKind.CLICK: "Clicked", ClickKind.DOUBLE: "Double-clicked", ClickKind.RIGHT: "Right-clicked"}[kind]
-        return f"{verb} {_called(line)} in {screen.app}."
+        return f"{_CLICKED[kind]} {_called(line)} in {screen.app}."
 
     def _point(self, gesture: Gesture, here: Place | None, said: str) -> str | Asking:
         if computer_use.unavailable_reason(self._config):
@@ -470,12 +539,18 @@ class MacControl:
 
     # --- Helpers -----------------------------------------------------------------------------------
 
-    def _ask(self, question: str, act: Press | Keys | Quit | Point, place: Place | None) -> Asking:
+    def _asked_for(self, said: str, spot: Spot) -> bool:
+        return guard.names(said, spot) or guard.wants(self._brain, said)
+
+    def _ask(self, question: str, act: Act, place: Place | None) -> Asking:
         return Asking(question, act, place, self._clock() + QUESTION_LASTS_S)
 
     def _quit(self, app: App) -> str:
         self._link.quit_app(app.bundle)
         return f"Quit {app.name}."
+
+    def _use_menu(self, item: str, app: str) -> str:
+        return f'Used "{self._link.menu(item)}" in {app}.'
 
     def _press_keys(self, combo: str, app: str) -> str:
         self._link.press_keys(combo)
@@ -545,7 +620,7 @@ def _may_be_everyday(calls: list[Call], said: str, fits: bool) -> bool:
             return True
         case Tool.QUIT_APP:
             return _is_guess(calls[0], said) and bool(_FRONT.search(said))
-        case Tool.PRESS_KEYS:
+        case Tool.PRESS_KEYS | Tool.MENU:
             return _is_guess(calls[0], said)
         case Tool.MOUSE:
             gesture = read_gesture(calls[0].value)
@@ -556,9 +631,11 @@ def _may_be_everyday(calls: list[Call], said: str, fits: bool) -> bool:
 
 
 def _is_guess(call: Call, said: str) -> bool:
-    """Keys or an app that they didn't name."""
+    """Keys, an app or a menu command that they didn't name."""
     if call.tool is Tool.PRESS_KEYS:
         return not names_keys(said, read_combo(call.value))
+    if call.tool is Tool.MENU:
+        return not _words(call.value) <= _words(said)
     return call.tool in (Tool.QUIT_APP, Tool.OPEN_APP) and _words(call.value).isdisjoint(_words(said))
 
 

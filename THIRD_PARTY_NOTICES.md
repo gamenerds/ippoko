@@ -30,12 +30,15 @@ limitations under the License.
 - Source: https://github.com/kenveroworks/benson
 - License: MIT License
 
-These files in `native/Sources/IppokoApp/` include code adapted from Benson's `Sources/Jarvis/Hands/`:
+These files in `native/Sources/IppokoApp/` include code adapted from Benson's `Sources/Jarvis/Hands/`, and `Sources/Jarvis/Security/` where noted:
 
 - `PrivacyShield.swift`, and the same list of apps in `src/ippoko/pointer/mac.py`, from `AccessibilityEngine.swift` (`PrivacyAppPolicy`).
 - `ScreenReader.swift`, from `AccessibilityEngine.swift`: what is on top read first, the toolbar limit, the press checks, and Save and Open panels.
 - `MacActions.swift`, from `InputInjector.swift`: line breaks in chat apps, and pasting that puts the clipboard back.
 - `BrowserTabs.swift`, from `SystemToolsEngine.swift`: finding and reusing an open browser tab.
+- `MacMenuBar.swift`, from `AccessibilityEngine.swift`: reading the menu bar and using its commands.
+- `ScreenVision.swift`, from `ScreenVisionEngine.swift` and `Security/PrivacyRedactor.swift`: finding text in a picture of the screen, and telling when
+  the screen holds still.
 
 MIT License
 

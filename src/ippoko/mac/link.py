@@ -15,12 +15,12 @@ from typing import Any, Protocol
 
 
 class MacError(StrEnum):
-    NO_PERMISSION = "no_permission"  # Device Control and Data Access (Accessibility before macOS 27) is off
+    NO_PERMISSION = "no_permission"  # off; `detail` is "screen_recording", or else the name of Device Control and Data Access
     NO_WINDOW = "no_window"  # the front app shows no window
     CHANGED = "changed"  # the control is gone, or is no longer what `read_screen` said
     COVERED = "covered"  # another window is on top of it
     NO_FIELD = "no_field"  # the cursor is not in a text field
-    NOT_FOUND = "not_found"  # no such app, key or direction
+    NOT_FOUND = "not_found"  # no such app, key, direction, menu command or text on the screen
     STILL_OPEN = "still_open"  # the app was asked to quit and hasn't, for example to ask about unsaved work
     FAILED = "failed"  # anything else; `detail` says what
     NO_ANSWER = "no_answer"  # made here: the app is not connected, or did not answer in time
@@ -115,6 +115,15 @@ class MacLink(Protocol):
 
     def media(self, action: str) -> None:
         """Press the `play`, `next` or `previous` media key. `play` also pauses."""
+
+    def menu(self, item: str) -> str:
+        """Use a menu bar command of the front app. Returns where it was, such as `File > Export as PDF…`."""
+
+    def ocr_click(self, text: str, kind: ClickKind) -> str:
+        """Click words that can be read on the screen. Returns the words as they are written there."""
+
+    def wait_settle(self, max_ms: int) -> None:
+        """Until the screen holds still, at most `max_ms` (100 to 4000)."""
 
 
 def decode_screen(reply: dict[str, Any]) -> Screen:

@@ -9,19 +9,19 @@ enum BrowserTabAction: Equatable {
 enum BrowserTabMatcher {
     private static let blankPages = ["about:blank", "chrome://newtab", "brave://newtab", "arc://newtab", "favorites://"]
 
-    /// A tab that already shows the address, else one on the same site, else a blank tab in front. Asking for a whole site
-    /// keeps the page its tab is on.
+    /// A tab that already shows the address, else a blank tab in front. Asking for a whole site takes any tab on it and keeps
+    /// the page that is there; asking for one page never replaces another.
     static func chooseAction(windows: [[String]], activeURL: String, targetURL: URL) -> BrowserTabAction {
         guard !windows.isEmpty else { return .openNew }
         let target = targetURL.absoluteString, targetSite = site(targetURL)
+        let isRoot = ["", "/"].contains(targetURL.path) && targetURL.query == nil && targetURL.fragment == nil
         func find(_ matches: (String) -> Bool) -> (window: Int, tab: Int)? {
             for (window, tabs) in windows.enumerated() {
                 if let tab = tabs.firstIndex(where: matches) { return (window + 1, tab + 1) }
             }
             return nil
         }
-        if let (window, tab) = find({ $0 == target }) ?? find({ URL(string: $0).flatMap(site) == targetSite }) {
-            let isRoot = ["", "/"].contains(targetURL.path) && targetURL.query == nil && targetURL.fragment == nil
+        if let (window, tab) = find({ $0 == target }) ?? (isRoot ? find({ URL(string: $0).flatMap(site) == targetSite }) : nil) {
             return .focus(window: window, tab: tab, navigateTo: isRoot ? nil : target)
         }
         let active = activeURL.lowercased()

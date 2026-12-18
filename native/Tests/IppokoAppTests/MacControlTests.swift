@@ -19,6 +19,7 @@ final class MacControlTests: XCTestCase {
             .pressKeys(try XCTUnwrap(KeyPress("shift+cmd+t"))), .typeText("see you tomorrow"), .apps,
             .openApp(bundle: "com.apple.Notes"), .quitApp(bundle: "com.spotify.client"),
             .openURL(try XCTUnwrap(URL(string: "https://www.youtube.com"))), .media(.next),
+            .menu(item: "Export as PDF"), .ocrClick(text: "Send", .click), .waitSettle(maxMs: 800),
         ])
     }
 
@@ -33,6 +34,7 @@ final class MacControlTests: XCTestCase {
             "a3": .done,
             "a6": .apps(front: "Discord", running: [discord], installed: [MacApp(name: "Notes", bundle: "com.apple.Notes"), discord]),
             "a8": .failure(MacFailure(error: .stillOpen)),
+            "b2": .matched("File > Export as PDF…"), "b3": .matched("Send"),
         ]
         for example in try examples("replies") {
             let id = try XCTUnwrap(example["id"] as? String)
@@ -55,6 +57,11 @@ final class MacControlTests: XCTestCase {
         XCTAssertEqual(error(["op": "open_url", "url": "youtube.com"]), .failed)
         XCTAssertNil(error(["op": "open_url", "url": "HTTP://example.com/a?b=c"]))
         XCTAssertEqual(error(["op": "click", "snapshot": 1]), .failed)
+        XCTAssertEqual(error(["op": "menu", "item": " "]), .failed)
+        XCTAssertEqual(error(["op": "ocr_click", "text": "", "kind": "click"]), .failed)
+        XCTAssertEqual(error(["op": "ocr_click", "text": "Send", "kind": "triple"]), .failed)
+        for ms in [99, 4001] { XCTAssertEqual(error(["op": "wait_settle", "max_ms": ms]), .failed) }
+        for ms in [100, 4000] { XCTAssertNil(error(["op": "wait_settle", "max_ms": ms])) }
         XCTAssertEqual(error(["op": "reboot"]), .failed)
         XCTAssertEqual(error([:]), .failed)
     }
@@ -72,6 +79,21 @@ final class MacControlTests: XCTestCase {
     func testOnlyAppsAndAddressesWorkWithoutPermission() throws {
         let free = try examples("requests").filter { try !MacRequest($0).needsPermission }.compactMap { $0["op"] as? String }
         XCTAssertEqual(free, ["apps", "open_app", "quit_app", "open_url"])
+    }
+
+    func testOnlyWhatLooksAtThePictureNeedsScreenRecording() throws {
+        let needs = try examples("requests").reduce(into: [String: MacPermissions]()) { $0[try XCTUnwrap($1["op"] as? String)] = try MacRequest($1).requiredPermissions }
+        XCTAssertEqual(needs["ocr_click"], [.accessibility, .screenRecording])
+        XCTAssertEqual(needs["wait_settle"], .screenRecording)
+        XCTAssertEqual(needs.filter { $0.value.contains(.screenRecording) }.count, 2)
+        XCTAssertEqual(needs["menu"], .accessibility)
+    }
+
+    func testSaysThatScreenRecordingIsMissing() throws {
+        try XCTSkipIf(CGPreflightScreenCaptureAccess(), "it is on here")
+        let reply = MacControl().answer(["id": "1", "op": "wait_settle", "within": 4.0, "max_ms": 100], received: Date())
+        XCTAssertEqual(reply["error"] as? String, "no_permission")
+        XCTAssertEqual(reply["detail"] as? String, "screen_recording")
     }
 
     func testThePermissionIsCalledWhatThisMacOSCallsIt() {

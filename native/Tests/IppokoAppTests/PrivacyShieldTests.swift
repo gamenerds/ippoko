@@ -25,6 +25,7 @@ final class PrivacyShieldTests: XCTestCase {
             XCTAssertTrue(PrivacyShield.isSystemSecurityOrSelf(bundleID: bundle), bundle)
         }
         XCTAssertTrue(PrivacyShield.isSystemSecurityOrSelf(bundleID: "com.ippoko.assistant.app"))
+        XCTAssertTrue(isProtected("Ippoko", "com.ippoko.assistant.app"))
         XCTAssertFalse(PrivacyShield.isSystemSecurityOrSelf(bundleID: "com.1password.1password"))
     }
 

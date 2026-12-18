@@ -14,6 +14,10 @@ _DIRECTIONS = ("top", "bottom", "up", "down")  # "scroll up to the top" goes to 
 _PLAIN_SCROLL_WORDS = frozenset(
     "scroll up down top bottom to the very all way of on in a bit little lot more further this page window screen until is visible".split()
 )
+_CONTROL_NOUNS = "button|link|tab|item|option|icon|menu|checkbox|switch|field"
+_CLICK_TARGET_RE = re.compile(rf"(?:double-|right-)?click(?: on)?(?: the)?\s+(.+?)(?:\s+(?:{_CONTROL_NOUNS}))*", re.IGNORECASE)
+_QUOTED_RE = re.compile(r""""([^"]+)"|'(.+)'""")
+_POINTING_WORDS = frozenset(f"it this that these those here there the one first second third last other x {_CONTROL_NOUNS.replace('|', ' ')}".split())
 
 
 @dataclass(frozen=True)
@@ -47,3 +51,16 @@ def read_gesture(instruction: str) -> Gesture | None:
         if re.match(rf"{verb.replace('-', '[- ]')}\b", text, re.IGNORECASE) and len(text) > len(verb):
             return Gesture(verb, verb + text[len(verb) :])
     return None
+
+
+def ocr_target(gesture: Gesture) -> str:
+    """The words to look for on the screen to click there; "" when the gesture names none that could be written on it."""
+    if gesture.click is None or (found := _CLICK_TARGET_RE.fullmatch(gesture.text)) is None:
+        return ""
+    target = found[1]
+    if quoted := _QUOTED_RE.fullmatch(target):
+        target = quoted[1] or quoted[2]
+    elif re.search(r"\"|(?<!\w)'", target):  # the x next to "Invoice" is not "Invoice"
+        return ""
+    words = re.findall(r"\w+", target.lower())
+    return "" if sum(map(len, words)) < 2 or _POINTING_WORDS.issuperset(words) else target.strip()

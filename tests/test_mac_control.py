@@ -28,8 +28,8 @@ from ippoko.mac import guard
 from ippoko.mac.actions import ACTIONS, ACTIONS_PROMPT
 from ippoko.mac.apps import match_app
 from ippoko.mac.danger_prompt import DANGER_PROMPT
-from ippoko.mac.gesture import read_gesture
-from ippoko.mac.link import App, Box, MacError, Text
+from ippoko.mac.gesture import ocr_target, read_gesture
+from ippoko.mac.link import App, Box, MacError, MacLinkError, Text
 from ippoko.mac.pick import COPY_CACHE, NUMBER_CACHE
 from ippoko.mac.screen_list import list_controls
 from ippoko.mac.tools import GATE_PROMPT, TOOLS_CACHE, parse_calls
@@ -160,6 +160,7 @@ def test_a_reminder_goes_to_the_planner_and_the_rest_of_the_order_is_done_here(s
         (("type_text", "see you\ntomorrow\n"), ("type_text", "see you tomorrow"), "Typed"),
         (("media", "pause"), ("media", "play"), "Pressed the play and pause media key."),
         (("media", "next"), ("media", "next"), "Pressed the next media key."),
+        (("menu", "Export as PDF"), ("menu", "Export as PDF"), 'Used "File > Export as PDF" in Mail.'),
         (("mouse", "Scroll down"), ("scroll", "down"), "Scrolled down."),
         (("mouse", "Scroll up to the top of the page"), ("scroll", "top"), "Scrolled to the top."),
     ],
@@ -731,7 +732,135 @@ def test_keys_that_delete_or_send_wait_for_a_yes(start, keys: str, judged: str, 
     assert talk.link.did == [("press_keys", keys)]
 
 
+def test_a_menu_command_they_did_not_name_gives_way_to_the_list_of_everyday_actions(start) -> None:
+    beyond = "turn Wi-Fi, Bluetooth, notifications or do not disturb on or off"
+    talk = start(Brain(("menu", "System Preferences..."), action=beyond), FakeLink())
+    talk.say("turn off the wifi")
+    assert talk.link.did == []
+    talk.brain.calls, talk.brain.action = (("menu", "New Private Window"),), "open a new window"
+    talk.say("open a new private window")
+    assert talk.link.did == [("menu", "New Private Window")], "they said its name"
+
+
+def test_a_menu_command_that_cannot_be_undone_waits_for_a_yes(start) -> None:
+    talk = start(Brain(("menu", "Empty Trash"), wants="no"), FakeLink())
+    assert talk.say("use the menu to empty trash").reply == 'Use menu "Empty Trash" in Mail?' and talk.link.did == []
+    talk.say("yes")
+    assert talk.link.did == [("menu", "Empty Trash")]
+    talk.say("tidy up")
+    assert talk.link.did == [("menu", "Empty Trash")] and talk.hub.mac._asking is None, "they never asked for that"
+
+
+def test_a_yes_to_a_menu_command_does_nothing_in_another_window(start) -> None:
+    talk = start(Brain(("menu", "Empty Trash")), FakeLink())
+    talk.say("empty trash")
+    talk.link.screen = make_screen("Reply", window="Another email", snapshot=2)
+    talk.say("yes")
+    assert talk.link.did == []
+
+
+# --- Words that are only in the picture ----------------------------------------------------------------
+
+UNNAMED = make_screen("", "", app="Figma")
+
+
+def _shows(link: FakeLink, *texts: str) -> FakeLink:
+    link.ocr_texts = list(texts)
+    return link
+
+
+@pytest.mark.parametrize("screen", [UNNAMED, make_screen("Reply", app="Figma")], ids=["no button has a name", "none of the names fits"])
+@pytest.mark.parametrize(("gesture", "kind"), [("Click", "click"), ("Double-click", "double"), ("Right-click", "right")])
+def test_words_on_the_screen_are_clicked_on_a_mac_too_small_for_the_pointer_model(start, screen, gesture: str, kind: str) -> None:
+    talk = start(Brain(("mouse", f'{gesture} the "Share" button')), _shows(FakeLink(screen), "Share"))
+    assert talk.say("the share button").silent
+    assert talk.link.did == [("ocr_click", "Share", kind)]
+
+
+def test_words_are_read_only_after_no_button_fits_and_before_the_pointer_model(start, pointed: list[str]) -> None:
+    talk = start(Brain(("mouse", 'Click the "Reply" button'), button="Reply"), _shows(FakeLink(), "Reply"))
+    talk.say("click reply")
+    assert talk.link.did == [("click", "Reply", "click")]
+    talk.brain.button = ""
+    talk.say("click reply")
+    assert talk.link.did[1:] == [("ocr_click", "Reply", "click")] and pointed == []
+
+
+@pytest.mark.parametrize("error", [MacError.NOT_FOUND, MacLinkError(MacError.NO_PERMISSION, "screen_recording"), MacError.NO_ANSWER])
+def test_the_pointer_model_takes_over_when_no_such_words_are_read(start, pointed: list[str], error) -> None:
+    talk = start(Brain(("mouse", "Click the red circle"), wants="no"), FakeLink(UNNAMED, ocr_click=error))
+    assert talk.say("click the red circle").silent
+    assert pointed == ["Click the red circle"] and talk.link.did == []
+
+
+def test_a_click_the_app_refused_is_not_tried_again_by_the_pointer_model(start, pointed: list[str]) -> None:
+    talk = start(Brain(("mouse", 'Click the "Share" button'), wants="no"), FakeLink(UNNAMED, ocr_click=MacError.FAILED))
+    assert not talk.say("click share").silent
+    assert pointed == [], "a protected app was on top of it"
+
+
+def test_without_screen_recording_a_small_mac_says_what_to_turn_on(start) -> None:
+    link = FakeLink(UNNAMED, ocr_click=MacLinkError(MacError.NO_PERMISSION, "screen_recording"))
+    talk = start(Brain(("mouse", 'Click the "Share" button')), link)
+    talk.say("click share")
+    assert cu.blocked_line(("screen_recording",)) in talk.brain.told[0]
+
+
+def test_dangerous_words_wait_for_a_yes_unless_it_only_opens_a_menu(start) -> None:
+    talk = start(Brain(("mouse", 'Click the "Delete" button')), _shows(FakeLink(UNNAMED), "Delete"))
+    assert talk.say("delete it").reply == 'Click "Delete"?' and talk.link.did == []
+    talk.say("yes")
+    assert talk.link.did == [("ocr_click", "Delete", "click")]
+    talk.brain.calls = (("mouse", 'Right-click the "Delete" button'),)
+    talk.say("right click delete")
+    assert talk.link.did[1:] == [("ocr_click", "Delete", "right")]
+
+
+def test_dangerous_words_they_did_not_ask_for_are_held_back(start, pointed: list[str]) -> None:
+    talk = start(Brain(("mouse", 'Click the "Delete" button'), wants="no"), _shows(FakeLink(UNNAMED), "Delete"))
+    talk.say("favorite the second one")
+    assert talk.link.did == [] and pointed == [] and talk.hub.mac._asking is None
+
+
+def test_a_yes_to_dangerous_words_does_nothing_in_another_window(start, pointed: list[str]) -> None:
+    talk = start(Brain(("mouse", 'Click the "Delete" button')), _shows(FakeLink(UNNAMED), "Delete"))
+    talk.say("delete it")
+    talk.link.screen = make_screen("", "", app="Figma", window="Another file", snapshot=2)
+    talk.say("yes")
+    assert talk.link.did == [] and pointed == []
+
+
+def test_after_a_yes_the_pointer_model_still_finds_what_cannot_be_read(start, pointed: list[str]) -> None:
+    talk = start(Brain(("mouse", 'Click the "Delete" button')), FakeLink(UNNAMED))
+    talk.say("delete it")
+    assert pointed == []
+    talk.say("yes")
+    assert pointed == ['Click "Delete"']
+
+
 # --- Several parts ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("first", [("press_keys", "cmd+a"), ("open_url", "https://example.com")], ids=["keys", "a page"])
+def test_the_next_part_waits_until_the_screen_holds_still(start, first: tuple[str, str]) -> None:
+    steps = Brain(first, ("type_text", "hi"))
+    talk = start(steps, FakeLink())
+    talk.say("press command a, then type hi")
+    assert len(talk.link.settles) == 1 and talk.clock.now == 0, "no fixed wait, and none after the last part"
+    for error in (MacLinkError(MacError.NO_PERMISSION, "screen_recording"), MacError.FAILED, MacError.NO_ANSWER):
+        blind = start(steps, FakeLink(wait_settle=error))
+        blind.say("press command a, then type hi")
+        assert blind.clock.now == (2.0 if first[0] == "open_url" else 0.4)
+        assert blind.link.did == talk.link.did, "it goes on all the same"
+
+
+def test_a_page_gets_longer_to_hold_still_than_a_click(start) -> None:
+    talk = start(Brain(("press_keys", "cmd+a"), ("open_url", "https://example.com"), ("type_text", "hi")), FakeLink())
+    talk.say("press command a, then open example and type hi")
+    keys, page = talk.link.settles
+    assert keys < page
+
+
 
 
 def test_the_parts_are_done_in_order_without_a_word(start) -> None:
@@ -806,9 +935,6 @@ def test_with_no_app_connected_the_pointer_still_works_and_the_rest_says_so(star
     talk.brain.calls = (("quit_app", "spotify"),)
     talk.say("close spotify")
     assert talk.link.did == [] and "Couldn't quit spotify: Ippoko.app didn't answer." in talk.brain.told[0]
-
-
-UNNAMED = make_screen("", "", app="Figma")
 
 
 def test_an_app_without_button_names_is_left_to_the_pointer_model(start, pointed: list[str]) -> None:
@@ -937,6 +1063,35 @@ def test_of_two_equal_apps_the_running_one_is_meant_and_else_neither() -> None:
 def test_one_gesture_is_read_in_the_pointer_models_wording(instruction: str, read: str | None) -> None:
     gesture = read_gesture(instruction)
     assert (gesture and gesture.text) == read
+
+
+@pytest.mark.parametrize(
+    ("instruction", "words"),
+    [
+        ('Click the "Send" button', "Send"),
+        ("Click on the 'Don't Save' button", "Don't Save"),
+        ('Double-click "Holiday photos"', "Holiday photos"),
+        ('Click the "Close" button', "Close"),
+        ('Click the "OK" button', "OK"),
+        ("Click Reply", "Reply"),
+        ("Right-click on the Export as PDF menu item", "Export as PDF"),
+        ("Click Don't Save", "Don't Save"),
+        ("Click the Відповісти button", "Відповісти"),
+        ("Click it", ""),
+        ("Click the button", ""),
+        ("Click the first one", ""),
+        ("Click the other one", ""),
+        ("Click the x", ""),
+        ('Click the "+" button', ""),
+        ('Click the x on the "Gmail" tab', ""),
+        ('Click the second "Delete" button', ""),
+        ('Click "Delete" next to "Invoice"', ""),
+        ('Drag the "Report" file to the "Work" folder', ""),
+        ('Scroll down until "Reviews" is visible', ""),
+    ],
+)
+def test_the_words_to_look_for_are_those_written_on_the_target(instruction: str, words: str) -> None:
+    assert ocr_target(read_gesture(instruction)) == words
 
 
 @pytest.mark.parametrize(("gesture", "direction"), [("Scroll down a bit", "down"), ('Scroll down until "Reviews" is visible', ""),
