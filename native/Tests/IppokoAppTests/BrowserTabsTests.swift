@@ -1,0 +1,56 @@
+@testable import IppokoApp
+import XCTest
+
+final class BrowserTabsTests: XCTestCase {
+    private func action(_ target: String, _ windows: [[String]], active: String = "https://example.com/") throws -> BrowserTabAction {
+        BrowserTabMatcher.chooseAction(windows: windows, activeURL: active, targetURL: try XCTUnwrap(URL(string: target)))
+    }
+
+    func testAskingForASiteKeepsThePageItsTabIsOn() throws {
+        let windows = [["https://example.com/", "https://www.youtube.com/watch?v=1"]]
+        for target in ["https://youtube.com", "https://www.youtube.com/", "http://YouTube.com"] {
+            XCTAssertEqual(try action(target, windows), .focus(window: 1, tab: 2, navigateTo: nil), target)
+        }
+    }
+
+    func testAskingForAPageTakesTheSitesTabThere() throws {
+        let windows = [["https://github.com/a"]]
+        for target in ["https://www.github.com/b", "https://github.com/?tab=repos", "https://github.com/#top"] {
+            XCTAssertEqual(try action(target, windows), .focus(window: 1, tab: 1, navigateTo: target), target)
+        }
+    }
+
+    func testPrefersTheTabThatAlreadyShowsThePage() throws {
+        let target = "https://github.com/b"
+        XCTAssertEqual(try action(target, [["https://github.com/a"], ["https://x.com/", target]]), .focus(window: 2, tab: 2, navigateTo: target))
+    }
+
+    func testCountsWindowsAndTabsFromOneFrontFirst() throws {
+        let windows = [[], ["https://a.com/", "https://b.com/"], ["https://b.com/", "https://c.com/"]]
+        XCTAssertEqual(try action("https://b.com", windows), .focus(window: 2, tab: 2, navigateTo: nil))
+        XCTAssertEqual(try action("https://c.com", windows), .focus(window: 3, tab: 2, navigateTo: nil))
+    }
+
+    func testABlankTabInFrontIsUsed() throws {
+        for blank in ["", "about:blank", "chrome://newtab/", "brave://newtab/", "arc://newtab", "favorites://"] {
+            XCTAssertEqual(try action("https://x.com/home", [[blank]], active: blank), .replaceActive(url: "https://x.com/home"), blank)
+        }
+        XCTAssertEqual(try action("https://b.com", [["", "https://b.com/"]], active: ""), .focus(window: 1, tab: 2, navigateTo: nil), "an open tab comes first")
+    }
+
+    func testOpensATabForAnythingElse() throws {
+        for other in ["https://notgithub.com/", "https://gist.github.com/", "https://example.com/?u=github.com", "http://github.com:8080/", "file:///github.com", "not an address"] {
+            XCTAssertEqual(try action("https://github.com", [[other]]), .openNew, other)
+        }
+        XCTAssertEqual(try action("https://github.com", [], active: ""), .openNew, "no window to use")
+    }
+
+    func testAddressesReachAHandlerAsTheyAre() throws {
+        let script = try XCTUnwrap(NSAppleScript(source: "on echo(a, b)\nreturn {b, a}\nend echo"))
+        let address = "https://x.com/\"} & (do shell script \"id\") & {\""
+        let reply = BrowserTabs.call("echo", [.init(int32: 7), .init(string: address)], in: script)
+        XCTAssertEqual(reply?.atIndex(1)?.stringValue, address)
+        XCTAssertEqual(reply?.atIndex(2)?.int32Value, 7)
+        XCTAssertNil(BrowserTabs.call("missing", [], in: script))
+    }
+}

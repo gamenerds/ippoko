@@ -123,6 +123,74 @@ final class MacControlTests: XCTestCase {
         XCTAssertEqual(String(decoding: typed, as: UTF16.self), "one two three four five")
     }
 
+    func testKnowsWhichAppsSendOnReturn() {
+        for name in ["Slack", "Discord", "\u{200E}WhatsApp", "Messages", " telegram ", "Telegram Lite", "ChatGPT", "Microsoft Teams"] {
+            XCTAssertTrue(Input.isChatApp(name), name)
+        }
+        for name in ["Notes", "Terminal", "Slacker", "Microsoft Word", ""] { XCTAssertFalse(Input.isChatApp(name), name) }
+        XCTAssertFalse(Input.isChatApp(nil))
+    }
+
+    func testOnlyAChatAppGetsLineBreaks() {
+        let text = "one\r\ntwo\n\nthree\tfour"
+        XCTAssertEqual(Input.lines(text, appName: "Slack"), ["one", "two", "", "three\tfour"])
+        XCTAssertEqual(Input.pastable(Input.lines(text, appName: "Slack")), "one\ntwo\n\nthree four")
+        XCTAssertEqual(Input.pastable(Input.lines(text, appName: "Terminal")), "one two  three four")
+    }
+
+    // MARK: The clipboard
+
+    private func withClipboard(_ items: [[String: Data]], _ body: (NSPasteboard) -> Void) {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        pasteboard.writeObjects(items.map { types in
+            let item = NSPasteboardItem()
+            for (type, data) in types { item.setData(data, forType: .init(type)) }
+            return item
+        })
+        body(pasteboard)
+    }
+
+    private let text = NSPasteboard.PasteboardType.string
+
+    func testPastingPutsTheClipboardBack() {
+        let html = Data("<b>mine</b>".utf8)
+        withClipboard([["public.utf8-plain-text": Data("mine".utf8), "public.html": html], ["public.utf8-plain-text": Data("second".utf8)]]) { pasteboard in
+            var pasted: String?
+            XCTAssertTrue(Clipboard.lend("dictated", on: pasteboard) { pasted = pasteboard.string(forType: text) })
+            XCTAssertEqual(pasted, "dictated")
+            XCTAssertEqual(pasteboard.pasteboardItems?.map { $0.string(forType: text) }, ["mine", "second"])
+            XCTAssertEqual(pasteboard.pasteboardItems?.first?.data(forType: .html), html)
+        }
+        withClipboard([]) { pasteboard in
+            XCTAssertTrue(Clipboard.lend("dictated", on: pasteboard) {})
+            XCTAssertNil(pasteboard.string(forType: text))
+        }
+    }
+
+    func testSomethingCopiedWhilePastingIsKept() {
+        withClipboard([["public.utf8-plain-text": Data("mine".utf8)]]) { pasteboard in
+            XCTAssertTrue(Clipboard.lend("dictated", on: pasteboard) {
+                pasteboard.clearContents()
+                pasteboard.setString("newer", forType: text)
+            })
+            XCTAssertEqual(pasteboard.string(forType: text), "newer")
+        }
+    }
+
+    func testAClipboardThatCannotBeKeptIsLeftAlone() {
+        let plain = Data("mine".utf8)
+        for item in [["public.utf8-plain-text": plain, "org.nspasteboard.ConcealedType": Data()], ["public.movie": plain],
+                     ["com.apple.pasteboard.promised-file-url": plain], ["public.png": Data(count: 5 * 1024 * 1024 + 1)]] {
+            withClipboard([item]) { pasteboard in
+                let before = pasteboard.changeCount
+                XCTAssertFalse(Clipboard.lend("dictated", on: pasteboard) { XCTFail("pasted over \(item.keys)") })
+                XCTAssertEqual(pasteboard.changeCount, before)
+            }
+        }
+    }
+
     func testScrollsMostOfAPageOrToTheEnd() {
         func total(_ direction: ScrollDirection) -> Int { direction.steps(height: 1000).map(Int.init).reduce(0, +) }
         XCTAssertEqual(total(.up), 800)

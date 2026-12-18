@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 
 /// src/ippoko/mac/link.py says what each error, request and reply means.
 enum MacError: String {
@@ -108,11 +109,10 @@ enum MacPermission {
 /// Carries out what the brain asks, one request at a time and off the main thread: an app that hangs holds up each
 /// Accessibility call until it times out.
 final class MacControl {
-    private static let ownBundle = "com.ippoko.assistant.app"
-
     private let queue = DispatchQueue(label: "com.ippoko.mac-control", qos: .userInitiated)
     private let labels = LabelSwitch()
     private let installed = InstalledApps()
+    private let browserTabs = BrowserTabs()
     private var observers: [NSObjectProtocol] = []
     /// The app the user was in before Ippoko's own window or orb took the front.
     private var lastFront: NSRunningApplication?
@@ -126,7 +126,7 @@ final class MacControl {
     init(lastSnapshot: Int = Int(Date().timeIntervalSince1970)) { self.lastSnapshot = lastSnapshot }
 
     func start() {
-        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), AX.timeout)
         func observe(_ name: Notification.Name, _ handler: @escaping (MacControl, NSRunningApplication) -> Void) {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
                 guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
@@ -197,10 +197,7 @@ final class MacControl {
         case .readScreen: return .screen(try readScreen())
         case .click(let snapshot, let control, let kind): try click(snapshot, control, kind)
         case .scroll(let direction): try scroll(direction)
-        case .pressKeys(let key):
-            try bringForward()
-            try checkStillWanted()
-            Input.press(key)
+        case .pressKeys(let key): try pressKeys(key)
         case .typeText(let text): try type(text)
         case .media(let key): Input.press(key)
         case .apps:
@@ -208,7 +205,10 @@ final class MacControl {
             return .apps(front: frontApp?.localizedName ?? "", running: running.compactMap(Self.listed), installed: installed.list())
         case .openApp(let bundle): try open(bundle)
         case .quitApp(let bundle): try quit(bundle)
-        case .openURL(let url): try wait { NSWorkspace.shared.open(url, configuration: .init(), completionHandler: $0) }
+        case .openURL(let url):
+            if browserTabs.openOrReuse(url, front: frontApp) { break }
+            try checkStillWanted()
+            try wait { NSWorkspace.shared.open(url, configuration: .init(), completionHandler: $0) }
         }
         return .done
     }
@@ -217,17 +217,25 @@ final class MacControl {
 
     private var frontApp: NSRunningApplication? {
         let front = NSWorkspace.shared.frontmostApplication
-        return front?.bundleIdentifier == Self.ownBundle ? lastFront.flatMap { $0.isTerminated ? nil : $0 } : front
+        return front?.bundleIdentifier == PrivacyShield.ownBundle ? lastFront.flatMap { $0.isTerminated ? nil : $0 } : front
+    }
+
+    private func isProtected(_ app: NSRunningApplication) -> Bool {
+        PrivacyShield.isProtected(appName: app.localizedName ?? "", bundleID: app.bundleIdentifier ?? "")
+    }
+
+    private func checkNotProtected() throws {
+        if let app = frontApp, isProtected(app) { throw MacFailure(error: .failed, detail: "protected app") }
     }
 
     private func cameToFront(_ app: NSRunningApplication) {
-        guard app.bundleIdentifier != Self.ownBundle else { return }
+        guard app.bundleIdentifier != PrivacyShield.ownBundle else { return }
         lastFront = app
         askAhead(app)
     }
 
     private func askAhead(_ app: NSRunningApplication) {
-        guard labels.isOn, MacPermission.isOn else { return }
+        guard labels.isOn, MacPermission.isOn, !isProtected(app) else { return }
         let pid = app.processIdentifier
         if labels.isChromeBased(pid, bundle: app.bundleURL) {
             if let shown = AX.look(AXUIElementCreateApplication(pid)), shown.walk.web > 0 { return }
@@ -242,7 +250,7 @@ final class MacControl {
 
     /// Keys go to whatever is in front, so Ippoko's own window hands the front back first.
     private func bringForward() throws {
-        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.ownBundle else { return }
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == PrivacyShield.ownBundle else { return }
         guard let app = frontApp else { throw MacFailure(error: .noWindow) }
         DispatchQueue.main.async {
             NSApp.yieldActivation(to: app)
@@ -266,6 +274,7 @@ final class MacControl {
     // MARK: Reading
 
     private func readScreen() throws -> MacScreen {
+        try checkNotProtected()
         guard let app = frontApp else { throw MacFailure(error: .noWindow) }
         let front = AX.frontWindow(AXUIElementCreateApplication(app.processIdentifier))
         guard let (window, walk) = look(app) else { throw MacFailure(error: .noWindow) }
@@ -298,6 +307,7 @@ final class MacControl {
     // MARK: Acting
 
     private func click(_ snapshot: Int, _ control: Int, _ kind: ClickKind) throws {
+        try checkNotProtected()
         guard let shot = snapshots.first(where: { $0.id == snapshot }), shot.controls.indices.contains(control) else {
             throw MacFailure(error: .changed, detail: "that screen is no longer remembered")
         }
@@ -320,16 +330,22 @@ final class MacControl {
             throw MacFailure(error: .changed, detail: "another window is in front now")
         }
         if let point { return Input.click(point, kind) }
-        var actions: CFArray?
-        AXUIElementCopyActionNames(now.element, &actions)
         // Pressing a field doesn't put the cursor in it.
-        guard kind == .click, now.kind != .field, (actions as? [String])?.contains(kAXPressAction) == true else { throw MacFailure(error: .covered) }
+        guard kind == .click, now.kind != .field, AX.supportsPress(now.element) else { throw MacFailure(error: .covered) }
         let error = AXUIElementPerformAction(now.element, kAXPressAction as CFString)
         // A button that opens a menu answers only after the menu closes, so no answer in time is not a failure.
         guard error == .success || error == .cannotComplete else { throw MacFailure(error: .failed, detail: "press error \(error.rawValue)") }
     }
 
+    private func pressKeys(_ key: KeyPress) throws {
+        try checkNotProtected()
+        try bringForward()
+        try checkStillWanted()
+        Input.press(key)
+    }
+
     private func scroll(_ direction: ScrollDirection) throws {
+        try checkNotProtected()
         try bringForward()
         guard let app = frontApp, let (window, walk) = AX.look(AXUIElementCreateApplication(app.processIdentifier)) else {
             throw MacFailure(error: .noWindow)
@@ -340,6 +356,9 @@ final class MacControl {
     }
 
     private func type(_ text: String) throws {
+        // A password field has the keyboard, in whatever app.
+        if IsSecureEventInputEnabled() { throw MacFailure(error: .noField, detail: "secure input active") }
+        try checkNotProtected()
         try bringForward()
         guard let app = frontApp else { throw MacFailure(error: .noField) }
         let element = AXUIElementCreateApplication(app.processIdentifier)
@@ -348,13 +367,14 @@ final class MacControl {
             throw MacFailure(error: .noField)
         }
         try checkStillWanted()
-        Input.type(text)
+        try checkNotProtected()  // another app can have come to the front meanwhile
+        Input.type(text, appName: app.localizedName ?? "")
     }
 
     // MARK: Apps
 
     private static func listed(_ app: NSRunningApplication) -> MacApp? {
-        guard let name = app.localizedName, let bundle = app.bundleIdentifier, bundle != ownBundle else { return nil }
+        guard let name = app.localizedName, let bundle = app.bundleIdentifier, bundle != PrivacyShield.ownBundle else { return nil }
         return MacApp(name: name, bundle: bundle)
     }
 
@@ -376,7 +396,7 @@ final class MacControl {
         throw MacFailure(error: .failed, detail: "\(failure.domain) \(failure.code)")  // its text can hold the address
     }
 
-    static func canQuit(_ bundle: String) -> Bool { ![ownBundle, "com.apple.finder"].contains(bundle) }
+    static func canQuit(_ bundle: String) -> Bool { ![PrivacyShield.ownBundle, "com.apple.finder"].contains(bundle) }
 
     private func quit(_ bundle: String) throws {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)

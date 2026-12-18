@@ -22,13 +22,13 @@ private final class Element: Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
 }
 
-private func newWalk(focused: Element? = nil) -> ScreenWalk<Element> {
-    ScreenWalk(info: \.info, visibleChildren: \.visible, focused: focused)
+private func newWalk(focused: Element? = nil, supportsPress: @escaping (Element) -> Bool = { _ in false }) -> ScreenWalk<Element> {
+    ScreenWalk(info: \.info, visibleChildren: \.visible, focused: focused, supportsPress: supportsPress)
 }
 
-private func read(_ children: [Element], focused: Element? = nil) -> ScreenWalk<Element> {
+private func read(_ children: [Element], focused: Element? = nil, supportsPress: @escaping (Element) -> Bool = { _ in false }) -> ScreenWalk<Element> {
     let window = Element("AXWindow", children)
-    var walk = newWalk(focused: focused)
+    var walk = newWalk(focused: focused, supportsPress: supportsPress)
     walk.visit(window, in: .init(clip: window.info.box))
     return walk
 }
@@ -153,6 +153,100 @@ final class ScreenReaderTests: XCTestCase {
     func testWebContentIsCountedOnlyInsideAPage() {
         XCTAssertEqual(read([Element("AXGroup", [Element("AXWebArea")])]).web, 0, "a page that hides its content")
         XCTAssertEqual(read([Element("AXWebArea", [Element("AXGroup", [.text("Hi")])])]).web, 2)
+    }
+
+    // MARK: What is on top, toolbars, and controls that don't say they are
+
+    private func toolbar(_ names: ClosedRange<Int>) -> Element { Element("AXToolbar", names.map { Element("AXButton", title: "Tool \($0)") }) }
+
+    func testWhatIsOnTopIsReadFirstAndToolbarsLast() {
+        let sheet = Element("AXSheet", [Element("AXButton", title: "Save")])
+        let walk = read([toolbar(1...1), Element("AXButton", title: "First"), sheet, Element("AXGroup", [Element("AXButton", title: "Second")])])
+        XCTAssertEqual(walk.names, ["Save", "First", "Second", "Tool 1"])
+    }
+
+    func testASheetListedTwiceIsReadOnce() {
+        let sheet = Element("AXSheet", [Element("AXButton", title: "Save")]), window = Element("AXWindow", [sheet])
+        var walk = newWalk()
+        for root in [sheet, window] { walk.visit(root, in: .init(clip: root.info.box)) }
+        XCTAssertEqual(walk.names, ["Save"])
+    }
+
+    func testOnlyTheFirstFewToolbarControlsAreListed() {
+        let last = Element("AXButton", [.text("Sixth")])
+        let bar = Element("AXToolbar", (1...5).map { Element("AXButton", title: "Tool \($0)") } + [last, Element("AXGroup", [Element("AXButton", title: "Tool 7")])])
+        let walk = read([bar, toolbar(8...9), Element("AXButton", title: "Content")])
+        XCTAssertEqual(walk.names, ["Content", "Tool 1", "Tool 2", "Tool 3", "Tool 4", "Tool 5", "Sixth"])
+        XCTAssertFalse(walk.cut)
+    }
+
+    func testAPageAndAnOpenPopoverAreNotToolbar() {
+        let buttons = (1...8).map { Element("AXButton", title: "\($0)") }
+        XCTAssertEqual(read([Element("AXWebArea", [Element("AXToolbar", buttons)])]).controls.count, 8)
+        XCTAssertEqual(read([Element("AXToolbar", [Element("AXPopover", buttons)])]).controls.count, 8)
+    }
+
+    func testPlainElementsThatCanBePressedAreButtons() {
+        let small = CGRect(x: 10, y: 10, width: 100, height: 30)
+        let card = Element("AXGroup", description: "Open chat", box: small, [.text("Anna")])
+        let icon = Element("AXImage", title: "Emoji", box: small), link = Element.text("Show more")
+        let unnamed = Element("AXGroup", box: small), page = Element("AXGroup", title: "Page", box: CGRect(x: 0, y: 0, width: 400, height: 300))
+        let dot = Element("AXImage", title: "Dot", box: CGRect(x: 10, y: 10, width: 3, height: 3)), plain = Element.text("Just text")
+        let walk = read([card, icon, link, unnamed, page, dot, plain], supportsPress: [card, icon, link, unnamed, page, dot].contains)
+        XCTAssertEqual(walk.kinds, ["button", "button", "button"])
+        XCTAssertEqual(walk.names, ["Open chat", "Emoji", "Show more"])
+        XCTAssertEqual(walk.texts.map(\.text), ["Anna", "Show more", "Just text"])
+    }
+
+    func testPartsOfAControlAreNotControlsOfTheirOwn() {
+        let label = Element.text("Send"), icon = Element("AXImage", title: "Plane", box: label.info.box)
+        XCTAssertEqual(read([Element("AXButton", [label, icon])], supportsPress: [label, icon].contains).names, ["Send"])
+    }
+
+    func testAsksOnlySoManyElementsWhetherTheyCanBePressed() {
+        let texts = (0..<200).map { Element.text("Word \($0)") }
+        var asked = 0
+        let walk = read(texts) { _ in
+            asked += 1
+            return true
+        }
+        XCTAssertEqual(asked, 90)
+        XCTAssertEqual(walk.controls.count, 90)
+        XCTAssertEqual(walk.texts.count, 200)
+    }
+
+    func testAPasswordFieldIsNeverAskedNorNamed() {
+        let secret = "hunter2", beside = Element.text(secret)
+        let field = Element("AXGroup", subrole: "AXSecureTextField", title: secret, value: secret, box: CGRect(x: 0, y: 0, width: 100, height: 20))
+        let known = Element("AXTextField", subrole: "AXSecureTextField", value: secret)
+        known.info.titleUIElement = beside
+        let walk = read([field, known]) { _ in
+            XCTFail("asked a password field")
+            return true
+        }
+        XCTAssertEqual(walk.names, [""])
+        XCTAssertEqual(walk.texts, [])
+    }
+
+    func testTheTextBesideAControlNamesIt() {
+        func control(_ role: String, title: String = "", beside: Element, _ children: [Element] = []) -> Element {
+            let element = Element(role, title: title, children)
+            element.info.titleUIElement = beside
+            return element
+        }
+        let walk = read([
+            control("AXTextField", beside: .text("Subject:")), control("AXPopUpButton", beside: .text("Repeat:")),
+            control("AXButton", title: "Own", beside: .text("Other")), control("AXButton", beside: .text(""), [.text("Inside")]),
+            control("AXCheckBox", beside: Element("AXTextField", value: "typed by the user")),
+        ])
+        XCTAssertEqual(walk.names, ["Subject:", "Repeat:", "Own", "Inside", ""])
+    }
+
+    func testAPressableGroupIsFoundAgain() {
+        let card = Element("AXGroup", title: "Open chat", box: CGRect(x: 10, y: 10, width: 100, height: 30))
+        let was = read([card]) { $0 == card }.controls[0]
+        var walk = newWalk { $0 == card }
+        XCTAssertEqual(walk.again(was)?.name, "Open chat")
     }
 
     // MARK: Finding a control again before clicking it

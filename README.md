@@ -45,7 +45,7 @@ An always-on, natural-conversation macOS voice assistant and ADHD accountability
 4. **Approve macOS permissions when prompted:**
    - **Microphone:** required for voice capture.
    - **Screen Recording:** optional; required only if you keep screen-aware check-ins (`nudges.capture_screens = true`) or enable the local Activity Timeline.
-   - **Automation (Spotify / Apple Music):** optional; used to ignore song lyrics while music plays.
+   - **Automation (Spotify / Apple Music / your browser):** optional; used to ignore song lyrics while music plays, and to go to a website's open tab in Safari, Chrome, Brave or Arc instead of opening another.
 
 ## Local models
 
@@ -181,7 +181,8 @@ Tell Ippoko what to do on your Mac in your own words, one thing or several at on
 
 A small on-device model decides whether you gave an order or were just talking, and which action you meant. It always looks at the names of the buttons in the front window first, so "go back to the inbox" finds the link that does it. Everyday actions without a button, such as undo, save, zoom or scroll, come from a list in `src/ippoko/mac/actions.py`; any other keyboard shortcut is pressed only if you name its keys, as in "press command K". In apps that don't share those names, and for dragging, Steelman Labs' Dexter-1 0.8B model finds the target by eye and moves the mouse. An order that gets done happens on screen without a word. Ippoko speaks only when it needs a yes first, when something couldn't be done, or when the order also had a part off the screen, such as saving a note or starting a build.
 
-- **It asks first:** before anything that deletes, sends or pays, Ippoko says what it is about to do, such as *Press "Delete", the 2nd of 5, next to "Invoice"?* Only a clear yes within a minute does it, and only if the screen is still the same. It also asks before quitting an app, unless you named it or said "quit". If you didn't ask for anything like that, it doesn't press the button and tells you so. Typing never presses return.
+- **It asks first:** before anything that deletes, sends or pays, Ippoko says what it is about to do, such as *Press "Delete", the 2nd of 5, next to "Invoice"?* Only a clear yes within a minute does it, and only if the screen is still the same. It also asks before quitting an app, unless you named it or said "quit". If you didn't ask for anything like that, it doesn't press the button and tells you so. Typing never presses return; a line break in a chat app is Shift+Return.
+- **Apps it leaves alone:** password managers, authenticators, Signal, crypto wallets and macOS security prompts. Ippoko doesn't read, click or type in them, and the Dexter model sees the screen without them.
 - **On by default:** turn it off in **Settings → Computer Use → Control this Mac by voice**, or set `[computer_use] enabled = false` in `config.toml`. Dragging, and clicking in apps that don't share their button names, needs a Mac with about 16 GB of RAM. `timeout_s` (15) caps one gesture of the Dexter model, and `idle_minutes` (5) is how long it stays loaded after your last command.
 - **Permissions:** Device Control and Data Access (called Accessibility before macOS 27), in System Settings → Privacy & Security, for Ippoko. The Dexter model also needs Screen Recording. Ippoko says which one is missing and does nothing without it.
 - **Memory:** the Dexter model runs in its own process, separate from the voice models, and it is loaded only while you use it. That process holds about 0.9 GB and peaks near 2 GB during a gesture. Ippoko starts it only when about 4 GB is free, and otherwise tells you so. The first command after it unloads takes a few seconds longer.

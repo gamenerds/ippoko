@@ -109,7 +109,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>NSMicrophoneUsageDescription</key>
     <string>Ippoko uses the microphone with Apple hardware echo cancellation for natural always-on voice conversations.</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Ippoko checks what is playing in Spotify and Apple Music so it ignores song lyrics while you listen to music.</string>
+    <string>Ippoko checks what is playing in Spotify and Apple Music so it ignores song lyrics while you listen to music, and goes to a browser tab you already have open when you ask for a website.</string>
 </dict>
 </plist>
 PLIST

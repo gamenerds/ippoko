@@ -115,14 +115,42 @@ enum Input {
         }
     }
 
-    static func type(_ text: String) {
-        for chunk in typed(text) {
-            for down in [true, false] {
-                let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
-                event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                post(event, pause: 0.005)
+    static let inlineTypingMaxUTF16 = 120
+    /// Return sends the message in these.
+    static let chatAppsRequiringShiftReturn: Set<String> = ["slack", "discord", "whatsapp", "messages", "telegram", "chatgpt", "microsoft teams"]
+
+    static func isChatApp(_ appName: String?) -> Bool {
+        // WhatsApp's name starts with an invisible direction mark, which counts as a control character.
+        let name = (appName ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
+        return chatAppsRequiringShiftReturn.contains { name == $0 || name.hasPrefix($0 + " ") }
+    }
+
+    /// Long text is pasted in one go, when the clipboard can be put back after it.
+    static func type(_ text: String, appName: String = "") {
+        let lines = lines(text, appName: appName)
+        if text.utf16.count > inlineTypingMaxUTF16, Clipboard.lend(pastable(lines), while: {
+            press(KeyPress("cmd+v")!)
+            Thread.sleep(forTimeInterval: 0.18)  // the app reads the clipboard after it gets the keys
+        }) { return }
+        for (i, line) in lines.enumerated() {
+            if i > 0 { press(KeyPress("shift+return")!) }
+            for chunk in typed(line) {
+                for down in [true, false] {
+                    let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
+                    event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+                    post(event, pause: 0.005)
+                }
             }
         }
+    }
+
+    /// Only a chat app gets line breaks: elsewhere one can submit a form or run a command, so `typed` makes it a space.
+    static func lines(_ text: String, appName: String) -> [String] {
+        isChatApp(appName) ? text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init) : [text]
+    }
+
+    static func pastable(_ lines: [String]) -> String {
+        lines.map { String(decoding: typed($0).joined(), as: UTF16.self) }.joined(separator: "\n")
     }
 
     /// One event carries at most 20 UTF-16 units. A character that moves the cursor or sends the message becomes a space.
@@ -150,6 +178,51 @@ enum Input {
         event?.flags = flags
         event?.post(tap: .cghidEventTap)
         Thread.sleep(forTimeInterval: pause)
+    }
+}
+
+/// Adapted from Benson (MIT, Kenvero): Sources/Jarvis/Hands/InputInjector.swift
+enum Clipboard {
+    private static let maxBytes = 5 * 1024 * 1024
+    private static let media: Set<String> = ["public.movie", "public.audio", "public.mpeg-4", "com.apple.quicktime-movie"]
+    /// Password managers mark what they copy with the first; clipboard managers don't record the second.
+    private static let concealed = "org.nspasteboard.ConcealedType", transient = "org.nspasteboard.TransientType"
+
+    /// Puts `text` on the clipboard during `paste`, then puts back what was there unless something else was copied since.
+    /// False, with nothing changed, when what is there can't be kept.
+    static func lend(_ text: String, on pasteboard: NSPasteboard = .general, while paste: () -> Void) -> Bool {
+        guard let before = saved(pasteboard) else { return false }
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: .init(transient))
+        pasteboard.clearContents()
+        let isSet = pasteboard.writeObjects([item]), ours = pasteboard.changeCount
+        if isSet { paste() }
+        if pasteboard.changeCount == ours {
+            pasteboard.clearContents()
+            pasteboard.writeObjects(before)
+        }
+        return isSet
+    }
+
+    /// Copies of the items, or nil when one is a password, too big, or only a promise of data its app has yet to make.
+    static func saved(_ pasteboard: NSPasteboard) -> [NSPasteboardItem]? {
+        var copies: [NSPasteboardItem] = [], bytes = 0
+        for item in pasteboard.pasteboardItems ?? [] {
+            let copy = NSPasteboardItem(), names = item.types.map(\.rawValue)
+            if names.contains(concealed) { return nil }
+            for (type, name) in zip(item.types, names) {
+                let isSpare = name == "public.tiff" && names.contains("public.png")
+                if isSpare || media.contains(name) || name.lowercased().contains("promise") { continue }
+                guard let data = item.data(forType: type) else { continue }
+                bytes += data.count
+                if bytes > maxBytes { return nil }
+                copy.setData(data, forType: type)
+            }
+            if copy.types.isEmpty { return nil }
+            copies.append(copy)
+        }
+        return copies
     }
 }
 

@@ -58,7 +58,87 @@ USER_EVENTS = (
     Quartz.kCGEventOtherMouseDragged,
     Quartz.kCGEventScrollWheel,
 )
+# Apps a play never sees: system security prompts, password managers, private messengers and wallets. Lowercase names and
+# bundle ids; native/Sources/IppokoApp/PrivacyShield.swift has the same list.
+PROTECTED_APP_PREFIXES = (
+    "com.apple.securityagent",
+    "com.apple.localauthentication.uiagent",
+    "com.apple.coreservicesuiagent",
+    "com.apple.keychainaccess",
+    "passwords",
+    "com.apple.passwords",
+    "icloud passwords",
+    "keychain access",
+    "1password",
+    "1password7",
+    "1password8",
+    "com.1password",
+    "com.agilebits.onepassword",
+    "com.agilebits.onepassword4",
+    "com.agilebits.onepassword7",
+    "bitwarden",
+    "com.bitwarden",
+    "keepass",
+    "keepass2",
+    "keepassxc",
+    "org.keepassxc",
+    "dashlane",
+    "com.dashlane",
+    "lastpass",
+    "com.lastpass",
+    "proton pass",
+    "protonpass",
+    "me.proton.pass",
+    "ch.protonmail.pass",
+    "enpass",
+    "in.sinew.enpass",
+    "roboform",
+    "com.siber.roboform",
+    "nordpass",
+    "com.nordpass",
+    "com.nordsec.nordpass",
+    "keeper",
+    "keeperpasswordmanager",
+    "com.callpod",
+    "com.keepersecurity",
+    "authy",
+    "com.authy",
+    "com.twilio.authy",
+    "ente auth",
+    "ente_auth",
+    "io.ente.auth",
+    "yubico authenticator",
+    "com.yubico",
+    "strongbox",
+    "com.strongboxsafe",
+    "com.markmcguill.strongbox",
+    "macpass",
+    "com.hicknhacksoftware.macpass",
+    "secrets",
+    "com.outercorner.secrets",
+    "signal",
+    "org.whispersystems.signal-desktop",
+    "ledger live",
+    "ledger wallet",
+    "com.ledger.live",
+    "trezor suite",
+    "io.trezor.trezorsuite",
+    "exodus",
+    "com.exodus",
+    "io.exodus",
+    "phantom",
+    "app.phantom",
+    "electrum",
+    "org.electrum",
+)
 TAP_DISABLED = (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput)
+
+
+def is_protected_app(app_name: str, bundle_id: str) -> bool:
+    names = [name.lower().rstrip("/").rpartition("/")[2].removesuffix(".app").strip() for name in (app_name, bundle_id)]
+    return any(
+        name == prefix or name.startswith((f"{prefix}.", f"{prefix}-", f"{prefix} ")) for name in names for prefix in PROTECTED_APP_PREFIXES
+    )
 
 
 def missing_permissions(*, prompt: bool) -> tuple[str, ...]:
@@ -275,7 +355,10 @@ class ScreenStream:
         config.setPixelFormat_(Quartz.kCVPixelFormatType_32BGRA)
         config.setQueueDepth_(QUEUE_DEPTH)
         config.setShowsCursor_(True)
-        content_filter = SCK.SCContentFilter.alloc().initWithDisplay_excludingApplications_exceptingWindows_(screen, [], [])
+        excluded = [
+            app for app in content.applications() if is_protected_app(str(app.applicationName() or ""), str(app.bundleIdentifier() or ""))
+        ]
+        content_filter = SCK.SCContentFilter.alloc().initWithDisplay_excludingApplications_exceptingWindows_(screen, excluded, [])
         self.receiver = FrameReceiver.alloc().init()
         self.receiver.owner = self
         self.delegate = StreamDelegate.alloc().init()

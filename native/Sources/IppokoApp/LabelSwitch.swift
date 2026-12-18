@@ -17,7 +17,9 @@ final class LabelSwitch {
 
     init(flag: @escaping (pid_t, String) -> Int? = { (AX.attribute(AXUIElementCreateApplication($0), $1) as? NSNumber)?.intValue },
          set: @escaping (pid_t, String, Bool) -> AXError = {
-             AXUIElementSetAttributeValue(AXUIElementCreateApplication($0), $1 as CFString, $2 ? kCFBooleanTrue : kCFBooleanFalse)
+             let app = AXUIElementCreateApplication($0)
+             AXUIElementSetMessagingTimeout(app, 2)  // an app can answer only after it built its labels
+             return AXUIElementSetAttributeValue(app, $1 as CFString, $2 ? kCFBooleanTrue : kCFBooleanFalse)
          }) {
         (self.flag, self.set) = (flag, set)
     }
