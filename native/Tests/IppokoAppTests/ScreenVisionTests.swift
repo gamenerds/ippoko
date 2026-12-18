@@ -21,15 +21,6 @@ final class ScreenVisionTests: XCTestCase {
         XCTAssertEqual(OCRMatcher.selectBest([(blurred, true), (far, true), (clear, true)], nearPoint: nil), far)
     }
 
-    func testFindsWholeWordsOnly() {
-        func found(_ query: String, _ line: String) -> [String] { OCRMatcher.places(of: query, in: line).map { String(line[$0]) } }
-        XCTAssertEqual(found("ok", "OK, Book or ok"), ["OK", "ok"])
-        XCTAssertEqual(found("end", "Send"), [])
-        XCTAssertEqual(found("Export as PDF", "3. export as pdf…"), ["export as pdf"])
-        XCTAssertEqual(found("設定", "詳細設定を開く"), ["設定"])
-        XCTAssertEqual(found("", "Send"), [])
-    }
-
     // MARK: Reading a real picture
 
     private static let size = CGSize(width: 1000, height: 600)
@@ -50,12 +41,12 @@ final class ScreenVisionTests: XCTestCase {
     }
 
     func testFindsTextInAPictureAndWhereItIsOnTheScreen() throws {
-        let image = try picture([("Send later", CGPoint(x: 60, y: 40)), ("Send", CGPoint(x: 700, y: 480)), ("Export as PDF", CGPoint(x: 60, y: 300)),
+        let image = try picture([("Cancel Order", CGPoint(x: 60, y: 40)), ("Send", CGPoint(x: 700, y: 480)), ("Export as PDF", CGPoint(x: 60, y: 300)),
                                  ("Bookmarks", CGPoint(x: 500, y: 150))])
         // A second display at half the size, up and to the right of the main one.
         let display = CGRect(x: 1920, y: -200, width: 500, height: 300)
-        func find(_ query: String, near: CGPoint? = nil) throws -> OCRHit? {
-            try ScreenVision.findText(query, in: image, logicalBounds: display, nearPoint: near)
+        func find(_ query: String, in window: CGRect? = nil, near: CGPoint? = nil) throws -> OCRHit? {
+            try ScreenVision.findText(query, in: image, logicalBounds: display, windowFrame: window, nearPoint: near)
         }
         func isAt(_ hit: OCRHit?, x: ClosedRange<CGFloat>, y: ClosedRange<CGFloat>) -> Bool {
             hit.map { x.contains(($0.center.x - display.minX) * 2) && y.contains(($0.center.y - display.minY) * 2) } ?? false
@@ -66,8 +57,8 @@ final class ScreenVisionTests: XCTestCase {
         let export = try find("export as pdf")
         XCTAssertEqual(export?.text, "Export as PDF")
         XCTAssertTrue(isAt(export, x: 100...200, y: 300...332), "\(String(describing: export))")
-        let later = try find("later")
-        XCTAssertTrue(isAt(later, x: 125...185, y: 40...72), "the word, not the middle of its line: \(String(describing: later))")
+        XCTAssertNil(try find("cancel"), "a harmless word must not match a longer dangerous line")
+        XCTAssertNil(try find("send", in: CGRect(x: 1920, y: -200, width: 200, height: 150)), "outside the front window")
         XCTAssertNil(try find("book"), "a part of a word")
         XCTAssertNil(try find("Delete"))
     }

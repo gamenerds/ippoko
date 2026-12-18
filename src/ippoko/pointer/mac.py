@@ -141,6 +141,38 @@ def is_protected_app(app_name: str, bundle_id: str) -> bool:
     )
 
 
+def point_in_protected_window(
+    point: Point,
+    windows: list[dict[str, Any]],
+    bundle_for_pid: Callable[[int], str] = lambda _pid: "",
+) -> bool:
+    """Whether the topmost visible window covering `point` belongs to a protected app."""
+    for window in windows:
+        if int(window.get("kCGWindowLayer", 0)) < 0 or float(window.get("kCGWindowAlpha", 1.0)) <= 0:
+            continue
+        bounds = window.get("kCGWindowBounds") or {}
+        x, y = float(bounds.get("X", 0)), float(bounds.get("Y", 0))
+        w, h = float(bounds.get("Width", 0)), float(bounds.get("Height", 0))
+        if w <= 0 or h <= 0 or not (x <= point.x < x + w and y <= point.y < y + h):
+            continue
+        owner = str(window.get("kCGWindowOwnerName") or "")
+        pid = int(window.get("kCGWindowOwnerPID", 0))
+        bundle = bundle_for_pid(pid) if pid > 0 else ""
+        return is_protected_app(owner, bundle)
+    return False
+
+
+def _bundle_for_pid(pid: int) -> str:
+    app = Foundation.NSClassFromString("NSRunningApplication").runningApplicationWithProcessIdentifier_(pid)
+    return str(app.bundleIdentifier() or "") if app is not None else ""
+
+
+def _is_protected_at(point: Point) -> bool:
+    options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+    windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
+    return point_in_protected_window(point, list(windows), _bundle_for_pid)
+
+
 def missing_permissions(*, prompt: bool) -> tuple[str, ...]:
     """The protocol names of what is off; with `prompt`, macOS asks the user for each one."""
     missing = []
@@ -215,6 +247,8 @@ class MacDesktop:
             post(mouse_event(dragged, to, number))
 
     def press(self, button: Button, at: Point, clicks: int) -> None:
+        if _is_protected_at(at):
+            raise RuntimeError("a protected app is under the pointer")
         down, _, _, number = BUTTON_EVENTS[button]
         post(mouse_event(down, at, number, clicks))
         self.held[button] = at
@@ -225,6 +259,8 @@ class MacDesktop:
         self.held.pop(button, None)
 
     def scroll(self, at: Point, lines: int) -> None:
+        if _is_protected_at(at):
+            raise RuntimeError("a protected app is under the pointer")
         post(scroll_event(at, lines))
 
     def user_moved(self) -> bool:

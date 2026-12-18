@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ippoko.pointer import mac
-from ippoko.pointer.view import Rect
+from ippoko.pointer.view import Point, Rect
 
 SWIFT = Path(__file__).resolve().parents[1] / "native" / "Sources" / "IppokoApp" / "PrivacyShield.swift"
 
@@ -62,3 +62,23 @@ def test_the_capture_leaves_protected_apps_out(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(FilterMadeError) as made:
         mac.ScreenStream(rect).start()
     assert made.value.args[0] == [secret]
+
+
+def test_pointer_refuses_to_click_a_concealed_protected_window() -> None:
+    def win(owner: str, pid: int, x: int, y: int, w: int, h: int, *, layer: int = 0, alpha: float = 1.0) -> dict:
+        return {
+            "kCGWindowOwnerName": owner,
+            "kCGWindowOwnerPID": pid,
+            "kCGWindowLayer": layer,
+            "kCGWindowAlpha": alpha,
+            "kCGWindowBounds": {"X": x, "Y": y, "Width": w, "Height": h},
+        }
+
+    bundles = {10: "com.1password.1password", 20: "com.apple.Safari"}
+    protected_on_top = [win("1Password", 10, 100, 100, 300, 200), win("Safari", 20, 0, 0, 800, 600)]
+    safari_on_top = [win("Safari", 20, 0, 0, 800, 600), win("1Password", 10, 100, 100, 300, 200)]
+
+    assert mac.point_in_protected_window(Point(150, 150), protected_on_top, bundles.get) is True
+    assert mac.point_in_protected_window(Point(50, 50), protected_on_top, bundles.get) is False
+    assert mac.point_in_protected_window(Point(150, 150), safari_on_top, bundles.get) is False
+    assert mac.point_in_protected_window(Point(150, 150), [win("1Password", 10, 100, 100, 300, 200, alpha=0.0)], bundles.get) is False

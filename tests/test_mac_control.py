@@ -786,17 +786,18 @@ def test_words_are_read_only_after_no_button_fits_and_before_the_pointer_model(s
     assert talk.link.did[1:] == [("ocr_click", "Reply", "click")] and pointed == []
 
 
-@pytest.mark.parametrize("error", [MacError.NOT_FOUND, MacLinkError(MacError.NO_PERMISSION, "screen_recording"), MacError.NO_ANSWER])
+@pytest.mark.parametrize("error", [MacError.NOT_FOUND, MacLinkError(MacError.NO_PERMISSION, "screen_recording")])
 def test_the_pointer_model_takes_over_when_no_such_words_are_read(start, pointed: list[str], error) -> None:
     talk = start(Brain(("mouse", "Click the red circle"), wants="no"), FakeLink(UNNAMED, ocr_click=error))
     assert talk.say("click the red circle").silent
     assert pointed == ["Click the red circle"] and talk.link.did == []
 
 
-def test_a_click_the_app_refused_is_not_tried_again_by_the_pointer_model(start, pointed: list[str]) -> None:
-    talk = start(Brain(("mouse", 'Click the "Share" button'), wants="no"), FakeLink(UNNAMED, ocr_click=MacError.FAILED))
+@pytest.mark.parametrize("error", [MacError.FAILED, MacError.NO_ANSWER])
+def test_a_click_the_app_refused_or_left_unanswered_is_not_tried_again_by_the_pointer_model(start, pointed: list[str], error) -> None:
+    talk = start(Brain(("mouse", 'Click the "Share" button'), wants="no"), FakeLink(UNNAMED, ocr_click=error))
     assert not talk.say("click share").silent
-    assert pointed == [], "a protected app was on top of it"
+    assert pointed == [], "never retry a refused or indeterminate click"
 
 
 def test_without_screen_recording_a_small_mac_says_what_to_turn_on(start) -> None:

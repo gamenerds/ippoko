@@ -204,7 +204,10 @@ final class MacControlTests: XCTestCase {
     func testAClipboardThatCannotBeKeptIsLeftAlone() {
         let plain = Data("mine".utf8)
         for item in [["public.utf8-plain-text": plain, "org.nspasteboard.ConcealedType": Data()], ["public.movie": plain],
-                     ["com.apple.pasteboard.promised-file-url": plain], ["public.png": Data(count: 5 * 1024 * 1024 + 1)]] {
+                     ["public.movie": plain, "public.utf8-plain-text": plain],
+                     ["com.apple.pasteboard.promised-file-url": plain],
+                     ["com.apple.pasteboard.promised-file-url": plain, "public.utf8-plain-text": plain],
+                     ["public.png": Data(count: 5 * 1024 * 1024 + 1)]] {
             withClipboard([item]) { pasteboard in
                 let before = pasteboard.changeCount
                 XCTAssertFalse(Clipboard.lend("dictated", on: pasteboard) { XCTFail("pasted over \(item.keys)") })

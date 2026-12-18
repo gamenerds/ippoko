@@ -213,8 +213,9 @@ enum Clipboard {
             if names.contains(concealed) { return nil }
             for (type, name) in zip(item.types, names) {
                 let isSpare = name == "public.tiff" && names.contains("public.png")
-                if isSpare || media.contains(name) || name.lowercased().contains("promise") { continue }
-                guard let data = item.data(forType: type) else { continue }
+                if isSpare { continue }
+                if media.contains(name) || name.lowercased().contains("promise") { return nil }
+                guard let data = item.data(forType: type) else { return nil }
                 bytes += data.count
                 if bytes > maxBytes { return nil }
                 copy.setData(data, forType: type)

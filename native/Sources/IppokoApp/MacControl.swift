@@ -395,15 +395,25 @@ final class MacControl {
     private func clickText(_ text: String, _ kind: ClickKind) throws -> String {
         try checkNotProtected()
         try bringForward()
-        let app = frontApp
-        guard let hit = try ScreenVision.findTextOnScreen(text, preferredWindowFrame: frontWindowFrame, cursorPoint: Self.cursor) else {
+        guard let app = frontApp, let window = AX.frontWindow(AXUIElementCreateApplication(app.processIdentifier)) else {
+            throw MacFailure(error: .noWindow)
+        }
+        let box = AX.info(window).box
+        let windowFrame = box.isEmpty ? nil : box
+        guard let hit = try ScreenVision.findTextOnScreen(text, preferredWindowFrame: windowFrame, cursorPoint: Self.cursor, deadline: deadline) else {
             throw MacFailure(error: .notFound, detail: "no such text on the screen")
         }
-        // The picture leaves protected apps and Ippoko out, so one of them can be on top of what it shows.
+        // The picture leaves protected apps and Ippoko out, and shows background windows too.
         guard let owner = AX.element(at: hit.center).flatMap(AX.app), !isProtected(owner) else {
             throw MacFailure(error: .failed, detail: "protected app")
         }
-        guard frontApp == app else { throw MacFailure(error: .changed, detail: "another app is in front now") }
+        guard owner.processIdentifier == app.processIdentifier else {
+            throw MacFailure(error: .covered, detail: "another app is on top of it")
+        }
+        guard frontApp?.processIdentifier == app.processIdentifier,
+              AX.frontWindow(AXUIElementCreateApplication(app.processIdentifier)) == window else {
+            throw MacFailure(error: .changed, detail: "another window is in front now")
+        }
         try checkStillWanted()
         Input.click(hit.center, kind)
         return hit.text
@@ -439,7 +449,10 @@ final class MacControl {
             throw MacFailure(error: .noField)
         }
         try checkStillWanted()
-        try checkNotProtected()  // another app can have come to the front meanwhile
+        if IsSecureEventInputEnabled() { throw MacFailure(error: .noField, detail: "secure input active") }
+        try checkNotProtected()
+        guard frontApp?.processIdentifier == app.processIdentifier else { throw MacFailure(error: .changed, detail: "another app is in front now") }
+        guard AX.element(element, kAXFocusedUIElementAttribute).map(AX.isEditableField) ?? false else { throw MacFailure(error: .noField) }
         Input.type(text, appName: app.localizedName ?? "")
     }
 

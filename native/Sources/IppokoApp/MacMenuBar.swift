@@ -8,13 +8,12 @@ struct MenuBarItem: Equatable {
 }
 
 enum MenuBarMatcher {
-    /// The item that fits `query` best: its whole path or title first, then a part of them.
+    /// Only an exact title, exact path or exact submenu tail fits, so a harmless word such as "Cancel" can never press "Cancel Subscription".
     static func match(_ query: String, in items: [MenuBarItem]) -> Int? {
         let q = normalized(query)
         guard !q.isEmpty else { return nil }
         let names = items.map { (title: normalized($0.title), path: normalized($0.fullPath)) }
-        return names.firstIndex { $0.path == q } ?? names.firstIndex { $0.title == q } ?? names.firstIndex { $0.title.hasPrefix(q) }
-            ?? names.firstIndex { $0.path.hasSuffix("> \(q)") } ?? names.firstIndex { $0.title.contains(q) || $0.path.contains(q) }
+        return names.firstIndex { $0.path == q } ?? names.firstIndex { $0.title == q } ?? names.firstIndex { $0.path.hasSuffix("> \(q)") }
     }
 
     private static func normalized(_ name: String) -> String {

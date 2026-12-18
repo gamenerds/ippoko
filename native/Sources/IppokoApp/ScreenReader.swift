@@ -343,7 +343,7 @@ enum AX {
 
     static func isEditableField(_ element: AXUIElement) -> Bool {
         let item = info(element)
-        return ControlKind(role: item.role, subrole: item.subrole, web: false) == .field && [kAXValueAttribute, kAXSelectedTextAttribute].contains {
+        return !item.isSecure && ControlKind(role: item.role, subrole: item.subrole, web: false) == .field && [kAXValueAttribute, kAXSelectedTextAttribute].contains {
             var settable: DarwinBoolean = false
             return AXUIElementIsAttributeSettable(element, $0 as CFString, &settable) == .success && settable.boolValue
         }

@@ -11,9 +11,13 @@ final class MacMenuBarTests: XCTestCase {
     func testTheClosestNameWins() {
         XCTAssertEqual(match("file > save", "Save > File > Save", "File > Save"), "File > Save", "the whole path")
         XCTAssertEqual(match("Save", "File > Save As…", "File > Autosave", "File > Save"), "File > Save", "the whole title")
-        XCTAssertEqual(match("export", "File > Reexport", "File > Export as PDF…"), "File > Export as PDF…", "how a title starts")
         XCTAssertEqual(match("sort by > name", "View > Sort By > Name Tag", "View > Sort By > Name"), "View > Sort By > Name", "how a path ends")
-        XCTAssertEqual(match("incognito", "File > New Tab", "File > New Incognito Window"), "File > New Incognito Window", "a part of it")
+    }
+
+    func testPartialWordsDoNotMatchAnotherCommand() {
+        XCTAssertNil(match("Cancel", "Account > Cancel Subscription"))
+        XCTAssertNil(match("export", "File > Reexport", "File > Export as PDF…"))
+        XCTAssertNil(match("incognito", "File > New Tab", "File > New Incognito Window"))
     }
 
     func testCaseSpacesAndDotsDoNotMatter() {

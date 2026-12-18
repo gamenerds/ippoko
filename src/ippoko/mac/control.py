@@ -478,7 +478,7 @@ class MacControl:
             check_cancelled()
             if line is not None:
                 return self._press(screen, line, gesture.click, said)
-        if gesture.click is not None and (target := ocr_target(gesture)):
+        if gesture.click is not None and here is not None and (target := ocr_target(gesture)):
             outcome = self._ocr_click(target, gesture.click, here, said)
             if outcome is not None:
                 return outcome
@@ -502,7 +502,7 @@ class MacControl:
         except MacLinkError as exc:
             if exc.error is MacError.NO_PERMISSION and computer_use.unavailable_reason(self._config):
                 raise  # nothing else here can find it, so they should hear what to turn on
-            if exc.error not in (MacError.NOT_FOUND, MacError.NO_PERMISSION, MacError.NO_ANSWER):
+            if exc.error not in (MacError.NOT_FOUND, MacError.NO_PERMISSION):
                 raise
             log.info("No text to click: %s", exc.error.value)
             return None

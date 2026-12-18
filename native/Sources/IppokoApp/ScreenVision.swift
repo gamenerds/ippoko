@@ -19,33 +19,27 @@ enum OCRMatcher {
         return pool.min { a, b in abs(distance(a) - distance(b)) > 1 ? distance(a) < distance(b) : a.confidence > b.confidence }
     }
 
-    static func search(_ observations: [VNRecognizedTextObservation], query: String, logicalBounds: CGRect, nearPoint: CGPoint? = nil) -> OCRHit? {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func search(_ observations: [VNRecognizedTextObservation], query: String, logicalBounds: CGRect,
+                       in windowFrame: CGRect? = nil, nearPoint: CGPoint? = nil) -> OCRHit? {
+        let wanted = normalized(query)
+        guard !wanted.isEmpty else { return nil }
         var candidates: [(hit: OCRHit, isExact: Bool)] = []
         for observation in observations {
             guard let top = observation.topCandidates(1).first else { continue }
-            let isExact = top.string.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(query) == .orderedSame
-            for range in places(of: query, in: top.string) {
-                let part = (try? top.boundingBox(for: range))?.boundingBox ?? .zero
-                let box = global(part.isEmpty ? observation.boundingBox : part, in: logicalBounds)
-                let hit = OCRHit(text: String(top.string[range]), center: CGPoint(x: box.midX, y: box.midY), box: box, confidence: top.confidence)
-                candidates.append((hit, isExact))
-            }
+            let trimmed = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Exact line only: a harmless word such as "Cancel" must never click inside "Cancel Order".
+            guard normalized(trimmed) == wanted else { continue }
+            let box = global(observation.boundingBox, in: logicalBounds)
+            let center = CGPoint(x: box.midX, y: box.midY)
+            if let windowFrame, !windowFrame.isEmpty, !windowFrame.contains(center) { continue }
+            candidates.append((OCRHit(text: trimmed, center: center, box: box, confidence: top.confidence), true))
         }
         return selectBest(candidates, nearPoint: nearPoint)
     }
 
-    /// Whole words only, or "OK" would be found in "Book". Scripts written without spaces have no such rule.
-    static func places(of query: String, in line: String) -> [Range<String.Index>] {
-        func isWord(_ character: Character?) -> Bool { character.map { $0.isCased || $0.isNumber } ?? false }
-        var found: [Range<String.Index>] = [], from = line.startIndex
-        while let range = line.range(of: query, options: .caseInsensitive, range: from..<line.endIndex) {
-            let startsInside = isWord(line[..<range.lowerBound].last) && isWord(query.first)
-            let endsInside = isWord(line[range.upperBound...].first) && isWord(query.last)
-            if !startsInside, !endsInside { found.append(range) }
-            from = range.upperBound
-        }
-        return found
+    private static func normalized(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "…", with: "")
+            .replacingOccurrences(of: "...", with: "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     /// Vision counts from the bottom left, from 0 to 1.
@@ -101,12 +95,12 @@ enum ScreenVision {
 
     // MARK: Reading
 
-    static func findText(_ query: String, in image: CGImage, logicalBounds: CGRect, nearPoint: CGPoint? = nil) throws -> OCRHit? {
+    static func findText(_ query: String, in image: CGImage, logicalBounds: CGRect, windowFrame: CGRect? = nil, nearPoint: CGPoint? = nil) throws -> OCRHit? {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         try VNImageRequestHandler(cgImage: image).perform([request])
-        return OCRMatcher.search(request.results ?? [], query: query, logicalBounds: logicalBounds, nearPoint: nearPoint)
+        return OCRMatcher.search(request.results ?? [], query: query, logicalBounds: logicalBounds, in: windowFrame, nearPoint: nearPoint)
     }
 
     /// macOS builds its text reader the first time an app uses it, which takes about half a minute.
@@ -123,21 +117,24 @@ enum ScreenVision {
     /// Has that done ahead of the first click.
     static func prepareToRead() { _ = reader }
 
-    static func findTextOnScreen(_ query: String, preferredWindowFrame: CGRect?, cursorPoint: CGPoint?) throws -> OCRHit? {
-        guard reader.wait(timeout: .now() + 2) == .success else { throw MacFailure(error: .notFound, detail: "macOS is still preparing to read text") }
-        let (image, bounds) = try captureDisplayImage(preferredWindowFrame: preferredWindowFrame, cursorPoint: cursorPoint, maxWidth: 1600)
+    static func findTextOnScreen(_ query: String, preferredWindowFrame: CGRect?, cursorPoint: CGPoint?, deadline: Date = Date().addingTimeInterval(3)) throws -> OCRHit? {
+        let readyWait = min(2.0, max(0.0, deadline.timeIntervalSinceNow))
+        guard readyWait > 0, reader.wait(timeout: .now() + readyWait) == .success else {
+            throw MacFailure(error: .notFound, detail: "macOS is still preparing to read text")
+        }
+        let (image, bounds) = try captureDisplayImage(preferredWindowFrame: preferredWindowFrame, cursorPoint: cursorPoint, maxWidth: 1600, deadline: deadline)
         let near = preferredWindowFrame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? cursorPoint
-        return try findText(query, in: image, logicalBounds: bounds, nearPoint: near)
+        return try findText(query, in: image, logicalBounds: bounds, windowFrame: preferredWindowFrame, nearPoint: near)
     }
 
     /// Returns once the screen holds still, or after `maxMs`.
     static func waitForSettle(maxMs: Int, preferredWindowFrame: CGRect?, cursorPoint: CGPoint?, deadline: Date) throws {
         let clampedMs = min(max(maxMs, 100), 4000)
         let start = Date(), end = min(deadline, start.addingTimeInterval(Double(clampedMs) / 1000))
-        let view = try DisplayView(preferredWindowFrame: preferredWindowFrame, cursorPoint: cursorPoint, maxWidth: 256)
+        let view = try DisplayView(preferredWindowFrame: preferredWindowFrame, cursorPoint: cursorPoint, maxWidth: 256, deadline: end)
         var tracker = SettleTracker(noChangeQuietMs: clampedMs >= 2000 ? 800 : 320)
         while Date() < end {
-            let shot = Date(), hash = computeDHash(try view.capture())
+            let shot = Date(), hash = computeDHash(try view.capture(until: end))
             if tracker.observe(hash: hash, elapsedMs: Int(shot.timeIntervalSince(start) * 1000)) == .settled { return }
             Thread.sleep(forTimeInterval: max(0, min(end, shot.addingTimeInterval(0.08)).timeIntervalSinceNow))
         }
@@ -145,9 +142,10 @@ enum ScreenVision {
 
     // MARK: Capturing
 
-    static func captureDisplayImage(preferredWindowFrame: CGRect?, cursorPoint: CGPoint?, maxWidth: Int) throws -> (image: CGImage, logicalBounds: CGRect) {
-        let view = try DisplayView(preferredWindowFrame: preferredWindowFrame, cursorPoint: cursorPoint, maxWidth: maxWidth)
-        return (try view.capture(), view.bounds)
+    static func captureDisplayImage(preferredWindowFrame: CGRect?, cursorPoint: CGPoint?, maxWidth: Int,
+                                    deadline: Date = Date().addingTimeInterval(3)) throws -> (image: CGImage, logicalBounds: CGRect) {
+        let view = try DisplayView(preferredWindowFrame: preferredWindowFrame, cursorPoint: cursorPoint, maxWidth: maxWidth, deadline: deadline)
+        return (try view.capture(until: deadline), view.bounds)
     }
 
     /// The display the window is on, else the one with the cursor, else the main one, whose corner is the origin.
@@ -175,8 +173,10 @@ enum ScreenVision {
         let bounds: CGRect
         private let filter: SCContentFilter, configuration = SCStreamConfiguration()
 
-        init(preferredWindowFrame: CGRect?, cursorPoint: CGPoint?, maxWidth: Int) throws {
-            let content = try ScreenVision.wait { SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true, completionHandler: $0) }
+        init(preferredWindowFrame: CGRect?, cursorPoint: CGPoint?, maxWidth: Int, deadline: Date) throws {
+            let content = try ScreenVision.wait(until: deadline) {
+                SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true, completionHandler: $0)
+            }
             guard let i = pickDisplay(content.displays.map(\.frame), window: preferredWindowFrame, cursor: cursorPoint) else {
                 throw MacFailure(error: .failed, detail: "no display")
             }
@@ -188,20 +188,22 @@ enum ScreenVision {
             configuration.showsCursor = false
         }
 
-        func capture() throws -> CGImage {
-            try ScreenVision.wait { SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration, completionHandler: $0) }
+        func capture(until deadline: Date) throws -> CGImage {
+            try ScreenVision.wait(until: deadline) { SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration, completionHandler: $0) }
         }
     }
 
-    /// Gives up after 3 s, so one lost answer can't hold up every request after it.
-    private static func wait<T>(_ start: (@escaping (T?, Error?) -> Void) -> Void) throws -> T {
+    /// Gives up at `deadline` (at most 3 s), so one lost answer can't overrun the request or stall the queue.
+    private static func wait<T>(until deadline: Date, _ start: (@escaping (T?, Error?) -> Void) -> Void) throws -> T {
+        let remaining = min(3.0, deadline.timeIntervalSinceNow)
+        guard remaining > 0 else { throw MacFailure(error: .failed, detail: "too late") }
         let done = DispatchSemaphore(value: 0)
         var answer: Result<T, Error>?
         start { value, error in
             answer = value.map(Result.success) ?? .failure(error ?? MacFailure(error: .failed, detail: "no picture"))
             done.signal()
         }
-        guard done.wait(timeout: .now() + 3) == .success, let answer else {
+        guard done.wait(timeout: .now() + remaining) == .success, let answer else {
             throw MacFailure(error: .failed, detail: "the screen capture didn't answer")
         }
         return try answer.get()

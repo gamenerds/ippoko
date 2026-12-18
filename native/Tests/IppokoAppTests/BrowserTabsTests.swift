@@ -9,7 +9,7 @@ final class BrowserTabsTests: XCTestCase {
     func testAskingForASiteKeepsThePageItsTabIsOn() throws {
         let windows = [["https://example.com/", "https://www.youtube.com/watch?v=1"]]
         for target in ["https://youtube.com", "https://www.youtube.com/", "http://YouTube.com"] {
-            XCTAssertEqual(try action(target, windows), .focus(window: 1, tab: 2, navigateTo: nil), target)
+            XCTAssertEqual(try action(target, windows), .focus(window: 1, tab: 2, expectedURL: "https://www.youtube.com/watch?v=1", navigateTo: nil), target)
         }
     }
 
@@ -17,26 +17,29 @@ final class BrowserTabsTests: XCTestCase {
         let windows = [["https://github.com/a", ""]]
         for target in ["https://www.github.com/b", "https://github.com/?tab=repos", "https://github.com/#top"] {
             XCTAssertEqual(try action(target, windows, active: "https://github.com/a"), .openNew, target)
-            XCTAssertEqual(try action(target, windows, active: ""), .replaceActive(url: target), target)
+            XCTAssertEqual(try action(target, windows, active: ""), .replaceActive(expectedURL: "", url: target), target)
         }
     }
 
     func testPrefersTheTabThatAlreadyShowsThePage() throws {
         let target = "https://github.com/b"
-        XCTAssertEqual(try action(target, [["https://github.com/a"], ["https://x.com/", target]]), .focus(window: 2, tab: 2, navigateTo: target))
+        XCTAssertEqual(try action(target, [["https://github.com/a"], ["https://x.com/", target]]),
+                       .focus(window: 2, tab: 2, expectedURL: target, navigateTo: target))
     }
 
     func testCountsWindowsAndTabsFromOneFrontFirst() throws {
         let windows = [[], ["https://a.com/", "https://b.com/"], ["https://b.com/", "https://c.com/"]]
-        XCTAssertEqual(try action("https://b.com", windows), .focus(window: 2, tab: 2, navigateTo: nil))
-        XCTAssertEqual(try action("https://c.com", windows), .focus(window: 3, tab: 2, navigateTo: nil))
+        XCTAssertEqual(try action("https://b.com", windows), .focus(window: 2, tab: 2, expectedURL: "https://b.com/", navigateTo: nil))
+        XCTAssertEqual(try action("https://c.com", windows), .focus(window: 3, tab: 2, expectedURL: "https://c.com/", navigateTo: nil))
     }
 
     func testABlankTabInFrontIsUsed() throws {
         for blank in ["", "about:blank", "chrome://newtab/", "brave://newtab/", "arc://newtab", "favorites://"] {
-            XCTAssertEqual(try action("https://x.com/home", [[blank]], active: blank), .replaceActive(url: "https://x.com/home"), blank)
+            XCTAssertEqual(try action("https://x.com/home", [[blank]], active: blank),
+                           .replaceActive(expectedURL: blank, url: "https://x.com/home"), blank)
         }
-        XCTAssertEqual(try action("https://b.com", [["", "https://b.com/"]], active: ""), .focus(window: 1, tab: 2, navigateTo: nil), "an open tab comes first")
+        XCTAssertEqual(try action("https://b.com", [["", "https://b.com/"]], active: ""),
+                       .focus(window: 1, tab: 2, expectedURL: "https://b.com/", navigateTo: nil), "an open tab comes first")
     }
 
     func testOpensATabForAnythingElse() throws {

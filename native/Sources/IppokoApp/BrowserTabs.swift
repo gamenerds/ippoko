@@ -3,7 +3,7 @@ import AppKit
 
 /// Windows and tabs count from 1, front window first, as AppleScript counts them.
 enum BrowserTabAction: Equatable {
-    case focus(window: Int, tab: Int, navigateTo: String?), replaceActive(url: String), openNew
+    case focus(window: Int, tab: Int, expectedURL: String, navigateTo: String?), replaceActive(expectedURL: String, url: String), openNew
 }
 
 enum BrowserTabMatcher {
@@ -15,17 +15,17 @@ enum BrowserTabMatcher {
         guard !windows.isEmpty else { return .openNew }
         let target = targetURL.absoluteString, targetSite = site(targetURL)
         let isRoot = ["", "/"].contains(targetURL.path) && targetURL.query == nil && targetURL.fragment == nil
-        func find(_ matches: (String) -> Bool) -> (window: Int, tab: Int)? {
+        func find(_ matches: (String) -> Bool) -> (window: Int, tab: Int, url: String)? {
             for (window, tabs) in windows.enumerated() {
-                if let tab = tabs.firstIndex(where: matches) { return (window + 1, tab + 1) }
+                if let tab = tabs.firstIndex(where: matches) { return (window + 1, tab + 1, tabs[tab]) }
             }
             return nil
         }
-        if let (window, tab) = find({ $0 == target }) ?? (isRoot ? find({ URL(string: $0).flatMap(site) == targetSite }) : nil) {
-            return .focus(window: window, tab: tab, navigateTo: isRoot ? nil : target)
+        if let (window, tab, foundURL) = find({ $0 == target }) ?? (isRoot ? find({ URL(string: $0).flatMap(site) == targetSite }) : nil) {
+            return .focus(window: window, tab: tab, expectedURL: foundURL, navigateTo: isRoot ? nil : target)
         }
         let active = activeURL.lowercased()
-        return active.isEmpty || blankPages.contains(where: active.hasPrefix) ? .replaceActive(url: target) : .openNew
+        return active.isEmpty || blankPages.contains(where: active.hasPrefix) ? .replaceActive(expectedURL: activeURL, url: target) : .openNew
     }
 
     /// The host without `www.`, and the port, which tells two local servers apart.
@@ -62,23 +62,34 @@ final class BrowserTabs {
                 end timeout
             end listtabs
 
-            on focustab(windowIndex, tabIndex, target)
+            on focustab(windowIndex, tabIndex, expectedURL, target)
                 with timeout of 2 seconds
                     tell application id "\(rawValue)"
+                        if (count of windows) < windowIndex then return "MISMATCH"
                         set w to window windowIndex
+                        if (count of tabs of w) < tabIndex then return "MISMATCH"
+                        set currentURL to URL of tab tabIndex of w
+                        if currentURL is missing value then set currentURL to ""
+                        if (currentURL as text) is not expectedURL then return "MISMATCH"
                         \(selectTab)
-                        if target is not "" and URL of tab tabIndex of w is not target then set URL of tab tabIndex of w to target
+                        if target is not "" and (currentURL as text) is not target then set URL of tab tabIndex of w to target
                         my bringforward(w)
+                        return "OK"
                     end tell
                 end timeout
             end focustab
 
-            on replaceactive(target)
+            on replaceactive(expectedURL, target)
                 with timeout of 2 seconds
                     tell application id "\(rawValue)"
+                        if (count of windows) is 0 then return "MISMATCH"
                         set w to front window
+                        set currentURL to URL of \(activeTab) of w
+                        if currentURL is missing value then set currentURL to ""
+                        if (currentURL as text) is not expectedURL then return "MISMATCH"
                         set URL of \(activeTab) of w to target
                         my bringforward(w)
+                        return "OK"
                     end tell
                 end timeout
             end replaceactive
@@ -106,10 +117,14 @@ final class BrowserTabs {
         queue.sync {
             guard let browser = Self.preferred(for: url, front: front), mayControl(browser), let (windows, active) = tabs(in: browser) else { return false }
             switch BrowserTabMatcher.chooseAction(windows: windows, activeURL: active, targetURL: url) {
-            case .focus(let window, let tab, let address):
-                let arguments = [NSAppleEventDescriptor(int32: Int32(window)), .init(int32: Int32(tab)), .init(string: address ?? "")]
-                return call("focustab", arguments, in: browser) != nil
-            case .replaceActive(let address): return call("replaceactive", [.init(string: address)], in: browser) != nil
+            case .focus(let window, let tab, let expectedURL, let address):
+                let arguments = [
+                    NSAppleEventDescriptor(int32: Int32(window)), .init(int32: Int32(tab)),
+                    .init(string: expectedURL), .init(string: address ?? ""),
+                ]
+                return call("focustab", arguments, in: browser)?.stringValue == "OK"
+            case .replaceActive(let expectedURL, let address):
+                return call("replaceactive", [.init(string: expectedURL), .init(string: address)], in: browser)?.stringValue == "OK"
             case .openNew: return false
             }
         }
