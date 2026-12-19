@@ -37,7 +37,7 @@ _SCHEMA: dict[str, tuple[str, dict[str, Any]]] = {
     "assistant": ("AssistantConfig", dict(name="Dopa", personality="blunt_friend", custom_persona="")),
     "conversation": ("ConversationConfig", dict(
         mode="always_on", default_session_timeout_sec=150, checkin_grace_sec=60,
-        standby_reply_window_sec=10, default_pause_tolerance_sec=2.6, max_utterance_seconds=180.0,
+        standby_reply_window_sec=60, default_pause_tolerance_sec=2.6, max_utterance_seconds=180.0,
         backchannels_enabled=True, backchannel_min_speech_sec=15.0, backchannel_min_gap_sec=30.0,
         backchannel_min_pause_sec=3.0, backchannel_volume=0.9, backchannel_pitch_semitones=-1.5,
         barge_in="auto", use_structured_output=True,

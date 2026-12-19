@@ -670,7 +670,7 @@ def _long_reply_daemon(
     d.wake.speech_prob = lambda f: 0.9 if float(np.max(np.abs(f))) > 0 else 0.0
     d.local_brain = FakeLocalModel("IGNORE", config=d.config)
     d._listen_ctrl.session_timeout_sec = d.config.conversation.standby_reply_window_sec
-    d._session_last_activity = clock() - 8.0
+    d._session_last_activity = clock() - (d.config.conversation.standby_reply_window_sec - 2.0)
     d._respond = MagicMock(return_value=None)
     d._play = MagicMock()
     return d

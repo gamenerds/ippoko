@@ -119,7 +119,7 @@ def test_every_request_goes_out_as_the_file_says(app: FakeApp) -> None:
         lambda: link.open_url("https://www.youtube.com"),
         lambda: link.media("next"),
         lambda: link.menu("Export as PDF"),
-        lambda: link.ocr_click("Send", ClickKind.CLICK),
+        link.read_ocr,
         lambda: link.wait_settle(800),
     ]
     for call, wanted in zip(calls, MESSAGES["requests"], strict=True):
@@ -139,11 +139,14 @@ def test_the_answer_to_this_request_is_the_one_that_counts(app: FakeApp) -> None
     assert BridgeLink(lambda: app.bridge).apps().front == "Discord"
 
 
-def test_the_app_says_which_command_or_text_it_took(app: FakeApp) -> None:
+def test_the_app_says_which_command_it_took_and_reads_ocr_screen(app: FakeApp) -> None:
     link = BridgeLink(lambda: app.bridge)
-    for call, reply in ((lambda: link.menu("export as pdf"), "b2"), (lambda: link.ocr_click("send", ClickKind.CLICK), "b3")):
-        app.answers({k: v for k, v in REPLIES[reply].items() if k != "id"})
-        assert call() == REPLIES[reply]["matched"]
+    app.answers({k: v for k, v in REPLIES["b2"].items() if k != "id"})
+    assert link.menu("export as pdf") == REPLIES["b2"]["matched"]
+    app.answers({k: v for k, v in REPLIES["b3"].items() if k != "id"})
+    ocr = link.read_ocr()
+    assert ocr.snapshot == 8 and ocr.app == "Surfshark"
+    assert ocr.controls == (Control(0, "label", "Disconnect", Box(120, 420, 96, 22)),)
 
 
 def test_nothing_goes_out_once_the_turn_is_cancelled(app: FakeApp) -> None:

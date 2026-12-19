@@ -6,6 +6,7 @@ import logging
 import re
 import tempfile
 import threading
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -808,8 +809,9 @@ _PACING_NOTE = (
 )
 
 _EXECUTED_NOTE = (
-    "[What already happened before your reply:\n{results}\nReply naturally in character from these facts. What is done is ALREADY "
-    "done: never say 'let me do that' or 'increasing volume'. If something wasn't done, say so plainly.]"
+    "[What already happened before your reply:\n{results}\nReply briefly and plainly from these facts. What is done is ALREADY "
+    "done: never say 'let me do that' or 'increasing volume'. If an action failed, timed out, was stopped, or was not done, "
+    "say plainly that it did not happen and why; never claim or imply it succeeded.]"
 )
 _UNMET_NOTE = (
     "[If they just ordered something done on their Mac: no action fit it and nothing was done. Say plainly that you "
@@ -852,13 +854,20 @@ class LocalVoiceHub:
         registry: ThreadRegistry,
         brain: LocalBrain,
         link: MacLink | None = None,
+        *,
+        on_status: Callable[[str], None] = lambda _s: None,
     ) -> None:
         self.config = config
         self.memory = memory
         self.registry = registry
         self.brain = brain
         self.mac = MacControl(
-            config, brain, link or BridgeLink(), set_volume=self._change_volume, projects=lambda: _known_project_aliases(config)
+            config,
+            brain,
+            link or BridgeLink(),
+            set_volume=self._change_volume,
+            projects=lambda: _known_project_aliases(config),
+            on_status=on_status,
         )
         self._lock = threading.Lock()
         self._history: list[dict[str, str]] = []
@@ -1014,9 +1023,12 @@ class LocalVoiceHub:
                 if res is None:
                     return False
                 self._warm_hash = digest
-                return True
+                warmed = True
         finally:
             self._prewarm_inflight.clear()
+        if warmed and self.config.computer_use.enabled:
+            self.mac.warm_app_catalog()
+        return warmed
 
     def _read_unparsed_screenshots(self, prompt_text: str) -> str:
         screens_dir = str(self.config.screens_dir)
@@ -1332,15 +1344,18 @@ class LocalVoiceHub:
                     silent=True,
                 )
             results = [*done.lines, *(self._execute_plan(plan, now) if plan else [])]
+            mac_only_report = bool(done.lines) and not done.ask_planner
             mark_goals_reviewed, goals_note = (
-                (False, "") if proactive or nudging or pacing_note or done.question else self._pending_goals_check(now)
+                (False, "") if proactive or nudging or pacing_note or done.question or mac_only_report else self._pending_goals_check(now)
             )
             if goals_note:
                 turns_since_nudge = 0  # asking about goals is a nudge: the next few turns stay clear of it
+            if mac_only_report:
+                pacing_note = ""
             done_note = _EXECUTED_NOTE.format(results="\n".join(f"- {r}" for r in results)) if results else ""
             unmet_note = _UNMET_NOTE if done.unmet and plan == {} else ""
             needs_screen, needs_day = (
-                (False, False) if proactive or done.question else self._context_need(spoken_text, self._last_reply())
+                (False, False) if proactive or done.question or mac_only_report else self._context_need(spoken_text, self._last_reply())
             )
             timeline = timeline_for_local_hub(self.config, now) if needs_day else ""
             day_note = _DAY_NOTE.format(timeline=timeline) if timeline else ""
@@ -1428,5 +1443,6 @@ class LocalVoiceHub:
                 screen_activity=_screen_activity_from_output(out),
                 volume=volume,
                 volume_applied=bool(done.volume) or (bool(volume) and plan is not None),
+                mac_failed=done.failed,
                 private_log=bool(timeline),
             )

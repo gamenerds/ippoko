@@ -44,8 +44,9 @@ class BridgeLink:
     def quit_app(self, bundle: str) -> None:
         self._ask("quit_app", bundle=bundle)
 
-    def open_url(self, url: str) -> None:
-        self._ask("open_url", OPEN_TIMEOUT_S, url=url)
+    def open_url(self, url: str, *, reuse_only: bool = False) -> None:
+        extra = {"reuse_only": True} if reuse_only else {}
+        self._ask("open_url", OPEN_TIMEOUT_S, url=url, **extra)
 
     def media(self, action: str) -> None:
         self._ask("media", action=action)
@@ -53,8 +54,8 @@ class BridgeLink:
     def menu(self, item: str) -> str:
         return _decoded(_matched, self._ask("menu", item=item))
 
-    def ocr_click(self, text: str, kind: ClickKind) -> str:
-        return _decoded(_matched, self._ask("ocr_click", READ_TIMEOUT_S, text=text, kind=kind.value))
+    def read_ocr(self) -> Screen:
+        return _decoded(decode_screen, self._ask("read_ocr", READ_TIMEOUT_S))
 
     def wait_settle(self, max_ms: int) -> None:
         self._ask("wait_settle", max_ms=max_ms)

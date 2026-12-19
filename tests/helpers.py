@@ -239,6 +239,7 @@ class FakeLink:
         self.errors = errors
         self.did: list[tuple[object, ...]] = []
         self.ocr_texts: list[str] = []  # what can be read in the picture of the screen
+        self._ocr_screen: Screen | None = None
         self.settles: list[int] = []
 
     def _answer(self, op: str) -> None:
@@ -259,6 +260,10 @@ class FakeLink:
         return Apps(self.screen.app, tuple(self.running), INSTALLED)
 
     def click(self, snapshot: int, control: int, kind: ClickKind) -> None:
+        if self._ocr_screen is not None and snapshot == self._ocr_screen.snapshot:
+            self._answer("click")
+            self._do("ocr_click", self._ocr_screen.controls[control].name, kind.value)
+            return
         assert snapshot == self.screen.snapshot
         self._do("click", self.screen.controls[control].name, kind.value)
 
@@ -278,7 +283,9 @@ class FakeLink:
     def type_text(self, text: str) -> None:
         self._do("type_text", text)
 
-    def open_url(self, url: str) -> None:
+    def open_url(self, url: str, *, reuse_only: bool = False) -> None:
+        if reuse_only:
+            self._answer("open_url_reuse")
         self._do("open_url", url)
 
     def media(self, action: str) -> None:
@@ -288,12 +295,14 @@ class FakeLink:
         self._do("menu", item)
         return f"File > {item}"
 
-    def ocr_click(self, text: str, kind: ClickKind) -> str:
-        self._answer("ocr_click")
-        if (found := next((shown for shown in self.ocr_texts if shown.lower() == text.lower()), None)) is None:
-            raise MacLinkError(MacError.NOT_FOUND)
-        self.did.append(("ocr_click", found, kind.value))
-        return found
+    def read_ocr(self) -> Screen:
+        self._answer("read_ocr")
+        controls = tuple(Control(i, "label", text, Box(40, 100 + 40 * i, 80, 24)) for i, text in enumerate(self.ocr_texts))
+        texts = tuple(Text(text, Box(40, 100 + 40 * i, 80, 24)) for i, text in enumerate(self.ocr_texts))
+        self._ocr_screen = Screen(
+            self.screen.snapshot + 1000, self.screen.app, self.screen.bundle, self.screen.window, bool(controls), controls, texts
+        )
+        return self._ocr_screen
 
     def wait_settle(self, max_ms: int) -> None:
         self._answer("wait_settle")

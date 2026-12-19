@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,7 @@ chat    everything else: questions, opinions, stories, jokes, feelings, complain
 
 Only a specific order or request to the assistant counts. A complaint, question, wish or remark is chat, even when it names an app, a button, the sound or a goal and even when an action would help: do not guess what they might want.
 If one message has both a complaint and an order, it is do.
+Repeating, rephrasing or insisting on an earlier order is still do.
 Recent Mac actions, when listed, are what the assistant just did on this computer. A short follow-up that corrects or continues one of them is do, even with no verb.
 
 User: bring up my email -> do
@@ -50,9 +52,30 @@ TOOLS_RULES = """You turn the user's order to a Mac voice assistant (speech reco
 
 Call one tool for EACH part of the order, all in this one reply, in the order the user said them: "close Mail and open Maps" is two calls. Prefer a direct tool; use `mouse` for buttons, links, tabs, files and anything else on the screen. Add nothing that was not ordered. Every order has a tool, however short it is. Only if the message is no order at all, such as a complaint or a question, call none and reply: chat
 
-To fill in a form or write a message (recipient, subject, body), call `mouse` to click each field and `type_text` to type into it, one call per step in order. Do not stop after the first click.
+To fill in a form, search box or message (recipient, subject, body, search query), call `mouse` to click each field, `type_text` to type into it, and `press_keys` with `return` to submit a search, one call per step in order. Do not stop after the first click.
 
-Recent Mac actions, when listed above the order, were already done: never repeat them. Use them to tell what a short follow-up means, such as "the other one", "and to sam", or "I meant the Calendar app"."""
+Recent Mac actions, when listed above the order, were already done: never repeat them. Continue from what was already done, or use them to tell what a short follow-up means, such as "the other one", "and to sam", or "I meant the Calendar app"."""
+
+ORDER_COMPLETE_PROMPT = """A user gave a spoken order to a Mac assistant, and the assistant carried out some steps so far. Did those steps already finish the user's entire order, or is there still another step left to do on the screen? Reply with exactly one word: done or more.
+
+Order: open Notes
+Done so far: Opened Notes. -> done
+Order: click Reply
+Done so far: Clicked the "Reply" button in Mail. -> done
+Order: type hello there
+Done so far: Typed "hello there". -> done
+Order: open Calendar and switch to week view
+Done so far: Opened Calendar. -> more
+Order: search for pasta recipes on Wikipedia
+Done so far: Opened wikipedia.org in the browser. -> more
+Order: search for pasta recipes on Wikipedia
+Done so far: Opened wikipedia.org in the browser. Clicked the "Search" field in Google Chrome. -> more
+Order: search for pasta recipes on Wikipedia
+Done so far: Opened wikipedia.org in the browser. Clicked the "Search" field in Google Chrome. Typed "pasta recipes". Pressed return in Google Chrome. -> done
+Order: find the pasta recipe article on Wikipedia
+Done so far: Opened wikipedia.org in the browser. Clicked the "Search" field in Google Chrome. Typed "pasta recipes". Pressed return in Google Chrome. -> more
+Order: find the pasta recipe article on Wikipedia
+Done so far: Opened wikipedia.org in the browser. Clicked the "Search" field in Google Chrome. Typed "pasta recipes". Pressed return in Google Chrome. Clicked the "Pasta" link in Google Chrome. -> done"""
 
 TOOLS_CACHE = "mac-tools"
 MEDIA_ACTIONS = ("play", "pause", "next", "previous")
@@ -87,7 +110,8 @@ HUB_TOOLS = frozenset((Tool.NOTES, Tool.START_BUILD, Tool.MESSAGE_BUILD, Tool.AN
 @dataclass(frozen=True)
 class Call:
     tool: Tool
-    value: str  # every tool takes exactly one argument
+    value: str  # primary argument
+    target: str = ""  # optional secondary argument, e.g. website url for `media`
 
 
 def _tool(tool: Tool, description: str, argument: str, meaning: str, values: tuple[str, ...] = ()) -> dict[str, Any]:
@@ -98,11 +122,13 @@ def _tool(tool: Tool, description: str, argument: str, meaning: str, values: tup
 
 TOOL_SCHEMAS = [
     _tool(
-        Tool.OPEN_APP, "Open or show an app, such as Calendar, or bring it to the front if it is already running.", "name",
+        Tool.OPEN_APP,
+        "Open or show an app, or bring it to the front if it is already running. Prefer a dedicated installed app that matches the task over System Settings.",
+        "name",
         "The app's name",
     ),
     _tool(Tool.QUIT_APP, "Quit a whole app. Not for a single tab or window.", "name", "The app's name"),
-    _tool(Tool.OPEN_URL, "Open a website in the default browser, such as Gmail, YouTube or Reddit.", "url", "Full https:// address"),
+    _tool(Tool.OPEN_URL, "Open a website or focus its already-open tab in the default browser, such as Gmail or Reddit.", "url", "Full https:// address"),
     _tool(
         Tool.PRESS_KEYS,
         "Press a standard macOS keyboard shortcut in the front app, for anything that has one: a new blank tab, closing a tab, "
@@ -116,7 +142,24 @@ TOOL_SCHEMAS = [
         Tool.SET_VOLUME, "Change the Mac's sound volume.", "change",
         "up (a bit louder), down (a bit quieter), max, mute, *2 (double), *0.5 (half), +50%, -30%, or an exact level from 0 to 100",
     ),
-    _tool(Tool.MEDIA, "Control the music or video that is playing.", "action", "play, pause, next or previous", MEDIA_ACTIONS),
+    {
+        "type": "function",
+        "function": {
+            "name": Tool.MEDIA.value,
+            "description": "Control music or video playback (play, pause, next or previous).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "play, pause, next or previous", "enum": list(MEDIA_ACTIONS)},
+                    "on": {
+                        "type": "string",
+                        "description": '"player" for Spotify, Apple Music or general music, OR the full https:// address when the user named a website',
+                    },
+                },
+                "required": ["action", "on"],
+            },
+        },
+    },
     _tool(
         Tool.MOUSE,
         "Click, double-click, right-click, drag or scroll something visible on the screen. One gesture per call.",
@@ -163,13 +206,48 @@ def is_order(brain: LocalBrain, said: str, last_line: str, recent: str = "") -> 
     return brain.classify_setting(GATE_PROMPT, heard, max_tokens=4).lower().startswith("do")
 
 
-def tools_prompt(apps: Apps | None, projects: str) -> str:
-    front = f"Front app: {apps.front}. Running: {', '.join(app.name for app in apps.running)}.\n" if apps is not None else ""
-    return f"{TOOLS_RULES}\n\n{front}The user's software projects (code to build or fix, not apps to open): {projects}."
+def is_order_incomplete(brain: LocalBrain, said: str, done_so_far: str) -> bool:
+    """Whether `said` still has an unfinished step after `done_so_far` opened an app or website."""
+    return brain.classify_setting(ORDER_COMPLETE_PROMPT, f"Order: {said}\nDone so far: {done_so_far}", max_tokens=3).lower().startswith("more")
+
+
+def tools_prompt(apps: Apps | None, projects: str, purposes: Mapping[str, str] | None = None) -> str:
+    if apps is None:
+        app_block = ""
+    else:
+        running = ", ".join(app.name for app in apps.running)
+        seen: set[str] = set()
+        installed_items: list[str] = []
+        tags = purposes or {}
+        for app in apps.installed:
+            if app.bundle in seen or app.bundle.startswith("com.apple."):
+                continue
+            seen.add(app.bundle)
+            purpose = tags.get(app.bundle, "")
+            show_purpose = purpose and purpose.lower() != app.name.lower()
+            installed_items.append(f"{app.name} ({purpose})" if show_purpose else app.name)
+        installed = f"Installed apps: {', '.join(installed_items)}.\n" if installed_items else ""
+        windows = f"Visible windows: {' | '.join(apps.windows)}.\n" if apps.windows else ""
+        tabs = (
+            "Open browser tabs: "
+            + " | ".join(f"{t.title} [{t.host}]" if t.title else t.host for t in apps.tabs)
+            + ".\n"
+            if apps.tabs
+            else ""
+        )
+        app_block = f"Front app: {apps.front}. Running: {running}.\n{windows}{tabs}{installed}"
+    return f"{TOOLS_RULES}\n\n{app_block}The user's software projects (code to build or fix, not apps to open): {projects}."
 
 
 def pick_tools(
-    brain: LocalBrain, said: str, last_line: str, apps: Apps | None, projects: str, on_screen: str = "", recent: str = ""
+    brain: LocalBrain,
+    said: str,
+    last_line: str,
+    apps: Apps | None,
+    projects: str,
+    on_screen: str = "",
+    recent: str = "",
+    purposes: Mapping[str, str] | None = None,
 ) -> list[Call]:
     """
     One call per part of the order, in its order; none when the model sees no order. `on_screen` is the control in the front
@@ -178,7 +256,7 @@ def pick_tools(
     """
     order = f"{said}\n\n{_ON_SCREEN.format(on_screen[:_CONTROL_CHARS])}" if on_screen else said
     messages = [
-        {"role": "system", "content": tools_prompt(apps, projects)},
+        {"role": "system", "content": tools_prompt(apps, projects, purposes)},
         *([{"role": "assistant", "content": last_line[-_LAST_LINE_CHARS:]}] if last_line else []),
         {"role": "user", "content": f"{recent}\n\n{order}" if recent else order},
     ]
@@ -194,9 +272,17 @@ def parse_calls(answer: str) -> list[Call]:
     for block in re.findall(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", answer, re.DOTALL):
         try:
             call = json.loads(block)
-            ((argument, value),) = call["arguments"].items()
+            args = call["arguments"]
+            if not isinstance(args, dict) or not args:
+                raise ValueError("empty arguments")
             name = call["name"]
-            calls.append(Call(Tool(name) if name in Tool else _BY_ARGUMENT[argument], str(value).strip()))
+            if name == Tool.MEDIA.value and "action" in args:
+                raw_target = str(args.get("on") or args.get("website") or args.get("url") or "").strip()
+                target = "" if raw_target.lower() == "player" else raw_target
+                calls.append(Call(Tool.MEDIA, str(args["action"]).strip(), target))
+            else:
+                ((argument, value),) = args.items()
+                calls.append(Call(Tool(name) if name in Tool else _BY_ARGUMENT[argument], str(value).strip()))
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"unreadable tool call ({type(exc).__name__})") from exc
     return calls

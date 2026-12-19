@@ -75,10 +75,18 @@ class App:
 
 
 @dataclass(frozen=True)
+class BrowserTab:
+    title: str
+    host: str
+
+
+@dataclass(frozen=True)
 class Apps:
     front: str
     running: tuple[App, ...]
     installed: tuple[App, ...]
+    windows: tuple[str, ...] = ()
+    tabs: tuple[BrowserTab, ...] = ()
 
 
 class ClickKind(StrEnum):
@@ -111,7 +119,7 @@ class MacLink(Protocol):
     def quit_app(self, bundle: str) -> None:
         """Ask it to quit, as its own Quit menu item does. Never forces it."""
 
-    def open_url(self, url: str) -> None: ...
+    def open_url(self, url: str, *, reuse_only: bool = False) -> None: ...
 
     def media(self, action: str) -> None:
         """Press the `play`, `next` or `previous` media key. `play` also pauses."""
@@ -119,8 +127,8 @@ class MacLink(Protocol):
     def menu(self, item: str) -> str:
         """Use a menu bar command of the front app. Returns where it was, such as `File > Export as PDF…`."""
 
-    def ocr_click(self, text: str, kind: ClickKind) -> str:
-        """Click words that can be read on the screen. Returns the words as they are written there."""
+    def read_ocr(self) -> Screen:
+        """Read visible text in the front window via Vision OCR, as clickable labels."""
 
     def wait_settle(self, max_ms: int) -> None:
         """Until the screen holds still, at most `max_ms` (100 to 4000)."""
@@ -142,4 +150,6 @@ def decode_apps(reply: dict[str, Any]) -> Apps:
     def listed(key: str) -> tuple[App, ...]:
         return tuple(App(str(a["name"]), str(a["bundle"])) for a in reply[key])
 
-    return Apps(str(reply["front"]), listed("running"), listed("installed"))
+    windows = tuple(str(w) for w in reply.get("windows") or ())
+    tabs = tuple(BrowserTab(str(t.get("title") or ""), str(t["host"])) for t in reply.get("tabs") or () if t.get("host"))
+    return Apps(str(reply["front"]), listed("running"), listed("installed"), windows, tabs)

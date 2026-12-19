@@ -19,7 +19,7 @@ final class MacControlTests: XCTestCase {
             .pressKeys(try XCTUnwrap(KeyPress("shift+cmd+t"))), .typeText("see you tomorrow"), .apps,
             .openApp(bundle: "com.apple.Notes"), .quitApp(bundle: "com.spotify.client"),
             .openURL(try XCTUnwrap(URL(string: "https://www.youtube.com"))), .media(.next),
-            .menu(item: "Export as PDF"), .ocrClick(text: "Send", .click), .waitSettle(maxMs: 800),
+            .menu(item: "Export as PDF"), .readOCR, .waitSettle(maxMs: 800),
         ])
     }
 
@@ -34,7 +34,10 @@ final class MacControlTests: XCTestCase {
             "a3": .done,
             "a6": .apps(front: "Discord", running: [discord], installed: [MacApp(name: "Notes", bundle: "com.apple.Notes"), discord]),
             "a8": .failure(MacFailure(error: .stillOpen)),
-            "b2": .matched("File > Export as PDF…"), "b3": .matched("Send"),
+            "b2": .matched("File > Export as PDF…"),
+            "b3": .screen(MacScreen(snapshot: 8, app: "Surfshark", bundle: "com.surfshark.vpnclient.macos", window: "Surfshark", labelled: true,
+                                    controls: [(.label, "Disconnect", box(120, 420, 96, 22))],
+                                    texts: [ScreenText(text: "Disconnect", box: box(120, 420, 96, 22))])),
         ]
         for example in try examples("replies") {
             let id = try XCTUnwrap(example["id"] as? String)
@@ -56,10 +59,10 @@ final class MacControlTests: XCTestCase {
         XCTAssertEqual(error(["op": "open_url", "url": "vscode://file/tmp/a"]), .failed)
         XCTAssertEqual(error(["op": "open_url", "url": "youtube.com"]), .failed)
         XCTAssertNil(error(["op": "open_url", "url": "HTTP://example.com/a?b=c"]))
+        XCTAssertEqual(try? MacRequest(["op": "open_url", "url": "https://youtube.com", "reuse_only": true]),
+                       .openURL(URL(string: "https://youtube.com")!, reuseOnly: true))
         XCTAssertEqual(error(["op": "click", "snapshot": 1]), .failed)
         XCTAssertEqual(error(["op": "menu", "item": " "]), .failed)
-        XCTAssertEqual(error(["op": "ocr_click", "text": "", "kind": "click"]), .failed)
-        XCTAssertEqual(error(["op": "ocr_click", "text": "Send", "kind": "triple"]), .failed)
         for ms in [99, 4001] { XCTAssertEqual(error(["op": "wait_settle", "max_ms": ms]), .failed) }
         for ms in [100, 4000] { XCTAssertNil(error(["op": "wait_settle", "max_ms": ms])) }
         XCTAssertEqual(error(["op": "reboot"]), .failed)
@@ -83,7 +86,7 @@ final class MacControlTests: XCTestCase {
 
     func testOnlyWhatLooksAtThePictureNeedsScreenRecording() throws {
         let needs = try examples("requests").reduce(into: [String: MacPermissions]()) { $0[try XCTUnwrap($1["op"] as? String)] = try MacRequest($1).requiredPermissions }
-        XCTAssertEqual(needs["ocr_click"], [.accessibility, .screenRecording])
+        XCTAssertEqual(needs["read_ocr"], [.accessibility, .screenRecording])
         XCTAssertEqual(needs["wait_settle"], .screenRecording)
         XCTAssertEqual(needs.filter { $0.value.contains(.screenRecording) }.count, 2)
         XCTAssertEqual(needs["menu"], .accessibility)

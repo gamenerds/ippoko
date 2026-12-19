@@ -28,11 +28,11 @@ from ippoko.mac import guard
 from ippoko.mac.actions import ACTIONS, ACTIONS_PROMPT
 from ippoko.mac.apps import match_app
 from ippoko.mac.danger_prompt import DANGER_PROMPT
-from ippoko.mac.gesture import ocr_target, read_gesture
+from ippoko.mac.gesture import read_gesture
 from ippoko.mac.link import App, Box, MacError, MacLinkError, Text
 from ippoko.mac.pick import COPY_CACHE, NUMBER_CACHE
 from ippoko.mac.screen_list import list_controls
-from ippoko.mac.tools import GATE_PROMPT, TOOLS_CACHE, parse_calls
+from ippoko.mac.tools import GATE_PROMPT, ORDER_COMPLETE_PROMPT, TOOLS_CACHE, parse_calls
 from ippoko.memory import MemoryStore
 from ippoko.registry import ThreadRegistry
 from ippoko.t3_client import T3CodeClient, T3Reply
@@ -56,8 +56,8 @@ class Brain:
         self.looked_for: set[str] = set()
 
     def classify_setting(self, system: str, _text: str, **_kw: object) -> str:
-        question = {GATE_PROMPT: "gate", DANGER_PROMPT: "danger", guard.ORDER_PROMPT: "wants", guard.KEYS_PROMPT: "keys",
-                    guard.REPLY_PROMPT: "reply"}.get(system, "other")
+        question = {GATE_PROMPT: "gate", ORDER_COMPLETE_PROMPT: "complete", DANGER_PROMPT: "danger", guard.ORDER_PROMPT: "wants",
+                    guard.KEYS_PROMPT: "keys", guard.REPLY_PROMPT: "reply"}.get(system, "other")
         self.asked.append(question)
         if question == "gate":
             self.heard.append(_text)
@@ -67,9 +67,12 @@ class Brain:
         if cache_key == TOOLS_CACHE:
             self.asked.append("tools")
             self.ordered = messages[-1]["content"]
-            return "\n".join(
-                f'<tool_call>\n{json.dumps({"name": tool, "arguments": {"it": value}})}\n</tool_call>' for tool, value in self.calls
-            )
+            blocks = []
+            for call in self.calls:
+                tool, value, *extra = call
+                args = {"action": value, "on": extra[0] if extra else "player"} if tool == "media" else {"it": value}
+                blocks.append(f'<tool_call>\n{json.dumps({"name": tool, "arguments": args})}\n</tool_call>')
+            return "\n".join(blocks)
         if cache_key == ACTIONS_PROMPT:
             return str(list(ACTIONS).index(self.action) + 1) if self.action else "0"
         if cache_key in (NUMBER_CACHE, COPY_CACHE):
@@ -772,7 +775,7 @@ def _shows(link: FakeLink, *texts: str) -> FakeLink:
 @pytest.mark.parametrize("screen", [UNNAMED, make_screen("Reply", app="Figma")], ids=["no button has a name", "none of the names fits"])
 @pytest.mark.parametrize(("gesture", "kind"), [("Click", "click"), ("Double-click", "double"), ("Right-click", "right")])
 def test_words_on_the_screen_are_clicked_on_a_mac_too_small_for_the_pointer_model(start, screen, gesture: str, kind: str) -> None:
-    talk = start(Brain(("mouse", f'{gesture} the "Share" button')), _shows(FakeLink(screen), "Share"))
+    talk = start(Brain(("mouse", f'{gesture} the "Share" button in Figma'), button="Share"), _shows(FakeLink(screen), "Share"))
     assert talk.say("the share button").silent
     assert talk.link.did == [("ocr_click", "Share", kind)]
 
@@ -781,35 +784,41 @@ def test_words_are_read_only_after_no_button_fits_and_before_the_pointer_model(s
     talk = start(Brain(("mouse", 'Click the "Reply" button'), button="Reply"), _shows(FakeLink(), "Reply"))
     talk.say("click reply")
     assert talk.link.did == [("click", "Reply", "click")]
-    talk.brain.button = ""
+    talk.link.screen = make_screen("Other")
     talk.say("click reply")
     assert talk.link.did[1:] == [("ocr_click", "Reply", "click")] and pointed == []
 
 
 @pytest.mark.parametrize("error", [MacError.NOT_FOUND, MacLinkError(MacError.NO_PERMISSION, "screen_recording")])
 def test_the_pointer_model_takes_over_when_no_such_words_are_read(start, pointed: list[str], error) -> None:
-    talk = start(Brain(("mouse", "Click the red circle"), wants="no"), FakeLink(UNNAMED, ocr_click=error))
+    talk = start(Brain(("mouse", "Click the red circle"), wants="no"), FakeLink(UNNAMED, read_ocr=error))
+    assert talk.say("click the red circle").silent
+    assert pointed == ["Click the red circle"] and talk.link.did == []
+
+
+def test_the_pointer_model_takes_over_when_model_picks_no_ocr_label(start, pointed: list[str]) -> None:
+    talk = start(Brain(("mouse", "Click the red circle"), button="", wants="no"), _shows(FakeLink(UNNAMED), "Share", "Cancel"))
     assert talk.say("click the red circle").silent
     assert pointed == ["Click the red circle"] and talk.link.did == []
 
 
 @pytest.mark.parametrize("error", [MacError.FAILED, MacError.NO_ANSWER])
 def test_a_click_the_app_refused_or_left_unanswered_is_not_tried_again_by_the_pointer_model(start, pointed: list[str], error) -> None:
-    talk = start(Brain(("mouse", 'Click the "Share" button'), wants="no"), FakeLink(UNNAMED, ocr_click=error))
+    talk = start(Brain(("mouse", 'Click the "Share" button'), button="Share", wants="no"), _shows(FakeLink(UNNAMED, click=error), "Share"))
     assert not talk.say("click share").silent
     assert pointed == [], "never retry a refused or indeterminate click"
 
 
 def test_without_screen_recording_a_small_mac_says_what_to_turn_on(start) -> None:
-    link = FakeLink(UNNAMED, ocr_click=MacLinkError(MacError.NO_PERMISSION, "screen_recording"))
-    talk = start(Brain(("mouse", 'Click the "Share" button')), link)
+    link = FakeLink(UNNAMED, read_ocr=MacLinkError(MacError.NO_PERMISSION, "screen_recording"))
+    talk = start(Brain(("mouse", 'Click the "Share" button'), button="Share"), link)
     talk.say("click share")
     assert cu.blocked_line(("screen_recording",)) in talk.brain.told[0]
 
 
 def test_dangerous_words_wait_for_a_yes_unless_it_only_opens_a_menu(start) -> None:
-    talk = start(Brain(("mouse", 'Click the "Delete" button')), _shows(FakeLink(UNNAMED), "Delete"))
-    assert talk.say("delete it").reply == 'Click "Delete"?' and talk.link.did == []
+    talk = start(Brain(("mouse", 'Click the "Delete" button'), button="Delete"), _shows(FakeLink(UNNAMED), "Delete"))
+    assert talk.say("delete it").reply == 'Press "Delete"?' and talk.link.did == []
     talk.say("yes")
     assert talk.link.did == [("ocr_click", "Delete", "click")]
     talk.brain.calls = (("mouse", 'Right-click the "Delete" button'),)
@@ -818,25 +827,38 @@ def test_dangerous_words_wait_for_a_yes_unless_it_only_opens_a_menu(start) -> No
 
 
 def test_dangerous_words_they_did_not_ask_for_are_held_back(start, pointed: list[str]) -> None:
-    talk = start(Brain(("mouse", 'Click the "Delete" button'), wants="no"), _shows(FakeLink(UNNAMED), "Delete"))
+    talk = start(Brain(("mouse", 'Click the "Delete" button'), button="Delete", wants="no"), _shows(FakeLink(UNNAMED), "Delete"))
     talk.say("favorite the second one")
     assert talk.link.did == [] and pointed == [] and talk.hub.mac._asking is None
 
 
 def test_a_yes_to_dangerous_words_does_nothing_in_another_window(start, pointed: list[str]) -> None:
-    talk = start(Brain(("mouse", 'Click the "Delete" button')), _shows(FakeLink(UNNAMED), "Delete"))
+    talk = start(Brain(("mouse", 'Click the "Delete" button'), button="Delete"), _shows(FakeLink(UNNAMED), "Delete"))
     talk.say("delete it")
     talk.link.screen = make_screen("", "", app="Figma", window="Another file", snapshot=2)
     talk.say("yes")
     assert talk.link.did == [] and pointed == []
 
 
-def test_after_a_yes_the_pointer_model_still_finds_what_cannot_be_read(start, pointed: list[str]) -> None:
-    talk = start(Brain(("mouse", 'Click the "Delete" button')), FakeLink(UNNAMED))
+def test_a_yes_to_dangerous_words_does_nothing_if_label_disappeared(start, pointed: list[str]) -> None:
+    talk = start(Brain(("mouse", 'Click the "Delete" button'), button="Delete"), _shows(FakeLink(UNNAMED), "Delete"))
     talk.say("delete it")
     assert pointed == []
+    talk.link.ocr_texts = []
     talk.say("yes")
-    assert pointed == ['Click "Delete"']
+    assert talk.link.did == [] and pointed == []
+
+
+def test_a_failed_mac_order_skips_screen_checkin_before_replying(start, monkeypatch: pytest.MonkeyPatch) -> None:
+    looked: list[str] = []
+    talk = start(Brain(("mouse", 'Click the "Disconnect" button in Surfshark'), wants="no"), FakeLink(UNNAMED))
+    talk.hub._context_need = lambda *_a, **_kw: (True, True)
+    talk.hub._look_at_screens = lambda *_a, **_kw: looked.append("screen") or "screen description"
+    monkeypatch.setattr(cu, "unavailable_reason", lambda _cfg: "")
+    monkeypatch.setattr(cu, "run", lambda *_a: (_ for _ in ()).throw(NotDone('Stopped "Disconnect" because the user moved the mouse.')))
+    talk.say("click disconnect")
+    assert looked == []
+    assert "moved the mouse" in talk.brain.told[0]
 
 
 # --- Several parts ----------------------------------------------------------------------------------
@@ -860,6 +882,106 @@ def test_a_page_gets_longer_to_hold_still_than_a_click(start) -> None:
     talk.say("press command a, then open example and type hi")
     keys, page = talk.link.settles
     assert keys < page
+
+
+def test_open_app_waits_for_a_cold_window_before_clicking_inside_it(start) -> None:
+    link = FakeLink()
+    no_window_left = [2]
+    orig_read = link.read_screen
+
+    def read_screen():
+        if link.screen.app == "Notes" and no_window_left[0] > 0:
+            no_window_left[0] -= 1
+            raise MacLinkError(MacError.NO_WINDOW)
+        return orig_read()
+
+    link.read_screen = read_screen
+    talk = start(Brain(("open_app", "notes"), ("mouse", 'Click "New"'), button="New"), link)
+    reply = talk.say("open notes and click new")
+    assert reply.silent and no_window_left[0] == 0
+    assert link.did == [("open_app", "test.Notes"), ("click", "New", "click")]
+    assert link.settles == [2500]
+
+
+def test_open_app_follows_up_on_the_new_window_when_the_order_is_not_done(start) -> None:
+    link = FakeLink()
+    brain = Brain(("open_app", "notes"), button="New")
+    verdicts = iter(("more", "done"))
+    orig_classify = brain.classify_setting
+    brain.classify_setting = lambda s, t, **kw: next(verdicts, "done") if s == ORDER_COMPLETE_PROMPT else orig_classify(s, t, **kw)
+    talk = start(brain, link)
+    reply = talk.say("make a new note in notes")
+    assert reply.silent
+    assert link.did == [("open_app", "test.Notes"), ("click", "New", "click")]
+    assert link.settles == [2500]
+
+
+def test_multi_step_search_and_select_completes_across_rounds(start) -> None:
+    link = FakeLink(make_screen("Search", app="Chrome", window="YouTube"))
+    orig_press = link.press_keys
+
+    def press_keys(combo: str) -> None:
+        orig_press(combo)
+        if combo == "return":
+            link.screen = make_screen("OpenAI Skydive Announcement", app="Chrome", window="OpenAI Skydive - YouTube", snapshot=2)
+
+    link.press_keys = press_keys
+    brain = Brain(("open_url", "https://www.youtube.com"), button="Search", wants="no")
+    rounds = [
+        ("more", (("mouse", "Click Search"),), "Search"),
+        ("more", (("type_text", "OpenAI Skydive"), ("press_keys", "return")), ""),
+        ("more", (("mouse", "Click OpenAI Skydive Announcement"),), "OpenAI Skydive Announcement"),
+        ("done", (), ""),
+    ]
+    orig_classify = brain.classify_setting
+
+    def classify(system: str, text: str, **kw: object) -> str:
+        if system == ORDER_COMPLETE_PROMPT:
+            verdict, next_calls, next_button = rounds.pop(0)
+            brain.calls, brain.button = next_calls, next_button
+            return verdict
+        return orig_classify(system, text, **kw)
+
+    brain.classify_setting = classify
+    talk = start(brain, link)
+    reply = talk.say("find the OpenAI Skydive announcement video on YouTube")
+    assert reply.silent
+    assert link.did == [
+        ("open_url", "https://www.youtube.com"),
+        ("click", "Search", "click"),
+        ("type_text", "OpenAI Skydive"),
+        ("press_keys", "return"),
+        ("click", "OpenAI Skydive Announcement", "click"),
+    ]
+
+
+def test_media_for_a_website_focuses_the_tab_and_clicks_play_instead_of_spotify(start, monkeypatch: pytest.MonkeyPatch) -> None:
+    spotify_calls: list[str] = []
+    monkeypatch.setattr(control_mod, "control_player", lambda action: spotify_calls.append(action) or ("Spotify", True))
+    link = FakeLink(make_screen("Play", app="Chrome"))
+    talk = start(Brain(("media", "play", "https://www.youtube.com"), button="Play"), link)
+    reply = talk.say("resume youtube playback")
+    assert reply.silent
+    assert spotify_calls == []
+    assert link.did == [("open_url", "https://www.youtube.com"), ("click", "Play", "click")]
+    assert link.settles == [2500]
+
+
+def test_media_with_spotify_target_still_controls_spotify(start, monkeypatch: pytest.MonkeyPatch) -> None:
+    spotify_calls: list[str] = []
+    monkeypatch.setattr(control_mod, "control_player", lambda action: spotify_calls.append(action) or ("Spotify", True))
+    talk = start(Brain(("media", "pause", "Spotify")), FakeLink())
+    assert talk.say("pause the music").silent
+    assert spotify_calls == ["pause"] and talk.link.did == []
+
+
+def test_media_for_an_unopened_website_reports_not_open_instead_of_opening_homepage(start) -> None:
+    link = FakeLink(open_url_reuse=MacError.NOT_FOUND)
+    talk = start(Brain(("media", "play", "https://www.youtube.com")), link)
+    reply = talk.say("resume youtube")
+    assert not reply.silent and reply.mac_failed
+    assert link.did == []
+    assert "youtube.com isn't open" in talk.brain.told[0]
 
 
 
@@ -1064,35 +1186,6 @@ def test_of_two_equal_apps_the_running_one_is_meant_and_else_neither() -> None:
 def test_one_gesture_is_read_in_the_pointer_models_wording(instruction: str, read: str | None) -> None:
     gesture = read_gesture(instruction)
     assert (gesture and gesture.text) == read
-
-
-@pytest.mark.parametrize(
-    ("instruction", "words"),
-    [
-        ('Click the "Send" button', "Send"),
-        ("Click on the 'Don't Save' button", "Don't Save"),
-        ('Double-click "Holiday photos"', "Holiday photos"),
-        ('Click the "Close" button', "Close"),
-        ('Click the "OK" button', "OK"),
-        ("Click Reply", "Reply"),
-        ("Right-click on the Export as PDF menu item", "Export as PDF"),
-        ("Click Don't Save", "Don't Save"),
-        ("Click the Відповісти button", "Відповісти"),
-        ("Click it", ""),
-        ("Click the button", ""),
-        ("Click the first one", ""),
-        ("Click the other one", ""),
-        ("Click the x", ""),
-        ('Click the "+" button', ""),
-        ('Click the x on the "Gmail" tab', ""),
-        ('Click the second "Delete" button', ""),
-        ('Click "Delete" next to "Invoice"', ""),
-        ('Drag the "Report" file to the "Work" folder', ""),
-        ('Scroll down until "Reviews" is visible', ""),
-    ],
-)
-def test_the_words_to_look_for_are_those_written_on_the_target(instruction: str, words: str) -> None:
-    assert ocr_target(read_gesture(instruction)) == words
 
 
 @pytest.mark.parametrize(("gesture", "direction"), [("Scroll down a bit", "down"), ('Scroll down until "Reviews" is visible', ""),

@@ -3,7 +3,7 @@ import ApplicationServices
 
 /// What a control is, as `read_screen` names it (`Control.kind` in src/ippoko/mac/link.py).
 enum ControlKind: String {
-    case link, button, field, option, tab, menu, checkbox, slider, row
+    case link, button, field, label, option, tab, menu, checkbox, slider, row
     case menuItem = "menu item", toggle = "switch"
 
     init?(role: String, subrole: String, web: Bool) {

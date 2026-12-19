@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import os
 import threading
 import time
@@ -39,7 +40,10 @@ QUEUE_DEPTH = 3
 COMPLETION_TIMEOUT_S = 10.0
 FIRST_FRAME_TIMEOUT_S = 2.0
 TAP_START_TIMEOUT_S = 5.0
+TAKEOVER_MOVE_PX = 20.0  # ignore 1-15 px post-orb-click jitter; any real hand move or click still takes over
+TAKEOVER_WINDOW_S = 0.5  # reset small sub-threshold jitter after this much quiet time
 MAX_DISPLAYS = 16
+OWN_BUNDLE = "com.ippoko.assistant.app"
 
 BUTTON_EVENTS = {
     Button.LEFT: (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp, Quartz.kCGEventLeftMouseDragged, Quartz.kCGMouseButtonLeft),
@@ -167,6 +171,46 @@ def _bundle_for_pid(pid: int) -> str:
     return str(app.bundleIdentifier() or "") if app is not None else ""
 
 
+def front_window_center(
+    windows: list[dict[str, Any]],
+    *,
+    front_pid: int | None = None,
+    own_bundle: str = OWN_BUNDLE,
+    bundle_for_pid: Callable[[int], str] = lambda _pid: "",
+) -> Point | None:
+    """Center of the front app's topmost visible normal window, skipping Ippoko itself."""
+    front_bundle = bundle_for_pid(front_pid) if front_pid else ""
+    wanted_pid = None if not front_pid or front_bundle.lower() == own_bundle else front_pid
+    fallback: Point | None = None
+    for window in windows:
+        if int(window.get("kCGWindowLayer", 0)) != 0 or float(window.get("kCGWindowAlpha", 1.0)) <= 0:
+            continue
+        bounds = window.get("kCGWindowBounds") or {}
+        x, y = float(bounds.get("X", 0)), float(bounds.get("Y", 0))
+        w, h = float(bounds.get("Width", 0)), float(bounds.get("Height", 0))
+        if w < 100 or h < 100:
+            continue
+        pid = int(window.get("kCGWindowOwnerPID", 0))
+        bundle = bundle_for_pid(pid) if pid > 0 else ""
+        if bundle.lower() == own_bundle:
+            continue
+        center = Point(int(x + w / 2), int(y + h / 2))
+        if wanted_pid is not None and pid == wanted_pid:
+            return center
+        if fallback is None and not is_protected_app(str(window.get("kCGWindowOwnerName") or ""), bundle):
+            fallback = center
+    return fallback
+
+
+def _front_window_point() -> Point | None:
+    workspace = Foundation.NSClassFromString("NSWorkspace")
+    front = workspace.sharedWorkspace().frontmostApplication() if workspace is not None else None
+    front_pid = int(front.processIdentifier()) if front is not None else None
+    options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+    windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
+    return front_window_center(list(windows), front_pid=front_pid, bundle_for_pid=_bundle_for_pid)
+
+
 def _is_protected_at(point: Point) -> bool:
     options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
     windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
@@ -239,6 +283,10 @@ class MacDesktop:
         location = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
         return Point(int(location.x), int(location.y))
 
+    def focus_point(self) -> Point:
+        """Center of the front app's visible window when known, else the cursor."""
+        return _front_window_point() or self.cursor()
+
     def move(self, to: Point, held: Button | None) -> None:
         if held is None:
             post(mouse_event(Quartz.kCGEventMouseMoved, to, Quartz.kCGMouseButtonLeft))
@@ -295,6 +343,9 @@ class UserMouseWatch:
         self.own_pid = os.getpid()
         self.touched = threading.Event()
         self.ready = threading.Event()
+        self._lock = threading.Lock()
+        self._move_px = 0.0
+        self._last_move_t = 0.0
         self.tap: Any = None
         self.loop: Any = None
         self.thread = threading.Thread(target=self._run, name="pointer-user-mouse", daemon=True)
@@ -305,9 +356,28 @@ class UserMouseWatch:
             raise RuntimeError("macOS refused the event tap that tells the user's mouse from ours")
 
     def take(self) -> bool:
-        touched = self.touched.is_set()
-        self.touched.clear()
+        with self._lock:
+            touched = self.touched.is_set()
+            if touched:
+                self.touched.clear()
+                self._move_px = 0.0
         return touched
+
+    def record_user_event(self, kind: int, *, dx: float = 0.0, dy: float = 0.0, now: float | None = None) -> bool:
+        """Record one external mouse event. Returns True once it counts as a user takeover."""
+        at = time.monotonic() if now is None else now
+        with self._lock:
+            if kind != Quartz.kCGEventMouseMoved:
+                self.touched.set()
+                return True
+            if at - self._last_move_t > TAKEOVER_WINDOW_S:
+                self._move_px = 0.0
+            self._last_move_t = at
+            self._move_px += math.hypot(dx, dy)
+            if self._move_px >= TAKEOVER_MOVE_PX:
+                self.touched.set()
+                return True
+            return False
 
     def stop(self) -> None:
         if self.tap is not None:
@@ -335,7 +405,9 @@ class UserMouseWatch:
         if kind in TAP_DISABLED:
             Quartz.CGEventTapEnable(self.tap, True)
         elif Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUnixProcessID) != self.own_pid:
-            self.touched.set()
+            dx = float(Quartz.CGEventGetDoubleValueField(event, Quartz.kCGEventMouseEventDeltaX)) if kind == Quartz.kCGEventMouseMoved else 0.0
+            dy = float(Quartz.CGEventGetDoubleValueField(event, Quartz.kCGEventMouseEventDeltaY)) if kind == Quartz.kCGEventMouseMoved else 0.0
+            self.record_user_event(kind, dx=dx, dy=dy)
         return event
 
 

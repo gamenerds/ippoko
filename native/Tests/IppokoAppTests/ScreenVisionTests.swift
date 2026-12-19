@@ -3,24 +3,6 @@ import AppKit
 import XCTest
 
 final class ScreenVisionTests: XCTestCase {
-    // MARK: Choosing among what was read
-
-    private func hit(_ x: CGFloat, confidence: Float = 1) -> OCRHit {
-        OCRHit(text: "Send", center: CGPoint(x: x, y: 0), box: .zero, confidence: confidence)
-    }
-
-    func testALineThatSaysJustThatComesFirst() {
-        let near = hit(0), exact = hit(500, confidence: 0.3)
-        XCTAssertEqual(OCRMatcher.selectBest([(near, false), (exact, true)], nearPoint: .zero), exact)
-        XCTAssertNil(OCRMatcher.selectBest([], nearPoint: .zero))
-    }
-
-    func testThenTheNearestAndOfTwoInOnePlaceTheClearest() {
-        let blurred = hit(100, confidence: 0.4), clear = hit(100.5, confidence: 0.9), far = hit(300)
-        XCTAssertEqual(OCRMatcher.selectBest([(far, true), (blurred, true), (clear, true)], nearPoint: .zero), clear)
-        XCTAssertEqual(OCRMatcher.selectBest([(blurred, true), (far, true), (clear, true)], nearPoint: nil), far)
-    }
-
     // MARK: Reading a real picture
 
     private static let size = CGSize(width: 1000, height: 600)
@@ -40,34 +22,32 @@ final class ScreenVisionTests: XCTestCase {
         return try XCTUnwrap(context.makeImage())
     }
 
-    func testFindsTextInAPictureAndWhereItIsOnTheScreen() throws {
+    func testReadsTextInReadingOrderAndMapsCoordinatesToDisplay() throws {
         let image = try picture([("Cancel Order", CGPoint(x: 60, y: 40)), ("Send", CGPoint(x: 700, y: 480)), ("Export as PDF", CGPoint(x: 60, y: 300)),
                                  ("Bookmarks", CGPoint(x: 500, y: 150))])
         // A second display at half the size, up and to the right of the main one.
         let display = CGRect(x: 1920, y: -200, width: 500, height: 300)
-        func find(_ query: String, in window: CGRect? = nil, near: CGPoint? = nil) throws -> OCRHit? {
-            try ScreenVision.findText(query, in: image, logicalBounds: display, windowFrame: window, nearPoint: near)
-        }
+        let hits = try ScreenVision.readText(in: image, logicalBounds: display)
+        XCTAssertEqual(hits.map(\.text), ["Cancel Order", "Bookmarks", "Export as PDF", "Send"])
         func isAt(_ hit: OCRHit?, x: ClosedRange<CGFloat>, y: ClosedRange<CGFloat>) -> Bool {
             hit.map { x.contains(($0.center.x - display.minX) * 2) && y.contains(($0.center.y - display.minY) * 2) } ?? false
         }
-        let send = try find("send", near: display.origin)
-        XCTAssertEqual(send?.text, "Send")
+        let send = hits.first { $0.text == "Send" }
         XCTAssertTrue(isAt(send, x: 700...760, y: 480...512), "\(String(describing: send))")
-        let export = try find("export as pdf")
-        XCTAssertEqual(export?.text, "Export as PDF")
+        let export = hits.first { $0.text == "Export as PDF" }
         XCTAssertTrue(isAt(export, x: 100...200, y: 300...332), "\(String(describing: export))")
-        XCTAssertNil(try find("cancel"), "a harmless word must not match a longer dangerous line")
-        XCTAssertNil(try find("send", in: CGRect(x: 1920, y: -200, width: 200, height: 150)), "outside the front window")
-        XCTAssertNil(try find("book"), "a part of a word")
-        XCTAssertNil(try find("Delete"))
+
+        let cropped = try ScreenVision.readText(in: image, logicalBounds: display, windowFrame: CGRect(x: 1920, y: -200, width: 200, height: 150))
+        XCTAssertEqual(cropped.map(\.text), ["Cancel Order"])
     }
 
-    func testOfTwoAlikeTheNearestIsFound() throws {
+    func testReadsMultipleAlikeLabelsWithDistinctBounds() throws {
         let image = try picture([("Reply", CGPoint(x: 60, y: 60)), ("Reply", CGPoint(x: 800, y: 500))])
         let bounds = CGRect(origin: .zero, size: Self.size)
-        XCTAssertLessThan(try XCTUnwrap(ScreenVision.findText("Reply", in: image, logicalBounds: bounds, nearPoint: .zero)).center.x, 200)
-        XCTAssertGreaterThan(try XCTUnwrap(ScreenVision.findText("Reply", in: image, logicalBounds: bounds, nearPoint: CGPoint(x: 1000, y: 600))).center.x, 750)
+        let hits = try ScreenVision.readText(in: image, logicalBounds: bounds)
+        XCTAssertEqual(hits.map(\.text), ["Reply", "Reply"])
+        XCTAssertLessThan(hits[0].center.x, 200)
+        XCTAssertGreaterThan(hits[1].center.x, 750)
     }
 
     // MARK: Holding still

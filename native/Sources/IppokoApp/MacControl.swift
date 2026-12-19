@@ -29,10 +29,10 @@ enum MacRequest: Equatable {
     case pressKeys(KeyPress)
     case typeText(String)
     case openApp(bundle: String), quitApp(bundle: String)
-    case openURL(URL)
+    case openURL(URL, reuseOnly: Bool = false)
     case media(MediaKey)
     case menu(item: String)
-    case ocrClick(text: String, ClickKind)
+    case readOCR
     case waitSettle(maxMs: Int)
 
     init(_ fields: [String: Any]) throws {
@@ -66,10 +66,10 @@ enum MacRequest: Equatable {
             guard let url = URL(string: try get("url")), ["http", "https"].contains(url.scheme?.lowercased()), url.host?.nonEmpty != nil else {
                 throw MacFailure(error: .failed, detail: "only web addresses can be opened")
             }
-            self = .openURL(url)
+            self = .openURL(url, reuseOnly: (fields["reuse_only"] as? Bool) ?? false)
         case "media": self = .media(try known(MediaKey(rawValue: try get("action")), "media key"))
         case "menu": self = .menu(item: try words("item"))
-        case "ocr_click": self = .ocrClick(text: try words("text"), try clickKind())
+        case "read_ocr": self = .readOCR
         case "wait_settle":
             let maxMs: Int = try get("max_ms")
             guard (100...4000).contains(maxMs) else { throw MacFailure(error: .failed, detail: "max_ms is out of range") }
@@ -82,7 +82,7 @@ enum MacRequest: Equatable {
         switch self {
         case .apps, .openApp, .quitApp, .openURL: []
         case .readScreen, .click, .scroll, .pressKeys, .typeText, .media, .menu: .accessibility
-        case .ocrClick: [.accessibility, .screenRecording]
+        case .readOCR: [.accessibility, .screenRecording]
         case .waitSettle: .screenRecording
         }
     }
@@ -98,7 +98,7 @@ struct MacScreen {
 enum MacReply {
     case done, failure(MacFailure)
     case screen(MacScreen)
-    case apps(front: String, running: [MacApp], installed: [MacApp])
+    case apps(front: String, running: [MacApp], installed: [MacApp], windows: [String] = [], tabs: [OpenBrowserTab] = [])
     case matched(String)
 
     func message(id: String) -> [String: Any] {
@@ -111,8 +111,10 @@ enum MacReply {
             let texts = s.texts.map { ["text": $0.text, "box": $0.box.list] as [String: Any] }
             fields.merge(["snapshot": s.snapshot, "app": s.app, "bundle": s.bundle, "window": s.window, "labelled": s.labelled,
                           "controls": controls, "texts": texts]) { $1 }
-        case .apps(let front, let running, let installed):
+        case .apps(let front, let running, let installed, let windows, let tabs):
             fields.merge(["front": front, "running": running.map(\.fields), "installed": installed.map(\.fields)]) { $1 }
+            if !windows.isEmpty { fields["windows"] = windows }
+            if !tabs.isEmpty { fields["tabs"] = tabs.map(\.fields) }
         case .matched(let name): fields["matched"] = name
         }
         return fields
@@ -140,7 +142,7 @@ enum MacPermission {
             throw MacFailure(error: .noPermission, detail: name())
         }
         if needed.contains(.screenRecording), !CGPreflightScreenCaptureAccess() {
-            if case .ocrClick = request { askScreenRecording }  // the brain can do without waiting, so that never asks
+            if case .readOCR = request { askScreenRecording }  // the brain can do without waiting, so that never asks
             throw MacFailure(error: .noPermission, detail: "screen_recording")
         }
     }
@@ -158,7 +160,12 @@ final class MacControl {
     /// The app the user was in before Ippoko's own window or orb took the front.
     private var lastFront: NSRunningApplication?
     private var askedForLabels: [pid_t: Date] = [:]
-    private var snapshots: [(id: Int, app: pid_t, window: AXUIElement?, controls: [ScreenWalk<AXUIElement>.Control])] = []
+    private enum SnapshotTargets {
+        case ax([ScreenWalk<AXUIElement>.Control])
+        case ocr([OCRHit])
+    }
+
+    private var snapshots: [(id: Int, app: pid_t, window: AXUIElement?, targets: SnapshotTargets)] = []
     private var lastSnapshot: Int
     /// When the brain stops waiting for the request being carried out.
     private var deadline = Date.distantPast
@@ -240,16 +247,18 @@ final class MacControl {
         case .typeText(let text): try type(text)
         case .media(let key): Input.press(key)
         case .menu(let item): return .matched(try useMenu(item))
-        case .ocrClick(let text, let kind): return .matched(try clickText(text, kind))
+        case .readOCR: return .screen(try readOCR())
         case .waitSettle(let maxMs):
             try ScreenVision.waitForSettle(maxMs: maxMs, preferredWindowFrame: frontWindowFrame, cursorPoint: Self.cursor, deadline: deadline)
         case .apps:
             let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-            return .apps(front: frontApp?.localizedName ?? "", running: running.compactMap(Self.listed), installed: installed.list())
+            return .apps(front: frontApp?.localizedName ?? "", running: running.compactMap(Self.listed), installed: installed.list(),
+                         windows: visibleWindows(), tabs: browserTabs.listOpenTabs(front: frontApp))
         case .openApp(let bundle): try open(bundle)
         case .quitApp(let bundle): try quit(bundle)
-        case .openURL(let url):
-            if browserTabs.openOrReuse(url, front: frontApp) { break }
+        case .openURL(let url, let reuseOnly):
+            if browserTabs.openOrReuse(url, front: frontApp, reuseOnly: reuseOnly) { break }
+            if reuseOnly { throw MacFailure(error: .notFound, detail: "no matching tab is open") }
             try checkStillWanted()
             try wait { NSWorkspace.shared.open(url, configuration: .init(), completionHandler: $0) }
         }
@@ -322,7 +331,7 @@ final class MacControl {
         let front = AX.frontWindow(AXUIElementCreateApplication(app.processIdentifier))
         guard let (window, walk) = look(app) else { throw MacFailure(error: .noWindow) }
         lastSnapshot += 1
-        snapshots = snapshots.suffix(3) + [(lastSnapshot, app.processIdentifier, front, walk.controls)]
+        snapshots = snapshots.suffix(3) + [(lastSnapshot, app.processIdentifier, front, .ax(walk.controls))]
         NSLog("[IppokoMac] %@: %d elements, %d controls, %d texts%@", app.localizedName ?? "?", walk.read, walk.controls.count, walk.texts.count,
               walk.cut ? ", cut short" : "")
         return MacScreen(snapshot: lastSnapshot, app: app.localizedName ?? "", bundle: app.bundleIdentifier ?? "", window: window.title.oneLine(160),
@@ -351,28 +360,53 @@ final class MacControl {
 
     private func click(_ snapshot: Int, _ control: Int, _ kind: ClickKind) throws {
         try checkNotProtected()
-        guard let shot = snapshots.first(where: { $0.id == snapshot }), shot.controls.indices.contains(control) else {
+        guard let shot = snapshots.first(where: { $0.id == snapshot }) else {
             throw MacFailure(error: .changed, detail: "that screen is no longer remembered")
         }
-        let was = shot.controls[control]
-        var walk = AX.walk()
-        guard let now = walk.again(was) else { throw MacFailure(error: .changed, detail: "the control is gone or is something else now") }
-        let point = ClickPoint.choose(now.box, target: now.element, at: AX.element(at:), parent: { AX.element($0, kAXParentAttribute) }, isControl: { element in
-            let info = AX.info(element)
-            return ControlKind(role: info.role, subrole: info.subrole, web: now.place.web) != nil && !info.isText(row: now.kind == .row, focused: false)
-        })
-        try checkStillWanted()
-        // Pressing a button in an app the user has left can answer "done" while nothing happens.
-        guard frontApp?.processIdentifier == shot.app else { throw MacFailure(error: .changed, detail: "another app is in front now") }
-        guard AX.frontWindow(AXUIElementCreateApplication(shot.app)) == shot.window else {
-            throw MacFailure(error: .changed, detail: "another window is in front now")
+        switch shot.targets {
+        case .ax(let controls):
+            guard controls.indices.contains(control) else {
+                throw MacFailure(error: .changed, detail: "that screen is no longer remembered")
+            }
+            let was = controls[control]
+            var walk = AX.walk()
+            guard let now = walk.again(was) else { throw MacFailure(error: .changed, detail: "the control is gone or is something else now") }
+            let point = ClickPoint.choose(now.box, target: now.element, at: AX.element(at:), parent: { AX.element($0, kAXParentAttribute) }, isControl: { element in
+                let info = AX.info(element)
+                return ControlKind(role: info.role, subrole: info.subrole, web: now.place.web) != nil && !info.isText(row: now.kind == .row, focused: false)
+            })
+            try checkStillWanted()
+            // Pressing a button in an app the user has left can answer "done" while nothing happens.
+            guard frontApp?.processIdentifier == shot.app else { throw MacFailure(error: .changed, detail: "another app is in front now") }
+            guard AX.frontWindow(AXUIElementCreateApplication(shot.app)) == shot.window else {
+                throw MacFailure(error: .changed, detail: "another window is in front now")
+            }
+            if let point { return Input.click(point, kind) }
+            // Pressing a field doesn't put the cursor in it.
+            guard kind == .click, now.kind != .field, AX.supportsPress(now.element) else { throw MacFailure(error: .covered) }
+            let error = AXUIElementPerformAction(now.element, kAXPressAction as CFString)
+            // A button that opens a menu answers only after the menu closes, so no answer in time is not a failure.
+            guard error == .success || error == .cannotComplete else { throw MacFailure(error: .failed, detail: "press error \(error.rawValue)") }
+        case .ocr(let hits):
+            guard hits.indices.contains(control) else {
+                throw MacFailure(error: .changed, detail: "that screen is no longer remembered")
+            }
+            let hit = hits[control]
+            try bringForward()
+            guard frontApp?.processIdentifier == shot.app,
+                  AX.frontWindow(AXUIElementCreateApplication(shot.app)) == shot.window else {
+                throw MacFailure(error: .changed, detail: "another window is in front now")
+            }
+            // The picture leaves protected apps and Ippoko out, and shows background windows too.
+            guard let owner = AX.element(at: hit.center).flatMap(AX.app), !isProtected(owner) else {
+                throw MacFailure(error: .failed, detail: "protected app")
+            }
+            guard owner.processIdentifier == shot.app else {
+                throw MacFailure(error: .covered, detail: "another app is on top of it")
+            }
+            try checkStillWanted()
+            Input.click(hit.center, kind)
         }
-        if let point { return Input.click(point, kind) }
-        // Pressing a field doesn't put the cursor in it.
-        guard kind == .click, now.kind != .field, AX.supportsPress(now.element) else { throw MacFailure(error: .covered) }
-        let error = AXUIElementPerformAction(now.element, kAXPressAction as CFString)
-        // A button that opens a menu answers only after the menu closes, so no answer in time is not a failure.
-        guard error == .success || error == .cannotComplete else { throw MacFailure(error: .failed, detail: "press error \(error.rawValue)") }
     }
 
     private func useMenu(_ item: String) throws -> String {
@@ -391,32 +425,21 @@ final class MacControl {
         return box.isEmpty ? nil : box
     }
 
-    /// Clicks words that are only in the picture of an app, for one that doesn't share its button names.
-    private func clickText(_ text: String, _ kind: ClickKind) throws -> String {
+    /// Reads the visible text in the front window via Vision OCR, for apps that don't expose every button to Accessibility.
+    private func readOCR() throws -> MacScreen {
         try checkNotProtected()
-        try bringForward()
         guard let app = frontApp, let window = AX.frontWindow(AXUIElementCreateApplication(app.processIdentifier)) else {
             throw MacFailure(error: .noWindow)
         }
-        let box = AX.info(window).box
-        let windowFrame = box.isEmpty ? nil : box
-        guard let hit = try ScreenVision.findTextOnScreen(text, preferredWindowFrame: windowFrame, cursorPoint: Self.cursor, deadline: deadline) else {
-            throw MacFailure(error: .notFound, detail: "no such text on the screen")
-        }
-        // The picture leaves protected apps and Ippoko out, and shows background windows too.
-        guard let owner = AX.element(at: hit.center).flatMap(AX.app), !isProtected(owner) else {
-            throw MacFailure(error: .failed, detail: "protected app")
-        }
-        guard owner.processIdentifier == app.processIdentifier else {
-            throw MacFailure(error: .covered, detail: "another app is on top of it")
-        }
-        guard frontApp?.processIdentifier == app.processIdentifier,
-              AX.frontWindow(AXUIElementCreateApplication(app.processIdentifier)) == window else {
-            throw MacFailure(error: .changed, detail: "another window is in front now")
-        }
-        try checkStillWanted()
-        Input.click(hit.center, kind)
-        return hit.text
+        let info = AX.info(window)
+        let windowFrame = info.box.isEmpty ? nil : info.box
+        let hits = try ScreenVision.readTextOnScreen(preferredWindowFrame: windowFrame, cursorPoint: Self.cursor, deadline: deadline)
+        lastSnapshot += 1
+        snapshots = snapshots.suffix(3) + [(lastSnapshot, app.processIdentifier, window, .ocr(hits))]
+        NSLog("[IppokoMac] %@: %d OCR texts", app.localizedName ?? "?", hits.count)
+        return MacScreen(snapshot: lastSnapshot, app: app.localizedName ?? "", bundle: app.bundleIdentifier ?? "", window: info.title.oneLine(160),
+                         labelled: !hits.isEmpty, controls: hits.map { (.label, $0.text, Box($0.box)) },
+                         texts: hits.map { ScreenText(text: $0.text, box: Box($0.box)) })
     }
 
     private func pressKeys(_ key: KeyPress) throws {
@@ -457,6 +480,30 @@ final class MacControl {
     }
 
     // MARK: Apps
+
+    private func visibleWindows(limit: Int = 12) -> [String] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var seen: Set<String> = []
+        var result: [String] = []
+        for info in list {
+            guard (info[kCGWindowLayer as String] as? Int ?? 0) == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let owner = info[kCGWindowOwnerName as String] as? String, !owner.isEmpty,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  (bounds["Width"] as? Double ?? 0) >= 100, (bounds["Height"] as? Double ?? 0) >= 100 else { continue }
+            let pid = info[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            let bundle = pid > 0 ? (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "") : ""
+            if bundle == PrivacyShield.ownBundle || PrivacyShield.isProtected(appName: owner, bundleID: bundle) { continue }
+            let title = (info[kCGWindowName as String] as? String ?? "").oneLine(60)
+            let label = title.isEmpty ? owner : "\(owner): \(title)"
+            guard seen.insert(label).inserted else { continue }
+            result.append(label)
+            if result.count >= limit { break }
+        }
+        return result
+    }
 
     private static func listed(_ app: NSRunningApplication) -> MacApp? {
         guard let name = app.localizedName, let bundle = app.bundleIdentifier, bundle != PrivacyShield.ownBundle else { return nil }

@@ -11,7 +11,7 @@
     {"type": "mac_request", "id": "a9", "op": "open_url", "within": 12, "url": "https://www.youtube.com"},
     {"type": "mac_request", "id": "b1", "op": "media", "within": 4, "action": "next"},
     {"type": "mac_request", "id": "b2", "op": "menu", "within": 4, "item": "Export as PDF"},
-    {"type": "mac_request", "id": "b3", "op": "ocr_click", "within": 6, "text": "Send", "kind": "click"},
+    {"type": "mac_request", "id": "b3", "op": "read_ocr", "within": 6},
     {"type": "mac_request", "id": "b4", "op": "wait_settle", "within": 4, "max_ms": 800}
   ],
   "replies": [
@@ -33,6 +33,11 @@
     },
     {"type": "mac_reply", "id": "a8", "error": "still_open", "detail": ""},
     {"type": "mac_reply", "id": "b2", "error": "", "detail": "", "matched": "File > Export as PDF…"},
-    {"type": "mac_reply", "id": "b3", "error": "", "detail": "", "matched": "Send"}
+    {
+      "type": "mac_reply", "id": "b3", "error": "", "detail": "",
+      "snapshot": 8, "app": "Surfshark", "bundle": "com.surfshark.vpnclient.macos", "window": "Surfshark", "labelled": true,
+      "controls": [{"id": 0, "kind": "label", "name": "Disconnect", "box": [120, 420, 96, 22]}],
+      "texts": [{"text": "Disconnect", "box": [120, 420, 96, 22]}]
+    }
   ]
 }

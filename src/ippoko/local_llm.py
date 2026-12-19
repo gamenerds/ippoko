@@ -107,9 +107,9 @@ pomodoro_active true when a Pomodoro or break timer is running
 Reply with exactly one word:
 standby          the user tells the assistant to go quiet, enter standby, or stop responding
 not_you          the user says they were not talking to the assistant (talking to someone else, on a call, "that wasn't for you")
-resume           only when mode=wake_word: the user only tells the assistant to leave standby and keep listening again, with no other request
-resume_and_talk  only when mode=wake_word: the user tells the assistant to leave standby AND asks a question or gives a request
-goodbye          only when in_session=true: the user wraps up the conversation (thanks, bye, all good, talk later)
+always_on           only when mode=wake_word: the user tells the assistant to switch from standby to always-on listening, with no other request
+always_on_and_talk  only when mode=wake_word: the user tells the assistant to switch from standby to always-on listening AND asks a question or gives a request
+goodbye          only when in_session=true: the user wraps up the conversation (thanks, bye, all good, talk later). NOT a command for an app or window
 cancel           the user takes back what they just started saying (never mind, forget it, cancel that). NOT stopping music, a timer or a video
 ignore           only when in_session=false and push_to_talk=false: a stray filler word not meant for the assistant (um, uh, hmm, yeah)
 pomodoro         start, pause, resume, stop, skip, check, adjust or configure a Pomodoro, focus timer or break timer
@@ -124,9 +124,9 @@ User: sorry, I wasn't talking to you -> not_you
 mode=always_on, in_session=false, push_to_talk=false, pomodoro_active=false
 User: hold on, I'm on a call -> not_you
 mode=wake_word, in_session=true, push_to_talk=false, pomodoro_active=false
-User: okay you can keep listening now -> resume
+User: okay you can keep listening now -> always_on
 mode=wake_word, in_session=true, push_to_talk=false, pomodoro_active=false
-User: go back to conversation mode and tell me a joke -> resume_and_talk
+User: go back to conversation mode and tell me a joke -> always_on_and_talk
 mode=wake_word, in_session=true, push_to_talk=false, pomodoro_active=false
 User: why do you keep going into standby -> pass
 mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
@@ -159,7 +159,7 @@ mode=always_on, in_session=true, push_to_talk=false, pomodoro_active=false
 User: yeah I'm working on it -> pass"""
 
 TURN_CONTROLS = frozenset(
-    {"standby", "not_you", "resume", "resume_and_talk", "goodbye", "cancel", "ignore", "pomodoro", "setting", "pass"}
+    {"standby", "not_you", "always_on", "always_on_and_talk", "goodbye", "cancel", "ignore", "pomodoro", "setting", "pass"}
 )
 
 BUILD_INTENT_PROMPT = """You decide whether a voice assistant should start a coding job. Read what the user just said (speech recognition, may be garbled) and the assistant's previous line.
@@ -876,8 +876,8 @@ class LocalBrain:
         words = raw.split()
         token = re.sub(r"[^a-z_]", "", words[0].lower()) if words else ""
         allowed = {
-            "resume": mode == "wake_word",
-            "resume_and_talk": mode == "wake_word",
+            "always_on": mode == "wake_word",
+            "always_on_and_talk": mode == "wake_word",
             "goodbye": in_session,
             "ignore": not in_session and not push_to_talk,
         }

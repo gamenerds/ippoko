@@ -22,7 +22,7 @@ checkin_grace_sec = 60
 # Default pause before evaluating turn end (the hub can dynamically override this per turn)
 default_pause_tolerance_sec = 2.6
 # In wake_word mode, how long you can stay silent after a reply before the mic closes (talking never counts against it)
-standby_reply_window_sec = 10
+standby_reply_window_sec = 60
 # Maximum continuous utterance duration before auto-sending
 max_utterance_seconds = 180.0
 # Play instant 0ms pre-cached Kokoro backchannels ("Mm-hmm", "Right...") during long thoughts

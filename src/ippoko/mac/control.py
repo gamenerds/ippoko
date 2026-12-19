@@ -19,9 +19,10 @@ from ippoko.computer_use import NotDone
 from ippoko.config import IppokoConfig
 from ippoko.mac import guard
 from ippoko.mac.actions import ACTIONS_PROMPT, is_listed_key, names_keys, pick_action, read_combo
+from ippoko.mac.app_catalog import AppCatalog
 from ippoko.mac.apps import match_app
 from ippoko.mac.danger_prompt import DANGER_PROMPT
-from ippoko.mac.gesture import Gesture, ocr_target, read_gesture
+from ippoko.mac.gesture import Gesture, read_gesture
 from ippoko.mac.guard import Answer, Spot
 from ippoko.mac.link import App, Apps, ClickKind, MacError, MacLink, MacLinkError, Screen
 from ippoko.mac.pick import COPY_CACHE, NUMBER_CACHE, copy_prompt, number_prompt, pick
@@ -35,6 +36,7 @@ from ippoko.mac.tools import (
     Call,
     Tool,
     is_order,
+    is_order_incomplete,
     pick_tools,
     tools_prompt,
 )
@@ -53,11 +55,13 @@ _CLICK = re.compile(r"\b(?:click|tap|drag)\b", re.IGNORECASE)
 _FRONT = re.compile(r"\b(?:it|this|that|these|those|one)\b", re.IGNORECASE)  # what they are looking at
 _DICTATION = re.compile(r"\W*(?:(?:ok|okay|please|now)\W+)*(?:(type)(?: in| out)?|write(?: down| out)?(?! (?:in|into|on|to|under)\b))\W+(.+)", re.IGNORECASE | re.DOTALL)
 _JOINS = re.compile(r"[,;]|\b(?:and|then|also|plus|after|before)\b", re.IGNORECASE)  # between the parts of an order
-FRONT_WAIT_S = 3.0  # an app that was just opened has this long to come to the front before the next step
-_SETTLE_MAX_MS = {Tool.OPEN_URL: 2500}  # the screen has this long to hold still before the next step reads it
+FRONT_WAIT_S = 5.0  # an app that was just opened has this long to come to the front and show a window before the next step
+_SETTLE_MAX_MS = {Tool.OPEN_URL: 2500, Tool.OPEN_APP: 2500}  # the screen has this long to hold still before the next step reads it
 _SETTLE_DEFAULT_MAX_MS = 800
-_SETTLE_S = {Tool.OPEN_URL: 2.0}  # the wait when the app can't see the screen; a page needs longer than a click
+_SETTLE_S = {Tool.OPEN_URL: 2.0, Tool.OPEN_APP: 1.5}  # the wait when the app can't see the screen; a page or cold app needs longer than a click
 _SETTLE_DEFAULT_S = 0.4
+_MAX_FOLLOWUPS = 5  # bounded observe-then-act rounds (e.g. open -> click search -> type -> enter -> click result)
+_CONTINUABLE = frozenset((Tool.OPEN_APP, Tool.OPEN_URL, Tool.MOUSE, Tool.TYPE_TEXT, Tool.PRESS_KEYS, Tool.MENU))
 _RECENT_CHARS = 200
 
 _WHY = {
@@ -86,7 +90,7 @@ _TRY = {
     Tool.ANSWER: 'answer "{}"',
 }
 _CLICKED = {ClickKind.CLICK: "Clicked", ClickKind.DOUBLE: "Double-clicked", ClickKind.RIGHT: "Right-clicked"}
-_CLICK_VERB = {ClickKind.CLICK: "Click", ClickKind.DOUBLE: "Double-click", ClickKind.RIGHT: "Right-click"}
+_MEDIA_BUTTON = {"play": 'Click the "Play" button', "pause": 'Click the "Pause" button', "next": 'Click the "Next" button', "previous": 'Click the "Previous" button'}
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,7 @@ class Press:
     line: str
     spot: Spot
     kind: ClickKind
+    from_ocr: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,15 +132,7 @@ class Menu:
     item: str
 
 
-@dataclass(frozen=True)
-class OcrPress:
-    """Click these words where they are written on the screen."""
-
-    text: str
-    kind: ClickKind
-
-
-type Act = Press | Keys | Quit | Point | Menu | OcrPress
+type Act = Press | Keys | Quit | Point | Menu
 
 
 @dataclass(frozen=True)
@@ -159,6 +156,7 @@ class Report:
     ask_planner: bool = False  # whether the hub's planner still has to look at what they said
     unmet: bool = False  # an order that nothing here fits
     silent: bool = False  # it was all done on screen, with nothing left to say
+    failed: bool = False  # a Mac step failed, timed out, or was stopped partway
 
 
 class MacControl:
@@ -170,18 +168,25 @@ class MacControl:
         *,
         set_volume: Callable[[str], str],
         projects: Callable[[], str],
+        on_status: Callable[[str], None] = lambda _s: None,
         clock: Callable[[], float] = time.monotonic,
         pause: Callable[[float], None] = time.sleep,
     ) -> None:
         self._config, self._brain, self._link = config, brain, link
-        self._set_volume, self._projects = set_volume, projects
+        self._set_volume, self._projects, self._on_status = set_volume, projects, on_status
         self._clock, self._pause = clock, pause
         self._asking: Asking | None = None
         self._recent: deque[tuple[float, str, str]] = deque(maxlen=4)  # (when, what they said, what was done); never logged
         self._turn_began = threading.Event()
         self._preparing = threading.Lock()
+        self._catalog = AppCatalog(config, brain)
 
     # --- Ahead of the order ------------------------------------------------------------------------
+
+    def warm_app_catalog(self) -> None:
+        """Tag any newly installed apps in the background once the utility model is ready."""
+        if (apps := self._apps()) is not None:
+            self._catalog.refresh_async(apps.installed, stop=self._turn_began.is_set)
 
     def prepare(self) -> None:
         """Read what the next order will need into the tools model's cache while the user still talks. Stops once a turn begins."""
@@ -190,9 +195,16 @@ class MacControl:
         try:
             self._turn_began.clear()
             apps, stop = self._apps(), self._turn_began.is_set
+            if apps is not None:
+                self._catalog.refresh_async(apps.installed, stop=stop)
             self._brain.warm(GATE_PROMPT, cache_key=GATE_PROMPT, stop=stop)
             self._brain.warm(ACTIONS_PROMPT, cache_key=ACTIONS_PROMPT, stop=stop)
-            self._brain.warm(tools_prompt(apps, self._projects()), cache_key=TOOLS_CACHE, stop=stop, tools=TOOL_SCHEMAS)
+            self._brain.warm(
+                tools_prompt(apps, self._projects(), self._catalog.snapshot()),
+                cache_key=TOOLS_CACHE,
+                stop=stop,
+                tools=TOOL_SCHEMAS,
+            )
             screen = self._link.read_screen()
             if screen.labelled:
                 lines = list_controls(screen)
@@ -222,7 +234,7 @@ class MacControl:
         if answer is Answer.NO:
             return Report((f'Asked "{asking.question}" and they said no, so it was not done.', *_left_undone(asking.left)))
         line, done = self._attempt(lambda: self._carry_out(asking), "do what they said yes to")
-        return Report((line, *_left_undone(asking.left)), silent=done and not asking.left)
+        return Report((line, *_left_undone(asking.left)), silent=done and not asking.left, failed=not done)
 
     def _carry_out(self, asking: Asking) -> str:
         changed = "The screen changed after the question, so nothing was done."
@@ -241,16 +253,13 @@ class MacControl:
                 return self._quit(app)
             case Menu(item):
                 return self._use_menu(item, here.app)
-            case OcrPress(text, kind):
-                if (line := self._click_text(text, kind)) is not None:
-                    return line
-                if computer_use.unavailable_reason(self._config):
-                    raise NotDone(f'"{text}" isn\'t on the screen, so nothing was clicked.')
-                return computer_use.run(f'{_CLICK_VERB[kind]} "{text}"', self._config)
-            case Press(text, spot, kind):
-                for line in list_controls(screen):
-                    if line.text == text and guard.look_around(line, screen) == spot:
-                        return self._click(screen, line, kind)
+            case Press(text, spot, kind, from_ocr):
+                target_screen = self._link.read_ocr() if from_ocr else screen
+                if target_screen is None:
+                    raise NotDone(changed)
+                for line in list_controls(target_screen):
+                    if line.text == text and guard.look_around(line, target_screen) == spot:
+                        return self._click(target_screen, line, kind)
                 raise NotDone(changed)
 
     # --- What was just done -----------------------------------------------------------------------
@@ -286,7 +295,10 @@ class MacControl:
         calls, fits = self._decide(said, last_line, recent)
         log.info("Order or talk: order for %s", ", ".join(call.tool.value for call in calls) or ("a button" if fits else "no tool"))
         if fits is not None and (kind := _click_meant(calls)) is not None:
-            return self._press_for(said, *fits, kind)
+            report = self._press_for(said, *fits, kind)
+            if report.silent:
+                return self._continue_order(said, list(report.lines), report.volume, Tool.MOUSE, None, Call(Tool.MOUSE, fits[1].text))
+            return report
         steps = [call for call in calls if call.tool not in HUB_TOOLS]
         unnamed = [call for call in steps if call.tool is Tool.QUIT_APP and _is_guess(call, said)]
         if len(unnamed) > _MANY_QUITS:
@@ -300,7 +312,9 @@ class MacControl:
         fits = self._find_on_screen(said, last_line, recent)
         try:
             on_screen = fits[1].text if fits else ""
-            calls = pick_tools(self._brain, said, last_line, self._apps(), self._projects(), on_screen, recent)
+            calls = pick_tools(
+                self._brain, said, last_line, self._apps(), self._projects(), on_screen, recent, purposes=self._catalog.snapshot()
+            )
         except ValueError as exc:  # it says nothing against the button or an everyday action
             log.info("Tools: %s", exc)
             calls = []
@@ -329,41 +343,157 @@ class MacControl:
         if isinstance(outcome, Asking):
             return self._open_question(outcome)
         log.info("Button for the order: %s", "pressed" if done else "not pressed")
-        return Report((outcome,), silent=done)
+        return Report((outcome,), silent=done, failed=not done)
 
     def _open_question(self, asking: Asking) -> Report:
         self._asking = asking
         return Report(question=asking.question)
 
-    def _run(self, steps: list[Call], for_planner: tuple[Call, ...], said: str) -> Report:
+    def _run(self, steps: list[Call], for_planner: tuple[Call, ...], said: str, *, allow_followup: bool = True) -> Report:
         """Do the steps in order, then leave the planner its part. After one that failed or needs a yes, all the rest is left undone."""
         lines: list[str] = []
         volume = ""
         reads_screen = any(call.tool is Tool.ANSWER for call in for_planner)  # the answer needs what the steps brought up
+        last_opened_app: App | None = None
         for i, call in enumerate(steps):
             check_cancelled()
             more, left = i + 1 < len(steps) or reads_screen, (*steps[i + 1 :], *for_planner)
-            outcome, done = self._attempt(lambda call=call, more=more: self._do(call, said, more=more), _TRY[call.tool].format(call.value))
+            if call.tool is Tool.OPEN_APP:
+                outcome, done, last_opened_app = self._open_app_step(call.value, more=more)
+            else:
+                outcome, done = self._attempt(lambda call=call, more=more: self._do(call, said, more=more), _TRY[call.tool].format(call.value))
             if isinstance(outcome, Asking):
                 log.info("Step %d of %d (%s): asked first", i + 1, len(steps), call.tool.value)
                 return replace(self._open_question(replace(outcome, left=left)), volume=volume)
             log.info("Step %d of %d (%s): %s", i + 1, len(steps), call.tool.value, "done" if done else "not done")
             lines.append(outcome)
             if not done:
-                return Report((*lines, *_left_undone(left)), volume=volume)
+                return Report((*lines, *_left_undone(left)), volume=volume, failed=True)
             if call.tool is Tool.SET_VOLUME:
                 volume = _volume_spec(call.value)
             if more:
-                self._settle(call.tool)
+                self._settle(call.tool, call)
+        if allow_followup and not for_planner and steps and steps[-1].tool in _CONTINUABLE:
+            return self._continue_order(said, lines, volume, steps[-1].tool, last_opened_app, steps[-1], initial_steps=steps)
         return Report(tuple(lines), volume=volume, ask_planner=bool(for_planner), silent=not for_planner)
 
-    def _settle(self, tool: Tool) -> None:
+    def _open_app_step(self, value: str, *, more: bool) -> tuple[str, bool, App | None]:
+        opened: list[App] = []
+
+        def run() -> str:
+            apps = self._link.apps()
+            app = _the_one(value, match_app(value, (*apps.running, *apps.installed), apps.running), "opened")
+            self._on_status(f"Opening {app.name}...")
+            self._link.open_app(app.bundle)
+            opened.append(app)
+            if more:
+                self._on_status(f"Waiting for {app.name}...")
+                self._wait_for_front(app)
+            return f"Opened {app.name}."
+
+        outcome, done = self._attempt(run, _TRY[Tool.OPEN_APP].format(value))
+        return str(outcome), done, (opened[0] if opened else None)
+
+    def _continue_order(
+        self,
+        said: str,
+        lines: list[str],
+        volume: str,
+        last_tool: Tool,
+        last_opened_app: App | None,
+        last_call: Call | None = None,
+        initial_steps: list[Call] = (),
+    ) -> Report:
+        """Observe the updated screen and carry out remaining steps of `said`, up to `_MAX_FOLLOWUPS` rounds."""
+        opened_apps: set[str] = {c.value.lower() for c in initial_steps if c.tool is Tool.OPEN_APP}
+        if last_opened_app is not None:
+            opened_apps.add(last_opened_app.name.lower())
+        opened_urls: set[str] = {c.value.lower().rstrip("/") for c in initial_steps if c.tool is Tool.OPEN_URL}
+        typed_texts: set[str] = {c.value.lower() for c in initial_steps if c.tool is Tool.TYPE_TEXT}
+        clicked_controls: set[tuple[str, str, str]] = set()
+        if last_tool is Tool.MOUSE and last_call is not None:
+            clicked_controls.add(("", "", last_call.value))
+
+        for _ in range(_MAX_FOLLOWUPS):
+            check_cancelled()
+            done_summary = " ".join(lines)
+            if not is_order_incomplete(self._brain, said, done_summary):
+                break
+            log.info("Order continues after %s", last_tool.value)
+            if last_tool is Tool.OPEN_APP and last_opened_app is not None:
+                self._on_status(f"Waiting for {last_opened_app.name}...")
+                wait_outcome, wait_ok = self._attempt(lambda: self._wait_for_front(last_opened_app), f"wait for {last_opened_app.name}")
+                if not wait_ok:
+                    return Report((*lines, str(wait_outcome)), volume=volume, failed=True)
+            self._settle(last_tool, last_call)
+            step_recent = f'Recent Mac actions:\n- (just now) User: "{said}" -> {done_summary}'
+            fits = self._find_on_screen(said, "", step_recent)
+            if fits is not None and (
+                (fits[0].app, fits[0].window, fits[1].text) in clicked_controls
+                or (fits[1].control.kind == "field" and f'Clicked {_called(fits[1])} in {fits[0].app}.' in lines)
+            ):
+                fits = None
+            on_screen = fits[1].text if fits else ""
+            try:
+                next_calls = pick_tools(
+                    self._brain, said, "", self._apps(), self._projects(), on_screen, step_recent, purposes=self._catalog.snapshot()
+                )
+            except ValueError as exc:
+                log.info("Follow-up tools: %s", exc)
+                next_calls = []
+            next_calls = [
+                c for c in next_calls
+                if not (c.tool is Tool.OPEN_APP and c.value.lower() in opened_apps)
+                and not (c.tool is Tool.OPEN_URL and c.value.lower().rstrip("/") in opened_urls)
+                and not (c.tool is Tool.TYPE_TEXT and c.value.lower() in typed_texts)
+            ]
+            if fits is not None and (kind := _click_meant(next_calls)) is not None:
+                click_report = self._press_for(said, *fits, kind)
+                if click_report.question:
+                    return replace(click_report, volume=volume)
+                lines.extend(click_report.lines)
+                if click_report.failed:
+                    return replace(click_report, lines=tuple(lines), volume=volume)
+                clicked_controls.add((fits[0].app, fits[0].window, fits[1].text))
+                last_tool, last_opened_app, last_call = Tool.MOUSE, None, Call(Tool.MOUSE, fits[1].text)
+                continue
+            next_steps = [c for c in next_calls if c.tool not in HUB_TOOLS]
+            next_planner = tuple(c for c in next_calls if c.tool in HUB_TOOLS)
+            if not next_steps and not next_planner:
+                break
+            if len(next_steps) == 1 and next_steps[0] == last_call and not next_planner:
+                break
+            for c in next_steps:
+                if c.tool is Tool.OPEN_APP:
+                    opened_apps.add(c.value.lower())
+                elif c.tool is Tool.OPEN_URL:
+                    opened_urls.add(c.value.lower().rstrip("/"))
+                elif c.tool is Tool.TYPE_TEXT:
+                    typed_texts.add(c.value.lower())
+            follow = self._run(next_steps, next_planner, said, allow_followup=False)
+            volume = follow.volume or volume
+            if follow.question:
+                return replace(follow, volume=volume)
+            lines.extend(follow.lines)
+            if follow.failed or follow.ask_planner:
+                return replace(follow, lines=tuple(lines), volume=volume)
+            last_call = next_steps[-1]
+            last_tool = last_call.tool
+            last_opened_app = None
+            if last_tool not in _CONTINUABLE:
+                break
+        return Report(tuple(lines), volume=volume, silent=True)
+
+    def _settle(self, tool: Tool, call: Call | None = None) -> None:
         """Wait for what `tool` did to show, so the next step doesn't read the old screen."""
+        submits = tool is Tool.PRESS_KEYS and call is not None and read_combo(call.value) == "return"
+        max_ms = 2500 if submits else _SETTLE_MAX_MS.get(tool, _SETTLE_DEFAULT_MAX_MS)
+        fallback_s = 1.5 if submits else _SETTLE_S.get(tool, _SETTLE_DEFAULT_S)
         try:
-            self._link.wait_settle(_SETTLE_MAX_MS.get(tool, _SETTLE_DEFAULT_MAX_MS))
+            self._link.wait_settle(max_ms)
         except MacLinkError as exc:
             log.debug("Can't see the screen settle: %s", exc.error.value)
-            self._pause(_SETTLE_S.get(tool, _SETTLE_DEFAULT_S))
+            self._pause(fallback_s)
 
     def _attempt[T](self, step: Callable[[], T], what: str) -> tuple[T | str, bool]:
         """What a step returned and True, or the line that says why it didn't happen and False."""
@@ -404,6 +534,7 @@ class MacControl:
                 address = urlsplit(value)
                 if address.scheme not in ("http", "https") or not address.hostname:
                     raise NotDone("That isn't a web address, so nothing was opened.")
+                self._on_status("Opening website...")
                 self._link.open_url(value)
                 return f"Opened {address.hostname.removeprefix('www.')} in the browser."
             case Tool.PRESS_KEYS:
@@ -421,6 +552,7 @@ class MacControl:
                     return self._ask(guard.keys_question(combo, here.app), Keys(combo), here)
                 return self._press_keys(combo, front)
             case Tool.TYPE_TEXT:
+                self._on_status("Typing...")
                 self._link.type_text(" ".join(value.splitlines()))  # a line break would send a chat message
                 return f'Typed "{value}".'
             case Tool.SET_VOLUME:
@@ -429,10 +561,12 @@ class MacControl:
                     raise NotDone(f'"{value}" isn\'t a volume, so the volume stayed as it was.')
                 return self._set_volume(spec)
             case Tool.MEDIA:
-                return self._control_media(value)
+                return self._control_media(value, call.target, said)
             case Tool.MOUSE:
+                self._on_status("Clicking on screen...")
                 return self._use_mouse(value, said)
             case Tool.MENU:
+                self._on_status("Using menu...")
                 spot = Spot(value, "menu item", (), ())
                 if not guard.is_dangerous(self._brain, spot):
                     return self._use_menu(value, self._link.apps().front)
@@ -442,10 +576,33 @@ class MacControl:
                 return self._ask(f'Use menu "{value}" in {here.app}?', Menu(value), here)
         raise AssertionError(call.tool)
 
-    def _control_media(self, action: str) -> str:
+    def _control_media(self, action: str, target: str = "", said: str = "") -> str | Asking:
         action = "next" if action == "skip" else action  # the model repeats "skip this song"
         if action not in MEDIA_ACTIONS:
             raise NotDone("That isn't something a music player can do, so nothing changed.")
+        self._on_status("Controlling playback...")
+        if target and target.lower() not in ("player", "spotify", "music", "apple music"):
+            url = target if "://" in target else (f"https://{target}" if "." in target and " " not in target else "")
+            address = urlsplit(url) if url else None
+            if address and address.scheme in ("http", "https") and address.hostname:
+                site = address.hostname.removeprefix("www.")
+                try:
+                    self._link.open_url(url, reuse_only=True)
+                except MacLinkError as exc:
+                    if exc.error is MacError.NOT_FOUND:
+                        raise NotDone(f"{site} isn't open in the browser, so there's nothing to {action}.") from None
+                    raise
+                self._settle(Tool.OPEN_URL)
+                return self._use_mouse(_MEDIA_BUTTON[action], said)
+            apps = self._apps()
+            if apps is not None and (found := match_app(target, (*apps.running, *apps.installed), apps.running)):
+                app = found[0]
+                self._on_status(f"Opening {app.name}...")
+                self._link.open_app(app.bundle)
+                self._wait_for_front(app)
+                self._settle(Tool.OPEN_APP)
+                return self._use_mouse(_MEDIA_BUTTON[action], said)
+            raise NotDone(f"Couldn't find {target} to {action} it, so nothing changed.")
         if (player := control_player(action)) is None:
             self._link.media("play" if action == "pause" else action)  # the play key also pauses
             return f"Pressed the {'play and pause' if action in ('play', 'pause') else action} media key."
@@ -478,48 +635,41 @@ class MacControl:
             check_cancelled()
             if line is not None:
                 return self._press(screen, line, gesture.click, said)
-        if gesture.click is not None and here is not None and (target := ocr_target(gesture)):
-            outcome = self._ocr_click(target, gesture.click, here, said)
-            if outcome is not None:
-                return outcome
+        if gesture.click is not None and here is not None and (ocr := self._read_ocr()) is not None and ocr.labelled:
+            line = pick(self._brain, list_controls(ocr), gesture.text, self._recent_note())
+            check_cancelled()
+            if line is not None:
+                return self._press(ocr, line, gesture.click, said, from_ocr=True)
         if gesture.click is not None and screen is not None and screen.labelled and computer_use.unavailable_reason(self._config):
             raise NotDone(f"Nothing on the screen in {screen.app} fits that, so nothing was clicked.")
         return self._point(gesture, here, said)  # such as an icon with no name
 
-    def _ocr_click(self, text: str, kind: ClickKind, here: Place | None, said: str) -> str | Asking | None:
-        """Click words written on the screen, or ask first when that can't be taken back. None when they aren't there."""
-        spot = Spot(text, "button", (), ())
-        if kind is ClickKind.RIGHT or not guard.is_dangerous(self._brain, spot):
-            return self._click_text(text, kind)
-        if self._asked_for(said, spot):
-            return self._ask(f'{_CLICK_VERB[kind]} "{text}"?', OcrPress(text, kind), here)
-        raise NotDone(f'Nothing was clicked: "{text}" can\'t be taken back, and they didn\'t clearly ask for that.')
-
-    def _click_text(self, text: str, kind: ClickKind) -> str | None:
-        """None when the words aren't on the screen, or the app can't look and the pointer model can."""
+    def _read_ocr(self) -> Screen | None:
+        """Vision OCR labels of the front window, or None when unavailable and the pointer model can try."""
         try:
-            return f'{_CLICKED[kind]} "{self._link.ocr_click(text, kind)}" on screen.'
+            return self._link.read_ocr()
         except MacLinkError as exc:
             if exc.error is MacError.NO_PERMISSION and computer_use.unavailable_reason(self._config):
                 raise  # nothing else here can find it, so they should hear what to turn on
-            if exc.error not in (MacError.NOT_FOUND, MacError.NO_PERMISSION):
+            if exc.error not in (MacError.NOT_FOUND, MacError.NO_WINDOW, MacError.NO_PERMISSION):
                 raise
-            log.info("No text to click: %s", exc.error.value)
+            log.info("No OCR text to read: %s", exc.error.value)
             return None
 
-    def _press(self, screen: Screen, line: Line, kind: ClickKind, said: str) -> str | Asking:
+    def _press(self, screen: Screen, line: Line, kind: ClickKind, said: str, *, from_ocr: bool = False) -> str | Asking:
         """Click it, or ask first when that can't be taken back."""
         spot = guard.look_around(line, screen)
         if kind is ClickKind.RIGHT or not guard.is_dangerous(self._brain, spot):
             return self._click(screen, line, kind)
         if self._asked_for(said, spot):
-            return self._ask(guard.click_question(line, spot), Press(line.text, spot, kind), _place(screen))
+            return self._ask(guard.click_question(line, spot), Press(line.text, spot, kind, from_ocr=from_ocr), _place(screen))
         raise NotDone(
             f"Nothing was clicked: the closest match in {screen.app} was {_called(line)}, which can't be taken back, and they didn't "
             "clearly ask for that."
         )
 
     def _click(self, screen: Screen, line: Line, kind: ClickKind) -> str:
+        self._on_status(f"Clicking in {screen.app}...")
         self._link.click(screen.snapshot, line.control.id, kind)
         return f"{_CLICKED[kind]} {_called(line)} in {screen.app}."
 
@@ -580,6 +730,15 @@ class MacControl:
             if self._clock() >= deadline:
                 raise NotDone(f"Opened {app.name}, but it didn't come to the front.")
             self._pause(0.1)
+        # A cold-launched app can become frontmost before its window appears.
+        while self._clock() < deadline:
+            try:
+                if self._link.read_screen().app == app.name:
+                    return
+            except MacLinkError as exc:
+                if exc.error is not MacError.NO_WINDOW:
+                    return
+            self._pause(0.15)
 
 
 def _click_meant(calls: list[Call]) -> ClickKind | None:
@@ -613,7 +772,7 @@ def _may_be_everyday(calls: list[Call], said: str, fits: bool) -> bool:
         return not calls or (not _JOINS.search(said) and all(_is_guess(call, said) for call in calls))
     match calls[0].tool:
         case Tool.MEDIA:
-            return True
+            return not calls[0].target
         case Tool.SET_VOLUME:
             return not _SOUND.search(said)
         case Tool.TYPE_TEXT:

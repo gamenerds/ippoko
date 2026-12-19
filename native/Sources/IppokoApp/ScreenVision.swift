@@ -11,35 +11,23 @@ struct OCRHit: Equatable {
 }
 
 enum OCRMatcher {
-    /// A line that says just that comes before one that only contains it, then the one nearest to `nearPoint`.
-    static func selectBest(_ candidates: [(hit: OCRHit, isExact: Bool)], nearPoint: CGPoint?) -> OCRHit? {
-        let exact = candidates.filter(\.isExact), pool = (exact.isEmpty ? candidates : exact).map(\.hit)
-        guard let nearPoint else { return pool.max { $0.confidence < $1.confidence } }
-        func distance(_ hit: OCRHit) -> CGFloat { hypot(hit.center.x - nearPoint.x, hit.center.y - nearPoint.y) }
-        return pool.min { a, b in abs(distance(a) - distance(b)) > 1 ? distance(a) < distance(b) : a.confidence > b.confidence }
-    }
+    static let maxItems = 200
 
-    static func search(_ observations: [VNRecognizedTextObservation], query: String, logicalBounds: CGRect,
-                       in windowFrame: CGRect? = nil, nearPoint: CGPoint? = nil) -> OCRHit? {
-        let wanted = normalized(query)
-        guard !wanted.isEmpty else { return nil }
-        var candidates: [(hit: OCRHit, isExact: Bool)] = []
+    /// Every recognized text line inside `windowFrame` (if given), in top-to-bottom reading order.
+    static func collect(_ observations: [VNRecognizedTextObservation], logicalBounds: CGRect,
+                        in windowFrame: CGRect? = nil) -> [OCRHit] {
+        var hits: [OCRHit] = []
         for observation in observations {
             guard let top = observation.topCandidates(1).first else { continue }
             let trimmed = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Exact line only: a harmless word such as "Cancel" must never click inside "Cancel Order".
-            guard normalized(trimmed) == wanted else { continue }
+            guard !trimmed.isEmpty else { continue }
             let box = global(observation.boundingBox, in: logicalBounds)
             let center = CGPoint(x: box.midX, y: box.midY)
             if let windowFrame, !windowFrame.isEmpty, !windowFrame.contains(center) { continue }
-            candidates.append((OCRHit(text: trimmed, center: center, box: box, confidence: top.confidence), true))
+            hits.append(OCRHit(text: trimmed, center: center, box: box, confidence: top.confidence))
         }
-        return selectBest(candidates, nearPoint: nearPoint)
-    }
-
-    private static func normalized(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "…", with: "")
-            .replacingOccurrences(of: "...", with: "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        hits.sort { a, b in abs(a.center.y - b.center.y) > 12 ? a.center.y < b.center.y : a.center.x < b.center.x }
+        return Array(hits.prefix(maxItems))
     }
 
     /// Vision counts from the bottom left, from 0 to 1.
@@ -98,12 +86,12 @@ enum ScreenVision {
 
     // MARK: Reading
 
-    static func findText(_ query: String, in image: CGImage, logicalBounds: CGRect, windowFrame: CGRect? = nil, nearPoint: CGPoint? = nil) throws -> OCRHit? {
+    static func readText(in image: CGImage, logicalBounds: CGRect, windowFrame: CGRect? = nil) throws -> [OCRHit] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         try VNImageRequestHandler(cgImage: image).perform([request])
-        return OCRMatcher.search(request.results ?? [], query: query, logicalBounds: logicalBounds, in: windowFrame, nearPoint: nearPoint)
+        return OCRMatcher.collect(request.results ?? [], logicalBounds: logicalBounds, in: windowFrame)
     }
 
     /// macOS builds its text reader the first time an app uses it, which takes about half a minute.
@@ -112,7 +100,7 @@ enum ScreenVision {
         DispatchQueue.global(qos: .utility).async(group: group) {
             let blank = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
                                   bitmapInfo: CGImageAlphaInfo.none.rawValue)?.makeImage()
-            if let blank { _ = try? findText("a", in: blank, logicalBounds: .zero) }
+            if let blank { _ = try? readText(in: blank, logicalBounds: .zero) }
         }
         return group
     }()
@@ -120,14 +108,13 @@ enum ScreenVision {
     /// Has that done ahead of the first click.
     static func prepareToRead() { _ = reader }
 
-    static func findTextOnScreen(_ query: String, preferredWindowFrame: CGRect?, cursorPoint: CGPoint?, deadline: Date = Date().addingTimeInterval(3)) throws -> OCRHit? {
+    static func readTextOnScreen(preferredWindowFrame: CGRect?, cursorPoint: CGPoint?, deadline: Date = Date().addingTimeInterval(3)) throws -> [OCRHit] {
         let readyWait = min(2.0, max(0.0, deadline.timeIntervalSinceNow))
         guard readyWait > 0, reader.wait(timeout: .now() + readyWait) == .success else {
             throw MacFailure(error: .notFound, detail: "macOS is still preparing to read text")
         }
         let (image, bounds) = try captureDisplayImage(preferredWindowFrame: preferredWindowFrame, cursorPoint: cursorPoint, maxWidth: 1600, deadline: deadline)
-        let near = preferredWindowFrame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? cursorPoint
-        return try findText(query, in: image, logicalBounds: bounds, windowFrame: preferredWindowFrame, nearPoint: near)
+        return try readText(in: image, logicalBounds: bounds, windowFrame: preferredWindowFrame)
     }
 
     /// Returns once the screen holds still, or after `maxMs`.

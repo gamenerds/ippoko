@@ -9,6 +9,7 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -174,6 +175,7 @@ class T3Reply:
     volume: str = ""
     volume_applied: bool = False  # already changed (or tried) before the reply was written
     silent: bool = False  # done on screen, so nothing is to be said
+    mac_failed: bool = False  # a Mac computer-use action failed, timed out, or was stopped
     private_log: bool = False  # written from the activity timeline, so logs leave it out
 
 
@@ -207,6 +209,7 @@ STRUCTURED RESPONSE (REQUIRED ON EVERY TURN):
 - Use `extended_think` (e.g. session_timeout_sec=180, pause_tolerance_sec=4.0) whenever you ask an open-ended planning/reflection question.
 - Use `confirm` (pause_tolerance_sec=1.4, session_timeout_sec=45) for quick yes/no questions.
 - Use `standby` ONLY when the user asks or clearly implies you should go quiet, or says they're talking to someone else / wasn't talking to you. \
+Then say only "Okay, going quiet." and never add how to call you back (no "say my name when you need me"); they know. \
 Never auto-standby: not after a check-in reply, a wrapped-up chat, thanks/goodbye/good night, or the user stepping away (walk, errand, game). \
 Use `conversation` for those; the mic just returns to ambient listening when they stop talking. \
 `standby` switches the listening mode to wake-word only, and only the user switches it back, so never pick it on your own.
@@ -357,11 +360,13 @@ class T3CodeClient:
         registry: ThreadRegistry | None = None,
         *,
         local_brain: LocalBrain | None = None,
+        on_status: Callable[[str], None] = lambda _s: None,
     ) -> None:
         self.config = config
         self.memory = memory
         self.registry = registry or ThreadRegistry(config)
         self._local_brain = local_brain
+        self._on_status = on_status
         self._local_hub: LocalVoiceHub | None = None
         self._last_file_sig: dict[str, tuple[float, int]] = {}
         self._ensure_reply_schema()
@@ -377,7 +382,7 @@ class T3CodeClient:
 
             brain = self._local_brain if self._local_brain is not None else LocalBrain(self.config)
             self._local_brain = brain
-            self._local_hub = LocalVoiceHub(self.config, self.memory, self.registry, brain)
+            self._local_hub = LocalVoiceHub(self.config, self.memory, self.registry, brain, on_status=self._on_status)
         return self._local_hub
 
     def prewarm_local_hub(self, *, background: bool = True) -> None:

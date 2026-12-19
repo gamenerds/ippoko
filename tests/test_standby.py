@@ -88,10 +88,10 @@ def test_turn_control_reads_the_models_first_word(answer: str, expected: str) ->
 @pytest.mark.parametrize(
     ("answer", "state", "expected"),
     [
-        ("resume", dict(mode="always_on"), "pass"),
-        ("resume", dict(mode="wake_word"), "resume"),
-        ("resume_and_talk", dict(mode="session"), "pass"),
-        ("resume_and_talk", dict(mode="wake_word"), "resume_and_talk"),
+        ("always_on", dict(mode="always_on"), "pass"),
+        ("always_on", dict(mode="wake_word"), "always_on"),
+        ("always_on_and_talk", dict(mode="session"), "pass"),
+        ("always_on_and_talk", dict(mode="wake_word"), "always_on_and_talk"),
         ("goodbye", dict(in_session=False), "pass"),
         ("goodbye", dict(in_session=True), "goodbye"),
         ("ignore", dict(in_session=True), "pass"),
@@ -337,7 +337,7 @@ def test_asking_for_quiet_sets_the_one_mode_variable(daemon_env, text: str, verd
     d.local_brain.classify_turn_control.return_value = verdict
     d._local_reply = MagicMock(wraps=d._local_reply)
     assert say_turn(d, text) is None
-    assert d._local_reply.call_args.args[0].startswith("Oops, sorry!" if verdict == "not_you" else "Okay, going quiet.")
+    assert d._local_reply.call_args.args[0] == ("Oops, sorry! Going quiet." if verdict == "not_you" else "Okay, going quiet.")
     d.t3.execute_route.assert_not_called()  # answered locally
     assert cfg.conversation.mode == "wake_word" and _toml_mode(cfg) == "wake_word"
     assert not d._in_session and not d._listens_without_wake_word() and _live(d) == "wake_word"
@@ -432,7 +432,7 @@ def test_cancelled_orb_click_in_standby_leaves_the_mic_closed(daemon_env, heard:
 def test_asking_to_come_back_switches_the_mode_to_always_on(daemon_env, text: str) -> None:
     d, cfg, memory, *_ = daemon_env
     d._in_session = True
-    d.local_brain.classify_turn_control.side_effect = ["standby", "resume"]
+    d.local_brain.classify_turn_control.side_effect = ["standby", "always_on"]
     say_turn(d, "go quiet")
     _wake_turn(d, text)
     d.t3.execute_route.assert_not_called()  # answered locally
@@ -446,7 +446,7 @@ def test_coming_back_with_a_question_leaves_standby_and_answers_it(daemon_env) -
     d.set_mode("wake_word", source="test")
     _wake_turn(d, "Mika, what's next on my list?")
     assert cfg.conversation.mode == "wake_word"
-    d.local_brain.classify_turn_control.return_value = "resume_and_talk"
+    d.local_brain.classify_turn_control.return_value = "always_on_and_talk"
     _wake_turn(d, "Mika, I'm off the call so you can hear me again, what's next?")
     assert d.t3.execute_route.call_count == 2, "the question still reaches the hub"
     assert cfg.conversation.mode == "always_on"
@@ -599,3 +599,13 @@ def test_standby_reply_window_caps_timeout_when_noisy(daemon_env) -> None:
     assert d._is_noisy_environment()
     d._open_standby_reply_window(ListenControl(listen_mode="conversation", session_timeout_sec=30))
     assert d._listen_ctrl.session_timeout_sec == 12
+
+
+def test_queued_speech_is_kept_during_active_session_even_in_wake_word_mode(daemon_env) -> None:
+    d = daemon_env.d
+    d.set_mode("wake_word", source="test")
+    d._noise_floor = AmbientNoiseFloor()
+    _real_speech_path(d)
+    d._in_session = True
+    feed(d, 0.055, 15)
+    assert d._take_queued_speech() is not None

@@ -50,6 +50,7 @@ Archive "Plan B"? / yes wait no -> no
 Archive "Plan B"? / hmm maybe -> no
 Archive "Plan B"? / plan C I meant -> other
 Archive "Plan B"? / yes but plan C -> other
+Archive "Plan B"? / open Mail and archive it -> other
 Archive "Plan B"? / is that the old one -> other
 Archive "Plan B"? / okay so then she called me back -> other
 Archive "Plan B"? / thanks for watching -> other"""

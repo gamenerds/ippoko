@@ -178,7 +178,10 @@ class IppokoDaemon:
         self.memory = MemoryStore(config)
         self.registry = ThreadRegistry(config)
         self.local_brain = LocalBrain(config)
-        self.t3 = T3CodeClient(config, self.memory, self.registry, local_brain=self.local_brain)
+        self.t3 = T3CodeClient(
+            config, self.memory, self.registry, local_brain=self.local_brain,
+            on_status=lambda detail: self._set_state(DaemonState.THINKING, detail),
+        )
         self.whisper = WhisperEngine(config.stt)
         self.smart_turn = SmartTurnDetector(config)
         self._noise_floor = AmbientNoiseFloor()
@@ -865,7 +868,7 @@ class IppokoDaemon:
             return None
         for f in frames:
             self._observe_ambient(f)
-        if self.config.conversation.mode == "wake_word":
+        if self.config.conversation.mode == "wake_word" and not self._in_session:
             return None
         speech_idx = [i for i, f in enumerate(frames) if self._is_user_speech_frame(f)]
         if len(speech_idx) < 5:
@@ -1411,7 +1414,7 @@ class IppokoDaemon:
             if scheduler is not None:
                 scheduler.handle_user_reply(cleaned, goodbye=True)
             opener = "Oops, sorry! Going quiet." if intent == "not_you" else "Okay, going quiet."
-            self._local_reply(f"{opener} Say {name} when you need me.", capture_reply=False)
+            self._local_reply(opener, capture_reply=False)
             self._go_quiet(f"asked: {cleaned!r}", quiet_checkins=True)
             return None
         if intent == "goodbye":
@@ -1421,9 +1424,9 @@ class IppokoDaemon:
             self._speak_with_optional_barge_in("Got it, holler whenever you need me.", capture_reply=False)
             self._close_session()
             return None
-        if intent == "resume":
+        if intent == "always_on":
             return self._resume_listening(cleaned)
-        if intent == "resume_and_talk":
+        if intent == "always_on_and_talk":
             self.set_mode("always_on", source=f"asked to go back to conversation: {cleaned!r}")
         if intent == "ignore":
             log.debug("Ignored stray filler (%r)", cleaned)
@@ -1483,6 +1486,7 @@ class IppokoDaemon:
             if local_hub
             else f"Asking T3 Code ({decision.thought_level.upper()})..."
         )
+        self._in_session = True  # keep speech heard while executing this turn so follow-ups chain seamlessly
         self._set_state(DaemonState.THINKING, label)
         context = "\n".join(n for n in notes if n)
         stream = ReplyStream() if local_hub else None
@@ -1508,7 +1512,8 @@ class IppokoDaemon:
         elif reply_text:
             _safe_call(self._on_reply, reply_text, thread_id)
             barge = self._speak_with_optional_barge_in(reply_text, capture_reply=not standby, keep_queued=ctrl.listen_mode != "confirm")
-        elif not standby:  # done on screen: nothing to say, and what they said meanwhile is the next turn
+        elif not standby:  # done on screen: subtle chime, and what they said meanwhile is the next turn
+            self._play(self.config.audio.done_sound)
             self._last_assistant_line = ""
             self._prefix_overlapped_tts = False
             barge = self._take_queued_speech()
@@ -1550,6 +1555,8 @@ class IppokoDaemon:
             check_cancelled()
             thread_id, ctrl, private = t3_reply.thread_id, t3_reply.listen_control, t3_reply.private_log
             silent = t3_reply.silent or (ctrl.listen_mode == "standby" and not t3_reply.reply)
+            if t3_reply.mac_failed:
+                self._play(self.config.audio.cancel_sound)
             reply_text = "" if silent else (t3_reply.reply or "Done.")
             if t3_reply.volume and not t3_reply.volume_applied and not self._apply_hub_volume(t3_reply.volume):
                 reply_text = f"{reply_text} Actually, I couldn't change the Mac volume right now.".strip()

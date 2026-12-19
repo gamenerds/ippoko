@@ -2,8 +2,8 @@
 import XCTest
 
 final class BrowserTabsTests: XCTestCase {
-    private func action(_ target: String, _ windows: [[String]], active: String = "https://example.com/") throws -> BrowserTabAction {
-        BrowserTabMatcher.chooseAction(windows: windows, activeURL: active, targetURL: try XCTUnwrap(URL(string: target)))
+    private func action(_ target: String, _ windows: [[String]], active: String = "https://example.com/", reuseOnly: Bool = false) throws -> BrowserTabAction {
+        BrowserTabMatcher.chooseAction(windows: windows, activeURL: active, targetURL: try XCTUnwrap(URL(string: target)), reuseOnly: reuseOnly)
     }
 
     func testAskingForASiteKeepsThePageItsTabIsOn() throws {
@@ -39,7 +39,10 @@ final class BrowserTabsTests: XCTestCase {
                            .replaceActive(expectedURL: blank, url: "https://x.com/home"), blank)
         }
         XCTAssertEqual(try action("https://b.com", [["", "https://b.com/"]], active: ""),
-                       .focus(window: 1, tab: 2, expectedURL: "https://b.com/", navigateTo: nil), "an open tab comes first")
+                       .replaceActive(expectedURL: "", url: "https://b.com"), "a newly opened blank active tab is used")
+        XCTAssertEqual(try action("https://b.com/watch", [["", "https://b.com/v=1"]], active: "", reuseOnly: true),
+                       .focus(window: 1, tab: 2, expectedURL: "https://b.com/v=1", navigateTo: nil), "reuseOnly ignores blank tabs and matches by site")
+        XCTAssertEqual(try action("https://c.com", [[""]], active: "", reuseOnly: true), .openNew, "reuseOnly never replaces a blank tab")
     }
 
     func testOpensATabForAnythingElse() throws {
@@ -56,5 +59,14 @@ final class BrowserTabsTests: XCTestCase {
         XCTAssertEqual(reply?.atIndex(1)?.stringValue, address)
         XCTAssertEqual(reply?.atIndex(2)?.int32Value, 7)
         XCTAssertNil(BrowserTabs.call("missing", [], in: script))
+    }
+
+    func testSummarizesOpenTabsAndSkipsBlankAndDuplicateEntries() {
+        let urls = [["chrome://newtab/", "https://www.youtube.com/watch?v=1", "https://www.youtube.com/watch?v=2", "https://github.com/a"]]
+        let titles = [["New Tab", "Did OpenAI solve computer use?", "Did OpenAI solve computer use?", "Pull Requests"]]
+        XCTAssertEqual(BrowserTabMatcher.summarizeTabs(urls: urls, titles: titles), [
+            OpenBrowserTab(title: "Did OpenAI solve computer use?", host: "youtube.com"),
+            OpenBrowserTab(title: "Pull Requests", host: "github.com"),
+        ])
     }
 }

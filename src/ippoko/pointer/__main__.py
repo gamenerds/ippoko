@@ -83,7 +83,8 @@ def perform(act: Act, model: PointerModel, model_thread: ThreadPoolExecutor, des
     if not act.instruction.strip():
         return Result(act.id, Outcome.FAILED, "the instruction is blank")
     try:
-        display = display_under(desktop.cursor(), desktop.displays())
+        point = desktop.focus_point() if hasattr(desktop, "focus_point") else desktop.cursor()
+        display = display_under(point, desktop.displays())
         rect = fit_view(display)
         with desktop.capturing(display):
             play = Play(desktop, lambda fire: model_thread.submit(model.fire, fire), act.instruction, rect, act.timeout_s)
