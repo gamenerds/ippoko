@@ -51,7 +51,7 @@ Every `feat:`, `fix:`, or `perf:` commit that lands on `main` ships in a GitHub 
 ```bash
 uv sync --dev
 uv run ruff check src/ tests/ scripts/
-uv run pytest
+uv run pytest -n 6 --dist loadgroup   # as CI runs it; plain `uv run pytest` works too
 cd native && swift test
 ```
 

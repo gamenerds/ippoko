@@ -18,7 +18,8 @@ jobs:
 
       - uses: astral-sh/setup-uv@v10.4.1
         with:
-          enable-cache: true
+          # Unpacking the 350 MB cache took 21 s here; downloading the wheels fresh takes 6 to 10 s.
+          enable-cache: false
 
       - name: Install dependencies
         run: uv sync --dev
@@ -27,10 +28,10 @@ jobs:
         run: uv run ruff check src/ tests/ scripts/
 
       - name: Run unit tests
-        run: uv run pytest -q
+        run: uv run pytest -q -n 6 --dist loadgroup --durations=15
 
   swift:
-    name: Swift (tests + release build)
+    name: Swift (tests)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -39,13 +40,19 @@ jobs:
         working-directory: native
         run: swift test
 
+  swift-release:
+    name: Swift (release build)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
       - name: Build native release binary
         working-directory: native
         run: swift build -c release
 
   release:
     name: Release
-    needs: [python, swift]
+    needs: [python, swift, swift-release]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
