@@ -18,7 +18,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@v10.4.1
         with:
-          # Unpacking the 350 MB cache took 21 s here; downloading the wheels fresh takes 6 to 10 s.
+          # Unpacking the 350 MB cache took 21 s here; downloading the wheels fresh takes 6 to 15 s.
           enable-cache: false
 
       - name: Install dependencies
@@ -31,28 +31,26 @@ jobs:
         run: uv run pytest -q -n 6 --dist loadgroup --durations=15
 
   swift:
-    name: Swift (tests)
+    name: Swift (tests + release build)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
 
-      - name: Run Swift tests
+      # Side by side in one job: a job of its own often waits minutes for a macOS runner.
+      - name: Run Swift tests and build native release binary
         working-directory: native
-        run: swift test
-
-  swift-release:
-    name: Swift (release build)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Build native release binary
-        working-directory: native
-        run: swift build -c release
+        run: |
+          swift build -c release --scratch-path "$RUNNER_TEMP/release-build" > "$RUNNER_TEMP/release-build.log" 2>&1 &
+          release=$!
+          tests=0; swift test || tests=$?
+          built=0; wait "$release" || built=$?
+          echo "::group::Release build"; cat "$RUNNER_TEMP/release-build.log"; echo "::endgroup::"
+          echo "swift test exited $tests, release build exited $built"
+          exit $(( tests || built ))
 
   release:
     name: Release
-    needs: [python, swift, swift-release]
+    needs: [python, swift]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
