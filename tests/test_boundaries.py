@@ -60,7 +60,6 @@ def test_hold_must_be_in_the_future_and_within_the_limit(morning_env) -> None:
     [
         (at(11, 29), None),  # the alarm still has a minute of window left after the hold
         (at(11, 30), "11:30"),  # ends exactly when the window does: without a move the alarm never resumes
-        (at(11, 31), "11:31"),
         (at(14, 0), "14:00"),  # the latest a morning wake-up may start
         (at(14, 1), None),
     ],

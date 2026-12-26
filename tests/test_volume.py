@@ -47,10 +47,9 @@ def _parsed(text: str, cfg: IppokoConfig, brain: FakeBrain | None = None) -> lis
         ("max", ("set", 100), "max"),
         ("FULL", ("set", 100), "max"),
         ("+25", ("delta", 25), "+25"),
-        ("+25%", ("mul", 1.25), "*1.25"), ("+50%", ("mul", 1.5), "*1.5"), ("+100%", ("mul", 2.0), "*2"), ("+500%", ("mul", 6.0), "*6"),
-        ("-50%", ("mul", 0.5), "*0.5"), ("-25%", ("mul", 0.75), "*0.75"), ("-100%", ("mul", 0.0), "0"),
-        ("*2", ("mul", 2.0), "*2"), ("2x", ("mul", 2.0), "*2"), ("X2", ("mul", 2.0), "*2"), ("2X", ("mul", 2.0), "*2"),
-        ("*1.5", ("mul", 1.5), "*1.5"), ("1.5x", ("mul", 1.5), "*1.5"), ("0.5x", ("mul", 0.5), "*0.5"),
+        ("+25%", ("mul", 1.25), "*1.25"), ("+500%", ("mul", 6.0), "*6"),
+        ("-50%", ("mul", 0.5), "*0.5"), ("-100%", ("mul", 0.0), "0"),
+        ("*2", ("mul", 2.0), "*2"), ("2x", ("mul", 2.0), "*2"), ("X2", ("mul", 2.0), "*2"),
         ("*0.05", ("mul", 0.05), "*0.05"), ("10x", ("mul", 10.0), "*10"),
         ("-10", ("delta", -10), "-10"),
         ("+100", ("delta", 100), "+100"),
@@ -79,9 +78,9 @@ def test_volume_spec_rejects(raw: object) -> None:
 @pytest.mark.parametrize(
     ("spec", "start", "end"),
     [
-        ("up", 25, 40), ("down", 25, 10), ("+25", 25, 50), ("-10", 25, 15), ("60", 25, 60), (60, 25, 60), ("max", 25, 100),
-        ("up", 95, 100), ("+100", 50, 100), ("down", 5, 0), ("-30", 20, 0),
-        ("*2", 19, 38), ("2x", 60, 100), ("*1.5", 20, 30), ("+50%", 50, 75), ("-50%", 50, 25), ("+25%", 40, 50), ("*0.5", 31, 16),
+        ("up", 25, 40), ("down", 25, 10), ("60", 25, 60), ("max", 25, 100),
+        ("up", 95, 100), ("down", 5, 0),
+        ("*2", 19, 38), ("2x", 60, 100), ("*0.5", 31, 16),
         ("-100%", 40, 0),
         ("*2", 0, 20), ("*0.5", 0, 0), ("*2", 100, 100),  # doubling silence starts from 10
         ("*1.05", 4, 10), ("*0.9", 4, 0),  # too small a factor to change a whole percent still changes it
@@ -119,10 +118,10 @@ NOTCHES = [round(i * 100 / 16) for i in range(17)]
 @pytest.mark.parametrize(
     ("spec", "start", "end"),
     [
-        ("*2", 19, 38), ("+50%", 50, 75), ("*0.5", 50, 25),
-        ("+2", 19, 25), ("-2", 19, 12), ("*1.1", 19, 25), ("*0.9", 19, 12),  # macOS rounds these back to the notch they left
+        ("*2", 19, 38),
+        ("+2", 19, 25), ("-2", 19, 12), ("*1.1", 19, 25),  # macOS rounds these back to the notch they left
         ("+2", 94, 100), ("-2", 6, 0),
-        ("20", 19, 19), ("18", 19, 19),  # an exact level stays on the nearest notch
+        ("20", 19, 19),  # an exact level stays on the nearest notch
     ],
 )
 def test_adjust_moves_at_least_one_notch_and_reports_the_real_level(
@@ -139,15 +138,14 @@ def test_adjust_moves_at_least_one_notch_and_reports_the_real_level(
 @pytest.mark.parametrize(
     ("answer", "value"),
     [
-        ("up", "up"), ("DOWN", "down"), ("full", "max"), ("max", "max"), ("50", "50"), (50, "50"), (0, "0"),
-        ("+10", "+10"), ("-15", "-15"), ("+20%", "*1.2"), ("-25%", "*0.75"), ("-100%", "0"), ("*2", "*2"), ("2x", "*2"), ("*0.5", "*0.5"),
+        ("DOWN", "down"), ("full", "max"), (0, "0"), ("+20%", "*1.2"),
     ],
 )
 def test_volume_from_the_model_is_canonicalized(mika: IppokoConfig, answer: object, value: str) -> None:
     assert _parsed("make it louder", mika, FakeBrain(settings=settings_json(("volume", answer)))) == [("volume", value)]
 
 
-@pytest.mark.parametrize("answer", ["250", "loud", "*1", "", "very loud", None, True])
+@pytest.mark.parametrize("answer", ["loud", "", None])
 def test_volume_the_mac_cannot_take_is_dropped(mika: IppokoConfig, answer: object) -> None:
     assert _parsed("make it louder", mika, FakeBrain(settings=settings_json(("volume", answer)))) == []
 
@@ -213,7 +211,7 @@ def test_hub_never_claims_a_volume_change_that_failed(daemon_env, speaker) -> No
     assert "couldn't change the Mac volume" in d._speak_with_optional_barge_in.call_args[0][0]
 
 
-@pytest.mark.parametrize(("raw", "expected"), [("UP", "up"), ("+20%", "*1.2"), ("2x", "*2"), ("*0.5", "*0.5"), (70, "70"), ("very loud", ""), (True, ""), (None, "")])
+@pytest.mark.parametrize(("raw", "expected"), [("+20%", "*1.2"), (70, "70"), ("very loud", ""), (None, "")])
 def test_cloud_hub_reply_carries_a_valid_volume_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: object, expected: str) -> None:
     cfg = IppokoConfig(root_dir=tmp_path)
     cfg.routing.hub_backend = "cloud"

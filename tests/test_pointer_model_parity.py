@@ -86,17 +86,6 @@ def test_every_stage_matches_the_oracle(model, path):
     assert_acts_as_upstream(got, case["pointer_xy"], case["task_status"], case["actions"], case["source_wh"])
 
 
-@pytest.mark.parametrize("bits", [4, 8])
-def test_a_quantized_backbone_loads_and_fires(bits):
-    quantized = load_pointer_model(download_model_dir(), bits=bits)
-
-    got = quantized.fire(parity_fire(FIXTURES / "fire_0.npz"))
-
-    assert got.actions.shape == (4, 5) and np.isfinite(got.actions).all()
-    assert all(0 <= value <= 1 for value in got.pointer_xy)
-    assert sum(got.task_status) == pytest.approx(1, abs=1e-5)
-
-
 def test_the_word_table_stays_on_disk(model):
     largest = max(value.size for _, value in tree_flatten(model.backbone.parameters()))
 

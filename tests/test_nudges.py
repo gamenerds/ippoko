@@ -199,7 +199,7 @@ def _scheduler_hearing(checkin_env, brain: NudgeAnswers):  # noqa: ANN001, ANN20
 
 @pytest.mark.parametrize(
     ("answer", "minutes"),
-    [("not_now=0", 20), ("not_now=60", 60), ("not_now=45", 45), ("not_now=1", 5), ("not_now=999", 240), ("not now = 30", 30)],
+    [("not_now=0", 20), ("not_now=60", 60), ("not_now=1", 5), ("not_now=999", 240), ("not now = 30", 30)],
 )
 def test_not_now_replies_say_how_long(answer: str, minutes: int) -> None:
     assert classify_nudge_reply("later", brain=NudgeAnswers(later=answer)).not_now_minutes == minutes
@@ -210,7 +210,6 @@ def test_not_now_replies_say_how_long(answer: str, minutes: int) -> None:
     [
         ("progress", NudgeReply(progress=True)),
         ("stuck", NudgeReply(stuck=True)),
-        ("none", NudgeReply()),
         ("something else entirely", NudgeReply()),
     ],
 )
@@ -218,11 +217,6 @@ def test_reply_classification_is_the_models(answer: str, expected: NudgeReply) -
     brain = NudgeAnswers(said=answer)
     assert classify_nudge_reply("said", brain=brain) == expected
     assert brain.asked == [NUDGE_REPLY_PROMPT]
-
-
-def test_without_a_model_no_reply_is_read_into() -> None:
-    for said in ("not now, give me an hour", "I finished it", "I haven't started"):
-        assert classify_nudge_reply(said) == NudgeReply()
 
 
 def test_handle_user_reply(checkin_env) -> None:

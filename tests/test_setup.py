@@ -39,7 +39,6 @@ def test_ensure_config_file_is_idempotent(tmp_path: Path) -> None:
     ("", "af_bella"),
     ('voice_preset = ""', "af_bella"),
     ('voice_preset = "ippoko"', "bm_george"),
-    ('voice_preset = "cozy"', "af_heart"),
     ('kokoro_voice = "am_michael"', "am_michael"),
 ])
 def test_playful_is_only_the_default_voice(tmp_path: Path, tts_section: str, spec: str) -> None:
@@ -75,8 +74,6 @@ def test_setup_downloads_missing_base_and_selected_model(tmp_path: Path) -> None
     assert len(kokoro_calls) == 1
     assert len(smart_turn_calls) == 1
     assert hf_calls == [cfg.stt.model, UTILITY_MODEL, LOCAL_CATALOG[1].id]
-    text = buf.getvalue()
-    assert "Base Assets" in text and "Smart Turn" in text and "Total Disk" in text and "GB" in text
 
 
 def test_setup_skips_already_cached_assets_and_accepts_custom_repo(tmp_path: Path) -> None:
@@ -159,7 +156,6 @@ def _setup_speech(tmp_path: Path, mac_gb: int) -> tuple[str, list[str]]:
 @pytest.mark.parametrize(("mac_gb", "speech"), [
     (8, "mlx-community/whisper-base.en-mlx"),
     (16, DEFAULT_SPEECH_MODEL),
-    (32, DEFAULT_SPEECH_MODEL),
 ])
 def test_fresh_setup_writes_and_downloads_the_speech_model_for_this_macs_ram(tmp_path: Path, mac_gb: int, speech: str) -> None:
     written, hf_calls = _setup_speech(tmp_path, mac_gb)

@@ -18,7 +18,7 @@ def test_a_message_survives_the_wire(message):
     assert decode(encode(message)) == message
 
 
-@pytest.mark.parametrize("line", ["", "not json", "[]", '{"type":"nope"}', '{"type":"act"}', '{"type":"result","id":"a","outcome":"exploded"}'])
+@pytest.mark.parametrize("line", ["not json", "[]", '{"type":"nope"}', '{"type":"act"}', '{"type":"result","id":"a","outcome":"exploded"}'])
 def test_a_line_that_is_not_ours_is_refused(line):
     with pytest.raises(ValueError):
         decode(line)

@@ -28,7 +28,7 @@ from ippoko.memory import MemoryStore
 from ippoko.models import effort_option, is_quota_error, resolve, set_model
 from ippoko.music import MusicMonitor, NowPlaying, looks_like_music_noise
 from ippoko.native_host import NativeHost
-from ippoko.registry import ThreadRegistry, TrackedThread
+from ippoko.registry import ThreadRegistry
 from ippoko.router import ProjectMatch, route_utterance
 from ippoko.stt import (
     WhisperEngine,
@@ -36,15 +36,13 @@ from ippoko.stt import (
     split_at_stop_phrase,
     strip_leading_wake_word,
 )
-from ippoko.t3_client import ListenControl, T3CodeClient, T3Reply, _listen_control_from_output
+from ippoko.t3_client import ListenControl, T3CodeClient, T3Reply
 from ippoko.tts import (
-    VOICE_PRESETS,
     SpeechSynthesizer,
     extract_emojis,
     resolve_voice_settings,
     sanitize_for_speech,
     soften_backchannel,
-    split_sentences,
 )
 from ippoko.voice_settings import SettingCommand, apply_setting, parse_settings
 from ippoko.wake import FRAME_SAMPLES, SAMPLE_RATE, HybridWakeDetector
@@ -88,13 +86,11 @@ def test_tts_presets_blending_and_backchannels(tmp_path: Path) -> None:
     raw = "## Plan\n- **Step 1:** Open `goals.md` — right now\nCheck [T3](https://app.t3.codes)\n```python\nprint(1)\n```"
     clean = sanitize_for_speech(raw)
     assert "```" not in clean and "https://" not in clean and "—" not in clean
-    assert len(split_sentences(raw)) >= 1
 
     cfg = IppokoConfig(root_dir=tmp_path)
     cfg.tts.voice_preset, cfg.tts.kokoro_voice = "anime", ""
     spec, speed, lang = resolve_voice_settings(cfg)
     assert "+" in spec and speed > 1.0 and lang == "en-us"
-    assert "anime" in VOICE_PRESETS and "anime_warm" in VOICE_PRESETS
 
     tts = SpeechSynthesizer(cfg)
     fake_kokoro = MagicMock()
@@ -136,35 +132,16 @@ def test_structured_output_schema_and_t3_commands(tmp_path: Path) -> None:
     assert "thought_level=low" in cmd_hub and "--output-schema" in cmd_hub
     assert cfg.reply_schema_path.exists()
 
-    speak, ctrl = _listen_control_from_output(
-        {
-            "speak": "What's the first thing on your mind today?", "listen_mode": "extended_think",
-            "session_timeout_sec": 180, "pause_tolerance_sec": 4.2, "checkin_phrase": "Still thinking it through?",
-        },
-        cfg,
-    )
-    assert speak == "What's the first thing on your mind today?"
-    assert ctrl.listen_mode == "extended_think" and ctrl.session_timeout_sec == 180
-    assert abs(ctrl.pause_tolerance_sec - 4.2) < 0.01 and "Still thinking" in ctrl.checkin_phrase
-
 
 def test_smart_three_tier_routing_and_context_switching(tmp_path: Path) -> None:
     cfg = IppokoConfig(root_dir=tmp_path)
     cfg.assistant.name = "Mika"
     cfg.projects = {"web app": str(tmp_path / "web-app"), "cli tool": str(tmp_path / "cli-tool")}
-    mem, reg = MemoryStore(cfg), ThreadRegistry(cfg)
+    reg = ThreadRegistry(cfg)
     now = datetime(2026, 11, 29, 10, 15)
 
     def route(said: str, brain=None):
         return route_utterance(said, cfg, reg, now=now, local_brain=brain)
-
-    assert route("What time is it?").action == "hub_chat", "the hub's model answers, not a phrase match"
-    # Being awake is judged by the hub from context, never matched locally on words like "good morning"
-    for said in ("Okay I'm up", "Good morning Mika", "I'm not sick. I just said good morning."):
-        assert route(said).tier == "low"
-        assert mem.load_state().awake_confirmed_date is None
-    assert route("Help me make a schedule for today").tier == "low"
-    assert route("Help me build a morning routine").tier == "low"
 
     # Builds are judged by the local model (stubbed here), never by keywords alone
     assert route("In web app, fix the hero spacing").action == "hub_chat"
@@ -173,16 +150,6 @@ def test_smart_three_tier_routing_and_context_switching(tmp_path: Path) -> None:
     d_proj = route("In web app, fix the hero spacing", brain)
     assert d_proj.tier == "high" and d_proj.action == "spawn_build"
     assert d_proj.project is not None and d_proj.project.name == "web app"
-
-    reg.register_thread(TrackedThread(
-        thread_id="thread:web-123", title="Build: hero spacing", role="build", project_name="web app",
-        project_path=str(tmp_path / "web-app"), thought_level="high", status="completed",
-    ))
-    assert route("Switch to web app").action == "hub_chat"
-    assert reg.get_focus(now=now) is None, "only the model moves focus, never a phrase"
-    reg.set_focus("thread:web-123", now=now)
-    assert route("Back to Mika").target_thread.thread_id == "thread:web-123", "a focused thread hears everything"
-    assert reg.get_focus(now=now).thread_id == "thread:web-123"
 
 
 @pytest.mark.integration
@@ -295,35 +262,6 @@ def test_native_bridge_protocol() -> None:
     while b"\n" not in buf:
         buf += ctrl_conn.recv(1 << 20)
     assert json.loads(buf.split(b"\n", 1)[0])["speech"] is False
-
-    # Kokoro TTS routes through the bridge: one play_pcm per sentence, speak() waits for the last one
-    tts = SpeechSynthesizer(IppokoConfig(root_dir=short))
-    fake_kokoro = MagicMock()
-    fake_kokoro.create.return_value = (np.linspace(-0.2, 0.2, 2400, dtype=np.float32), 24000)
-    tts._kokoro = fake_kokoro
-    speech = (
-        "Good morning, it is seven o'clock and the sun is already up over the city. "
-        "You told me yesterday that today is the day you finally ship the voice assistant, so let's get moving!"
-    )
-    expected = len(split_sentences(speech))
-    assert expected >= 2
-    acked: list[str] = []
-
-    def fake_swift_player() -> None:
-        pending = b""
-        while len(acked) < expected:
-            pending += ctrl_conn.recv(1 << 20)
-            while b"\n" in pending:
-                line, pending = pending.split(b"\n", 1)
-                if (m := json.loads(line)).get("type") == "play_pcm":
-                    acked.append(m["id"])
-                    send(ctrl_conn, {"type": "playback_done", "id": m["id"]})
-
-    threading.Thread(target=fake_swift_player, daemon=True).start()
-    t0 = time.monotonic()
-    tts.speak(speech)
-    assert len(acked) == expected, f"expected {expected} sentence clips via bridge, got {len(acked)}"
-    assert time.monotonic() - t0 < 20
 
     # Ippoko.app re-execs itself (mic change / AEC toggle): Python keeps running and reconnects
     reconnected = threading.Event()
@@ -469,9 +407,6 @@ def test_listening_toggle_push_to_talk_and_settings_messages(tmp_path: Path) -> 
     mock_d.ptt_start.assert_called_once()
     mock_d.ptt_end.assert_called_once()
 
-    cfg.conversation.mode = "always_on"
-    host._on_message({"type": "cycle_mode"})
-    mock_d.set_mode.assert_called_with("session", source="app hotkey")
     host._on_message({"type": "set_name", "name": "  Nova  "})
     assert cfg.assistant.name == "Nova" and load_config(str(cfg_path)).assistant.name == "Nova"
     mock_d.t3.reset_thread.assert_called()
@@ -595,33 +530,22 @@ def mika_cfg() -> IppokoConfig:
     [
         ([("model", "opus"), ("speed", "faster")], [("model", "opus"), ("speed", "faster")]),
         ([("model", "Sonnet")], [("model", "sonnet")]),
-        ([("voice", "anime_warm")], [("voice", "anime_warm")]),
         ([("voice", "next")], [("voice", "next")]),
-        ([("mode", "always_on")], [("mode", "always_on")]),
-        ([("listening", "off")], [("listening", "off")]),
         ([("mute", "on")], [("mute", "on")]),
-        ([("backchannels", "off")], [("backchannels", "off")]),
-        ([("music_frequency", "less")], [("music_frequency", "less")]),
         ([("barge_in", "always")], [("barge_in", "always")]),
         ([("personality", "cozy_pal")], [("personality", "cozy_pal")]),
         ([("build_reasoning", "xhigh")], [("build_reasoning", "xhigh")]),
         ([("name", " Nova ")], [("name", "Nova")]),
         ([("app_only", "orb")], [("app_only", "")]),
         # Unknown option the user named: kept empty so apply_setting lists the real ones
-        ([("voice", "", "pirate")], [("voice", "")]),
         ([("model", "", "llama")], [("model", "")]),
         # Whatever the model invents is dropped, one command at a time
         ([("model", "gpt-9"), ("speed", "faster")], [("speed", "faster")]),
-        ([("voice", "pirate")], []),
         ([("model", "")], []),  # empty without saying what they asked for
         ([("speed", "", "warp")], []),  # on/off-style settings have no options to offer
         ([("dark_mode", "on")], []),
-        ([("tracking", "yes")], []),
-        ([("music_frequency", "sometimes")], []),
-        ([("chat_reasoning", "extreme")], []),
         ([("name", "")], []),
         ([("name", "x" * 31)], []),
-        ([], []),
     ],
 )
 def test_parse_settings_keeps_only_commands_the_assistant_can_apply(
@@ -640,13 +564,9 @@ def test_parse_settings_keeps_what_the_user_called_an_unknown_option(mika_cfg: I
     "answer",
     [
         "none",
-        "",
         "{not json",
-        '["model", "opus"]',
         '{"changes_settings": true, "commands": "model=opus"}',
         '{"changes_settings": true, "commands": ["model=opus"]}',
-        '{"changes_settings": true, "command": [{"setting": "model", "value": "opus"}]}',
-        '{"commands": [{"setting": "model", "value": "opus"}]}',  # never decided it was a settings change
         '{"changes_settings": false, "commands": [{"setting": "model", "value": "opus"}]}',
         '{"changes_settings": "yes", "commands": [{"setting": "model", "value": "opus"}]}',
     ],

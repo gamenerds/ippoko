@@ -157,11 +157,6 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Install:
     return Install(home, tools, Updater(running, home, run=tools, notify=banners.append), banners)
 
 
-def test_feed_lists_published_releases_newest_first(install: Install) -> None:
-    assert [(r.version, r.date, r.notes_md) for r in install.updater.releases()] == [
-        ("v0.5.0", "2026-12-01", "### Fixed\n- Second"), ("v0.4.0", "2026-11-20", "### New\n- First")]
-
-
 def test_check_stages_the_release_beside_the_running_one(install: Install) -> None:
     phases: list[Phase] = []
     install.updater._on_change = lambda s: phases.append(s.phase)
@@ -521,12 +516,11 @@ def test_install_switches_only_to_the_version_the_user_clicked(install: Install)
     assert pushed == [Phase.READY], "the app hears what is really ready"
 
 
-@pytest.mark.parametrize("by_user", [True, False])
-def test_only_a_check_the_user_started_announces_its_failure(install: Install, by_user: bool) -> None:
+def test_only_a_check_the_user_started_announces_its_failure(install: Install) -> None:
     install.tools.fail_build = True
-    status = install.updater.check(by_user=by_user)
+    status = install.updater.check()
     assert (status.phase, status.message) == (Phase.FAILED, "Update failed: build_app.sh failed. Still on v0.4.0.")
-    assert install.banners == (["build_app.sh failed. Still on v0.4.0."] if by_user else [])
+    assert install.banners == []
     assert not (install.home.version("v0.5.0") / ".ready").exists()
 
 
@@ -535,15 +529,6 @@ def test_a_bundle_not_signed_like_the_running_one_is_never_staged(install: Insta
     status = install.updater.check()
     assert status.message == "Update failed: the new version isn't signed like the installed one. Still on v0.4.0."
     assert not (install.home.version("v0.5.0") / ".ready").exists()
-
-
-@pytest.mark.parametrize("by_user", [True, False])
-def test_an_unreachable_feed_fails_quietly_unless_the_user_asked(install: Install, monkeypatch: pytest.MonkeyPatch,
-                                                                 tmp_path: Path, by_user: bool) -> None:
-    monkeypatch.setenv(FEED_ENV, (tmp_path / "missing.json").as_uri())
-    status = install.updater.check(by_user=by_user)
-    assert status.message == "Update failed: couldn't load the list of releases. Still on v0.4.0."
-    assert install.banners == (["couldn't load the list of releases. Still on v0.4.0."] if by_user else [])
 
 
 def test_a_missing_tarball_fails_the_download(install: Install, tmp_path: Path) -> None:

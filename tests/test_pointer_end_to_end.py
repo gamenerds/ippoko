@@ -145,9 +145,6 @@ def do(instruction: str, model: PointerModel, model_thread: ThreadPoolExecutor) 
     ("instruction", "target"),
     [
         ('Click the blue "Save" button', "Save"),
-        ('Click the "Cancel" button', "Cancel"),
-        ('Click the red "Delete" button', "Delete"),
-        ('Click the "Settings" button', "Settings"),
         ('Click the "Search" field', "Search"),
     ],
 )

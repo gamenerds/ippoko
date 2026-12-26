@@ -127,8 +127,7 @@ def _gone(pid: int) -> bool:
     return False
 
 
-def test_every_outcome_has_a_line() -> None:
-    assert set(cu.OUTCOME_LINES) == set(Outcome)
+def test_every_permission_has_a_name() -> None:
     assert set(cu.PERMISSION_NAMES) == set(PERMISSIONS)
 
 

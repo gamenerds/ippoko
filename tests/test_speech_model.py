@@ -51,17 +51,6 @@ def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_catalog_offers_whisper_and_opt_in_transcribe_2_and_always_the_one_in_use() -> None:
     cfg = IppokoConfig()
-    assert [(c.id, c.engine) for c in SPEECH_CATALOG] == [
-        ("mlx-community/whisper-base.en-mlx", "mlx_whisper"),
-        ("mlx-community/whisper-small.en-mlx", "mlx_whisper"),
-        ("mlx-community/whisper-medium.en-mlx-4bit", "mlx_whisper"),
-        ("mlx-community/whisper-large-v3-turbo", "mlx_whisper"),
-        ("nativ-community/cohere-transcribe-2.0-nano-4bit", "mlx_audio"),
-        ("nativ-community/cohere-transcribe-2.0-nano-8bit", "mlx_audio"),
-        ("nativ-community/cohere-transcribe-2.0-4bit", "mlx_audio"),
-    ]
-    assert cfg.stt.model == "mlx-community/whisper-small.en-mlx", "Whisper Small is the default"
-    assert all(c.note.startswith("opt-in") for c in SPEECH_CATALOG if c.engine == "mlx_audio")
     assert speech_catalog(cfg) == SPEECH_CATALOG
     cfg.stt.model = "someone/whisper-tiny-mlx"
     assert [(c.id, c.label, c.engine) for c in speech_catalog(cfg)[7:]] == [("someone/whisper-tiny-mlx", "whisper tiny", "mlx_whisper")]

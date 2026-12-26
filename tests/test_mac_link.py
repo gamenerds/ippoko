@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import queue
 import socket
@@ -88,7 +89,11 @@ class FakeApp:
 
     def quit(self) -> None:
         for sock in (self._ctrl, self._audio):
-            sock.shutdown(socket.SHUT_RDWR)
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError as e:
+                if e.errno != errno.ENOTCONN:  # Ippoko closed its end first
+                    raise
             sock.close()
 
 

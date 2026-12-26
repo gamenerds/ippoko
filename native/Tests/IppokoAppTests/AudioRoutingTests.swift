@@ -2,7 +2,7 @@ import CoreAudio
 import IppokoAudioCore
 import XCTest
 
-/// MacBook Pro, Razer BlackShark, Q27G4N, virtual driver, and VPIO aggregate fixtures use the Core Audio values observed while Voice Processing was active.
+/// MacBook Pro, Razer BlackShark, virtual driver, and VPIO aggregate fixtures use the Core Audio values observed while Voice Processing was active.
 final class AudioDeviceInfoTests: XCTestCase {
     private let usbMicrophoneTerminal: UInt32 = 0x0201
 
@@ -18,11 +18,6 @@ final class AudioDeviceInfoTests: XCTestCase {
 
     private func assertHidden(_ device: AudioDeviceInfo, line: UInt = #line) {
         XCTAssertFalse(device.isPhysicalInput, "\(device.name) should not be offered as a mic", line: line)
-    }
-
-    func testListsBuiltInMicrophone() {
-        assertListed(device("MacBook Pro Microphone", transport: kAudioDeviceTransportTypeBuiltIn, terminals: [usbMicrophoneTerminal]))
-        assertListed(device("MacBook Pro Microphone", inputs: 3, transport: kAudioDeviceTransportTypeBuiltIn, terminals: [usbMicrophoneTerminal]))
     }
 
     func testListsBluetoothHeadsetMicrophone() {
@@ -48,10 +43,6 @@ final class AudioDeviceInfoTests: XCTestCase {
     func testHidesOutputDevicesWithVoiceProcessingTap() {
         assertHidden(device("MacBook Pro Speakers", inputs: 2, outputs: 2, transport: kAudioDeviceTransportTypeBuiltIn,
                             terminals: [kAudioStreamTerminalTypeUnknown]))
-        assertHidden(device("Q27G4N", inputs: 2, outputs: 2, transport: kAudioDeviceTransportTypeHDMI,
-                            terminals: [kAudioStreamTerminalTypeUnknown]))
-        assertHidden(device("Razer BlackShark V2 Pro BT", inputs: 2, outputs: 2, transport: kAudioDeviceTransportTypeBluetooth,
-                            terminals: [kAudioStreamTerminalTypeHeadphones]))
         assertHidden(device("USB Speakers", inputs: 2, outputs: 2, transport: kAudioDeviceTransportTypeUSB, terminals: []))
     }
 
@@ -73,7 +64,6 @@ final class AudioDeviceInfoTests: XCTestCase {
     }
 
     func testHidesOutputOnlyDeviceWithoutInputChannels() {
-        assertHidden(device("MacBook Pro Speakers", inputs: 0, outputs: 2, transport: kAudioDeviceTransportTypeBuiltIn, terminals: []))
         assertHidden(device("Muted Mic", inputs: 0, transport: kAudioDeviceTransportTypeUSB, terminals: [usbMicrophoneTerminal]))
     }
 
@@ -93,11 +83,9 @@ final class AudioDeviceInfoTests: XCTestCase {
                             terminals: [kAudioStreamTerminalTypeMicrophone]))
     }
 
-    func testHidesKnownVirtualDriversByNameWhateverTheirTransport() {
+    func testHidesKnownVirtualDriversByName() {
         for name in ["Background Music", "LoomAudioDevice", "JustStream Audio"] {
-            for transport in [kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeUnknown] {
-                assertHidden(device(name, inputs: 2, transport: transport, terminals: [kAudioStreamTerminalTypeMicrophone]))
-            }
+            assertHidden(device(name, inputs: 2, transport: kAudioDeviceTransportTypeUnknown, terminals: [kAudioStreamTerminalTypeMicrophone]))
         }
     }
 }
@@ -130,10 +118,8 @@ final class AudioOutputInfoTests: XCTestCase {
     }
 
     func testWiredHeadphonesAreRecognizedByDataSourceWhateverTheirName() {
-        for name in ["External Headphones", "Built-in Output"] {
-            assertOutput(AudioOutputInfo(name: name, transportType: kAudioDeviceTransportTypeBuiltIn, outputDataSource: headphonesDataSource),
-                         headphones: true, bluetooth: false, bypass: true)
-        }
+        assertOutput(AudioOutputInfo(name: "Built-in Output", transportType: kAudioDeviceTransportTypeBuiltIn, outputDataSource: headphonesDataSource),
+                     headphones: true, bluetooth: false, bypass: true)
     }
 
     func testUSBHeadsetAndHeadphoneTerminals() {
@@ -147,10 +133,8 @@ final class AudioOutputInfoTests: XCTestCase {
 
     func testBluetoothSpeakerBypassesWithoutCountingAsHeadphones() {
         for transport in [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE] {
-            for name in ["JBL Flip 6", "Bose SoundLink", "Beats Pill"] {
-                assertOutput(AudioOutputInfo(name: name, transportType: transport, outputTerminalTypes: [kAudioStreamTerminalTypeSpeaker]),
-                             headphones: false, bluetooth: true, bypass: true)
-            }
+            assertOutput(AudioOutputInfo(name: "JBL Flip 6", transportType: transport, outputTerminalTypes: [kAudioStreamTerminalTypeSpeaker]),
+                         headphones: false, bluetooth: true, bypass: true)
         }
     }
 

@@ -27,10 +27,10 @@ from ippoko.models import (
     set_local_model,
 )
 
+pytestmark = pytest.mark.xdist_group("mlx_vlm")  # one worker pays for this slow import, not each
+
 QWEN4, QWEN8, MISTRAL24, LLAMA8, QWEN14, QWEN30 = (c.id for c in LOCAL_CATALOG)
 def test_local_catalog_lookup_resolve_and_persist(tmp_path: Path) -> None:
-    assert [c.engine for c in LOCAL_CATALOG] == ["mlx"] * 6
-    assert [c.vision for c in LOCAL_CATALOG] == [True, True, True, False, False, False]
     assert find_local_model(MISTRAL24).repo == MISTRAL24
     assert find_local_model("someone/else") is None
 

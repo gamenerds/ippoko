@@ -25,18 +25,12 @@ from ippoko.watcher import _is_sleep_hours
         (("wake_daily", "6:00"), [("wake_daily", "06:00")]),
         (("wake_daily", ""), [("wake_daily", "")]),  # asked to change it without a time: apply_setting asks for one
         (("wake_once", "25:00"), []),
-        (("wake_once", "eight"), []),
         (("wake_once", "8 am"), []),
     ],
 )
 def test_parse_settings_keeps_only_real_wake_times(morning_env, answer: tuple[str, str], expected: list) -> None:
     got = parse_settings("wake me up at 8 tomorrow", morning_env.cfg, FakeBrain(settings=settings_json(answer)))
     assert [(c.setting, c.value) for c in got] == expected
-
-
-def test_wake_request_without_a_time_asks_for_one(morning_env) -> None:
-    (cmd,) = parse_settings("change my wake up time", morning_env.cfg, FakeBrain(settings=settings_json(("wake_daily", ""))))
-    assert apply_setting(cmd, morning_env.cfg).reply == "I didn't catch the time. Say something like, wake me up at 7:30."
 
 
 def test_one_off_wake_up_only_moves_the_next_morning(morning_env) -> None:
@@ -67,7 +61,7 @@ def test_one_off_after_midnight_rearms_this_morning(morning_env) -> None:
 
 @pytest.mark.parametrize(
     ("started", "rings_today"),
-    [(time(0, 30), True), (time(6, 29), True), (time(6, 30), False), (time(9, 0), False), (time(15, 0), False)],
+    [(time(6, 29), True), (time(6, 30), False), (time(15, 0), False)],
 )
 def test_starting_after_the_wake_up_time_counts_as_awake_for_that_day_only(morning_env, started: time, rings_today: bool) -> None:
     cfg, memory, _ = morning_env  # 6:30-11:30

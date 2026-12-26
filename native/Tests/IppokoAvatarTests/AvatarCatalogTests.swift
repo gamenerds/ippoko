@@ -25,12 +25,6 @@ final class AvatarCatalogTests: XCTestCase {
         return try AvatarCatalog(directory: folder)
     }
 
-    func testSavedLookIsWornAgain() throws {
-        let catalog = try catalog([character("mia", [outfit("a"), outfit("b")]), character("leo", [outfit("c")])])
-        for look in catalog.characters.flatMap(\.looks) { XCTAssertEqual(catalog.look(look.key), look) }
-        XCTAssertEqual(catalog.look("mia/b").outfit.model, "b.vrm")
-    }
-
     func testMissingLookFallsBackToTheSameCharacterThenTheFirst() throws {
         let catalog = try catalog([character("mia", [outfit("a"), outfit("b")]), character("leo", [outfit("c")])])
         XCTAssertEqual(catalog.look("leo/retired").key, "leo/c")

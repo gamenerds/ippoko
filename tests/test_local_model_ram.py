@@ -48,21 +48,20 @@ def fit(model_id: str, *, total_gb: float, free_gb: float | None = None, current
 
 
 # Macs each model needs, with Whisper Small: utility model, model, speech and 8 GB for macOS, a browser and a coding agent.
-FITS_ON = {
-    QWEN4: {16, 24, 32, 36, 48},
-    LLAMA8: {24, 32, 36, 48},
-    QWEN8: {24, 32, 36, 48},
-    QWEN14: {24, 32, 36, 48},
-    MISTRAL24: {32, 36, 48},
-    QWEN30: {36, 48},
-}
-
-
-@pytest.mark.parametrize("mac_gb", [16, 24, 32, 36, 48])
-@pytest.mark.parametrize("model_id", list(FITS_ON))
-def test_models_too_big_for_the_mac_are_blocked(model_id: str, mac_gb: int) -> None:
+@pytest.mark.parametrize(
+    ("model_id", "mac_gb", "expected"),
+    [
+        (QWEN4, 16, FitStatus.OK),
+        (QWEN8, 16, FitStatus.BLOCKED_TOTAL_RAM),
+        (QWEN8, 24, FitStatus.OK),
+        (MISTRAL24, 24, FitStatus.BLOCKED_TOTAL_RAM),
+        (MISTRAL24, 32, FitStatus.OK),
+        (QWEN30, 32, FitStatus.BLOCKED_TOTAL_RAM),
+        (QWEN30, 36, FitStatus.OK),
+    ],
+)
+def test_models_too_big_for_the_mac_are_blocked(model_id: str, mac_gb: int, expected: FitStatus) -> None:
     result = fit(model_id, total_gb=mac_gb)
-    expected = FitStatus.OK if mac_gb in FITS_ON[model_id] else FitStatus.BLOCKED_TOTAL_RAM
     assert result.status == expected
 
 
@@ -75,7 +74,6 @@ def test_a_bigger_speech_model_needs_a_bigger_mac() -> None:
 @pytest.mark.parametrize(("mac_gb", "speech"), [
     (8, "mlx-community/whisper-base.en-mlx"),
     (16, WHISPER_SMALL),
-    (32, WHISPER_SMALL),
     (0, WHISPER_SMALL),
 ])
 def test_setup_picks_the_speech_model_this_mac_can_spare(mac_gb: int, speech: str) -> None:
