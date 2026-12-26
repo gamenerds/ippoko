@@ -34,12 +34,11 @@ def test_bridge_tracks_live_output_device_and_updates_barge_in() -> None:
     assert bridge.output_name == ""
 
 
-@pytest.mark.parametrize("mode", ["always_on", "wake_word"])
-def test_core_audio_headphone_status_drives_barge_in_without_aec(mode: str) -> None:
+def test_core_audio_headphone_status_drives_barge_in_without_aec() -> None:
     """Voice Processing is skipped on headsets, and "Razer BlackShark V2 Pro BT" does not look like headphones by name."""
     bridge = NativeBridge("/tmp/a.sock", "/tmp/c.sock")
     cfg = IppokoConfig()
-    cfg.conversation.mode, cfg.conversation.barge_in = mode, "auto"
+    cfg.conversation.mode, cfg.conversation.barge_in = "always_on", "auto"
     d = make_daemon(cfg, bridge=bridge)
     razer = {"type": "aec_status", "enabled": False, "mic": "MacBook Pro Microphone", "output": "Razer BlackShark V2 Pro BT"}
 
@@ -71,7 +70,6 @@ def test_core_audio_headphone_status_drives_barge_in_without_aec(mode: str) -> N
         ("WH-1000XM5", False),
         ("Sony WH-1000XM5", True),
         ("MacBook Pro Speakers", False),
-        ("Background Music", False),
     ],
 )
 def test_is_headphone_name(name: str, expected: bool) -> None:

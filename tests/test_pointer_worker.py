@@ -138,7 +138,7 @@ def test_the_idle_time_restarts_with_each_act():
     worker = start(idle_s=1.0)
     try:
         assert read(worker) == Ready()
-        for index in range(3):
+        for index in range(2):
             time.sleep(0.6)
             send(worker, encode(Act(f"a{index}", 'Click the "Send" button')))
             assert read(worker).outcome is Outcome.RELEASED

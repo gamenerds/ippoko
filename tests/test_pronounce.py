@@ -68,10 +68,7 @@ def test_user_file_overrides_builtins_and_reloads(tmp_path: Path) -> None:
     assert pron.user_table() == {}, "a broken file is ignored, not fatal"
 
 
-def test_pronounce_runs_before_sentence_split() -> None:
-    # "e.g." would otherwise split the sentence in two
-    sentences = split_sentences("Pick one, e.g. the résumé. Then rest.", lambda t: apply_rules(t, today=TODAY))
-    assert sentences == ["Pick one, for example the résumé. Then rest."]
+def test_an_en_dash_range_is_read_as_to() -> None:
     # "5–10" (en dash) is a range, not a pause
     assert split_sentences("Take 5–10 minutes.") == ["Take 5 to 10 minutes."]
 

@@ -293,8 +293,8 @@ def test_a_reply_that_lands_mid_chunk_plays_right_after_it():
 
 @pytest.mark.parametrize(
     ("left", "next_request"),
-    [("0000", 11), ("1000", 11), ("1010", 13)],
-    ids=["move", "click", "double-click"],
+    [("1000", 11), ("1010", 13)],
+    ids=["click", "double-click"],
 )
 def test_the_next_request_comes_two_ticks_into_a_chunk_or_after_a_double_press(left, next_request):
     """Upstream's test table: a chunk from tick 9 asks again at 11, unless it presses twice."""

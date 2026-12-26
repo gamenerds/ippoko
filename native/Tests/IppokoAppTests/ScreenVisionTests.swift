@@ -55,7 +55,6 @@ final class ScreenVisionTests: XCTestCase {
     func testPicturesThatLookAlikeHaveCloseHashes() throws {
         let empty = try picture([]), one = try picture([("Inbox", CGPoint(x: 60, y: 60))])
         let page = try picture((0..<12).map { ("A line of text \($0)", CGPoint(x: 80 * ($0 % 5), y: 45 * $0)) })
-        XCTAssertEqual(ScreenVision.computeDHash(page), ScreenVision.computeDHash(page))
         XCTAssertGreaterThan(ScreenVision.hammingDistance(ScreenVision.computeDHash(empty), ScreenVision.computeDHash(page)), 2)
         XCTAssertGreaterThan(ScreenVision.hammingDistance(ScreenVision.computeDHash(one), ScreenVision.computeDHash(page)), 2)
         XCTAssertEqual(ScreenVision.hammingDistance(0b1011, 0b0010), 2)

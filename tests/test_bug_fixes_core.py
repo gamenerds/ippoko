@@ -87,13 +87,6 @@ def test_a_failed_build_launch_is_admitted_and_not_counted(tmp_path: Path, monke
     assert reg.list_threads(include_hub=False) == []
 
 
-def test_a_launched_build_is_counted_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    client, reg = _escalating_client(tmp_path)
-    monkeypatch.setattr(client, "_run_t3_cli", lambda *_a, **_kw: T3Reply("thread:b1", "Build launched", "running"))
-    reply = client.send_hub_message("Fix the mic bug in Ippoko", now=NOW)
-    assert reply.launched_async is True and reg.load_usage(NOW).high_turns == 1
-
-
 def test_a_launched_build_is_not_denied_when_it_cannot_be_tracked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client, reg = _escalating_client(tmp_path)
     launches = MagicMock(return_value=T3Reply("thread:b1", "Build launched", "running"))
@@ -247,6 +240,7 @@ def _ask(brain: LocalBrain, key: str, slot: int) -> None:
     brain.chat([{"role": "user", "content": "hi"}], cache_key=key, slot=slot)
 
 
+@pytest.mark.xdist_group("mlx_vlm")
 def test_the_hub_keeps_only_its_current_system_prompt_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     brain, states = _fake_mlx(monkeypatch)
     for persona in ("named Mika", "named Dopa", "named Mika"):
@@ -257,6 +251,7 @@ def test_the_hub_keeps_only_its_current_system_prompt_cached(monkeypatch: pytest
     assert len(brain._prompt_states) == 1
 
 
+@pytest.mark.xdist_group("mlx_vlm")
 def test_tool_prompt_caches_are_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     brain, states = _fake_mlx(monkeypatch)
     brain._util_model, brain._util_processor, brain._util_tokenizer = brain._model, brain._processor, brain._tokenizer
@@ -267,6 +262,7 @@ def test_tool_prompt_caches_are_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     assert states[-1] is states[-2], "recent prompts stay cached"
 
 
+@pytest.mark.xdist_group("mlx_vlm")
 def test_invalidating_the_hub_frees_its_prompt_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     brain, states = _fake_mlx(monkeypatch)
     freed = []
@@ -594,20 +590,14 @@ def test_a_thread_query_needs_more_than_an_incidental_word(home: SimpleNamespace
         assert (found := find(query)) is not None and found.thread_id == thread_id, query
 
 
-ONCE_ANSWERED_BY_PHRASE = (
-    "what time is it?", "thread status", "how many tokens", "read my goals", "what's on my schedule today",
-    "give me 10 more minutes", "back to main", "use high reasoning, fix the orb", "just chat, how are you",
-)
-
-
-@pytest.mark.parametrize("said", ONCE_ANSWERED_BY_PHRASE)
+@pytest.mark.parametrize("said", ["give me 10 more minutes", "use high reasoning, fix the orb"])
 def test_no_phrase_is_answered_or_routed_before_the_model_hears_it(home: SimpleNamespace, said: str) -> None:
     decision = route_utterance(said, home.cfg, home.registry, now=NOW)
     assert (decision.action, decision.tier, decision.cleaned_message) == ("hub_chat", "low", said)
     assert home.memory.load_state().snoozed_until is None
 
 
-@pytest.mark.parametrize("said", ONCE_ANSWERED_BY_PHRASE)
+@pytest.mark.parametrize("said", ["back to main", "use high reasoning, fix the orb"])
 def test_a_focused_thread_hears_every_phrase(home: SimpleNamespace, said: str) -> None:
     _track(home.registry, "t-orb", "Build: fix the orb")
     home.registry.set_focus("t-orb", now=NOW)

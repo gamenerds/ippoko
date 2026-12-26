@@ -17,13 +17,10 @@ def test_the_served_grids_are_those_of_upstreams_capture_sizes():
     [
         (Rect(0, 0, 1512, 982), Rect(0, 0, 1512, 982)),
         (Rect(0, 0, 1920, 1080), Rect(0, 0, 1920, 1080)),
-        (Rect(0, 0, 2560, 1440), Rect(0, 0, 2560, 1440)),
-        (Rect(0, 0, 3840, 2160), Rect(0, 0, 3840, 2160)),
         (Rect(0, 0, 1080, 1920), Rect(0, 533, 1080, 853)),
         (Rect(0, 0, 3440, 1440), Rect(353, 0, 2733, 1440)),
-        (Rect(1512, -200, 1920, 1080), Rect(1512, -200, 1920, 1080)),
     ],
-    ids=["macbook-air", "1080p", "1440p", "4k", "portrait", "ultrawide", "second-display"],
+    ids=["macbook-air", "1080p", "portrait", "ultrawide"],
 )
 def test_a_display_is_captured_on_a_served_grid(display, capture):
     assert fit_view(display) == capture

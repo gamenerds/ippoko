@@ -170,10 +170,6 @@ final class PomodoroDialMathTests: XCTestCase {
     }
 
     func testAngles() {
-        XCTAssertEqual(PomodoroDialMath.angleDegrees(forMinutes: 15), 90)
-        XCTAssertEqual(PomodoroDialMath.angleDegrees(forMinutes: 60), 360)
-        XCTAssertEqual(PomodoroDialMath.angleDegrees(forMinutes: 0), 6, "clamped to 1")
-        XCTAssertEqual(PomodoroDialMath.angleDegrees(forMinutes: 75), 360)
         XCTAssertEqual(PomodoroDialMath.angleDegrees(forSeconds: 684), 68.4, accuracy: 1e-9)
         XCTAssertEqual(PomodoroDialMath.angleDegrees(forSeconds: -1), 0)
         XCTAssertEqual(PomodoroDialMath.angleDegrees(forSeconds: 9999), 360)

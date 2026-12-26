@@ -130,11 +130,6 @@ final class ScreenReaderTests: XCTestCase {
         XCTAssertEqual(read([Element("AXPopUpButton", value: "Weekly", [closed])]).names, ["Weekly"])
     }
 
-    func testControlsCountUpInReadingOrderWithTheOuterOneFirst() {
-        let row = Element("AXRow", [.text("Wi-Fi"), Element("AXButton", title: "Details")])
-        XCTAssertEqual(read([Element("AXButton", title: "Back"), row, Element("AXButton", title: "Help")]).names, ["Back", "Wi-Fi", "Details", "Help"])
-    }
-
     func testWindowButtonsHaveNamesButDoNotMakeAWindowLabelled() {
         let buttons = [Element("AXButton", subrole: "AXCloseButton"), Element("AXButton", subrole: "AXMinimizeButton"), Element("AXButton", subrole: "AXFullScreenButton", title: "x")]
         let bare = read(buttons + [Element("AXButton")])

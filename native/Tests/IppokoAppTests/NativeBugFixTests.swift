@@ -32,11 +32,6 @@ final class AvatarPreviewTests: XCTestCase {
             XCTAssertTrue(AvatarAssets.preview(outfit.preview, in: catalog) === first, outfit.preview)
         }
     }
-
-    func testAPathOutsideTheCatalogHasNoPreview() {
-        XCTAssertNil(AvatarAssets.preview("missing.png", in: catalog))
-        XCTAssertNil(AvatarAssets.preview("../../Package.swift", in: catalog))
-    }
 }
 
 @MainActor

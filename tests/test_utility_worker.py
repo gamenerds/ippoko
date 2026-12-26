@@ -22,6 +22,8 @@ from ippoko.models import UTILITY_MODEL, find_local_model
 from ippoko.registry import ThreadRegistry
 from ippoko.t3_client import EscalateBuild, T3CodeClient
 
+pytestmark = pytest.mark.xdist_group("mlx_vlm")  # one worker pays for this slow import, not each
+
 NOW = datetime(2026, 12, 1, 14, 15)
 LLAMA8 = "mlx-community/Llama-3.1-8B-Instruct-4bit"
 QWEN14 = "mlx-community/Qwen3-14B-4bit"
@@ -210,7 +212,7 @@ def test_an_empty_plan_means_no_action_even_if_the_chat_model_invents_one(tmp_pa
     brain = PlanningBrain({}, reply=invented)
     hub = _hub(tmp_path, brain)
     reply = hub.send("what do you think about lizards?", now=NOW)
-    assert "Already executed" not in brain.told[0]
+    assert "What already happened" not in brain.told[0]
     assert (reply.volume, reply.awake_confirmed, reply.escalate_build) == ("", None, None) and reply.quiet_until == "15:00"
     assert "Invented" not in hub.config.goals_path.read_text(encoding="utf-8")
     volume.assert_not_called()
@@ -224,7 +226,7 @@ def test_planned_builds_saves_and_wakeups_need_the_judges_to_agree(tmp_path: Pat
     hub = _hub(tmp_path, brain)
     reply = hub.send("good morning, I'm refactoring checkout and you're annoying", now=NOW)
     assert reply.escalate_build is None and reply.awake_confirmed is None
-    assert "annoyed" not in hub.config.memory_path.read_text(encoding="utf-8") and "Already executed" not in brain.told[0]
+    assert "annoyed" not in hub.config.memory_path.read_text(encoding="utf-8") and "What already happened" not in brain.told[0]
 
 
 def test_without_a_usable_plan_the_chat_models_own_actions_count(tmp_path: Path, volume: MagicMock) -> None:

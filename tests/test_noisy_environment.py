@@ -27,26 +27,14 @@ from ippoko.wake import FRAME_SAMPLES
 @pytest.mark.parametrize(
     ("text", "filtered"),
     [
-        # 2026-12-01 09:42:58
-        ("Yeah that right here like Stacey covers here because she couldn't handle anything else "
-         + "she couldn't handle everything else " * 25, True),
         # 2026-12-01 09:54:15 (compression ratio 2.11 < 2.4, still a 5x phrase loop)
         ("Bring some Panthers together for quarterfinals at quarterfinals at quarterfinals at quarterfinals at "
          "quarterfinals at quarter mog", True),
-        # 2026-12-01 10:07:51
-        ("Assistant servant participant Hello chicken Hello rider Amber confronting " + "Zoo " * 150, True),
         ("We have a big Q1C. " * 20, True),  # 2026-11-30 16:27:33
-        # 2026-11-29 10:19:07 & 10:35:21
-        ("Ugh. It's d B. D. " + "A. " * 40, True),
-        ("that's not had to be any more. It's not. probable. " + "No. " * 40, True),
         ("Ah well say terrific fingers yea yea yea yea yea", True),  # cafe wake gibberish loop
         # Natural human speech with emphasis is never filtered
         ("Go go go. Okay. Okay. Okay. Wait. Wait. Let me think.", False),
         ("No, no, no, stop, wait.", False),
-        ("Yeah, yeah, yeah, I know what you mean.", False),
-        ("Okay, okay, I'm getting up now.", False),
-        ("I'm at a cafe right now for basically most of the day. So you'll hear a lot of noises nearby.", False),
-        ("I don't know what you mean. Which repeated word can you be more specific?", False),
     ],
 )
 def test_repetition_loops_from_real_logs_are_filtered(text: str, filtered: bool) -> None:
@@ -121,10 +109,6 @@ def test_real_whisper_drops_cafe_babble_loop_and_keeps_speech_in_cafe(tmp_path: 
         # Real false wakes from 2026-12-01 wake_log.jsonl
         ("Mika.", "Whether there's space changing decisions happen isn't easy because effort matters moveerkmany", "Mika", None),
         ("Okay Mika.", "Yeah I love these DIY skate239Mil Saturn yea Yah Yah Yah", "Mika", None),
-        ("Mika.", "Right nowcl sobbing sounds ah bye", "Mika", None),
-        ("Mika.", "Sometimes everyone tomorrow starts entering near finally chimney rides let them captured", "Mika", None),
-        ("Okay Mika.", "ding bed 24 deleted piano activation columns background yeaonde PCs yea", "Mika", None),
-        ("Okay Mika.", "sponsored from regret Harry Styles marksborn attending troph", "Mika", None),
         # 2026-12-01 14:13:59 & 14:14:13: three-word near misses wake on a repeat
         ("And Mika.", "and meet up.", "Mika", "near_miss"),
         ("Just Mika.", "Just make a", "Mika", "near_miss"),

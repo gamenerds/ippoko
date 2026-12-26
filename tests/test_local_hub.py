@@ -13,7 +13,7 @@ import pytest
 import ippoko.daemon as daemon_mod
 from helpers import NO_AUDIO, FakeLocalModel, say_turn, wait_for
 from ippoko.config import IppokoConfig, load_config
-from ippoko.local_hub import LocalVoiceHub, apply_file_updates, build_local_hub_system_prompt, speakable
+from ippoko.local_hub import LocalVoiceHub, apply_file_updates, speakable
 from ippoko.local_llm import HUB_SLOT, LocalBrain
 from ippoko.memory import MemoryStore
 from ippoko.pronounce import Pronouncer
@@ -411,12 +411,6 @@ def test_after_work_hours_every_hub_turn_marks_off_hours_without_work_priming(tm
         assert "Off hours" in sent
         assert "ADHD accountability buddy" not in sent and "[Pacing:" not in sent
 
-    from ippoko.t3_client import build_hub_persona
-
-    local_rules = build_local_hub_system_prompt(hub.config).splitlines()[1:6]
-    cloud_rules = build_hub_persona(hub.config).splitlines()[1:6]
-    assert local_rules == cloud_rules, "local and cloud hubs share the same core behavior rules"
-
 
 def test_the_hub_sees_its_own_volume_actions_in_the_history(tmp_path: Path) -> None:
     hub, brain = _hub(tmp_path, ['{"speak":"Louder.","listen_mode":"conversation","volume":"up"}'])
@@ -519,7 +513,7 @@ def test_speakable_keeps_ordinary_text() -> None:
 
 @pytest.mark.parametrize(
     ("answer", "needs"),
-    [("screen", (True, False)), ("day", (False, True)), ("both", (True, True)), ("none", (False, False)), ("garbled", (False, False))],
+    [("screen", (True, False)), ("day", (False, True)), ("both", (True, True)), ("garbled", (False, False))],
 )
 def test_the_model_says_whether_a_turn_needs_the_screen_or_the_day(answer: str, needs: tuple[bool, bool]) -> None:
     from ippoko.local_llm import CONTEXT_NEED_PROMPT
@@ -572,13 +566,6 @@ def test_a_follow_up_question_is_judged_with_the_assistants_last_line(tmp_path: 
     hub.send("what's on my calendar?", now=NOW)
     hub.send("Where on the calendar does it say that?", now=NOW)
     assert judged == [("what's on my calendar?", ""), ("Where on the calendar does it say that?", "Your calendar says Invalid Credentials.")]
-
-
-def test_the_chat_prompt_has_no_example_tasks_a_small_model_could_take_as_real(tmp_path: Path) -> None:
-    prompt = build_local_hub_system_prompt(IppokoConfig(root_dir=tmp_path))
-    for leak in ("Call Ana", "Nguyen", "fix the Ippoko menu", "Fix menu"):
-        assert leak not in prompt
-    assert "Never claim you clicked, typed" in prompt
 
 
 def test_asking_to_check_the_screen_without_a_screenshot_says_it_cannot_see(

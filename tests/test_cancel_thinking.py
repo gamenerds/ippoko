@@ -22,6 +22,8 @@ from ippoko.memory import MemoryStore
 from ippoko.registry import ThreadRegistry
 from ippoko.t3_client import EscalateBuild, T3CodeClient, T3Reply
 
+pytestmark = pytest.mark.xdist_group("mlx_vlm")  # one worker pays for this slow import, not each
+
 NOW = datetime(2026, 12, 1, 14, 15)
 
 

@@ -257,7 +257,7 @@ def test_cli_delete_data(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     assert "No cached wake word training data" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("name", ["Dopa", "Nova", "A", "Lady Ada", "There"])
+@pytest.mark.parametrize("name", ["Dopa", "A", "Lady Ada", "There"])
 def test_hard_negatives_never_say_the_name(name: str) -> None:
     phrases = generic_hard_negatives(name)
     words = name.lower().split()

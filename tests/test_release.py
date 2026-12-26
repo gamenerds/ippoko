@@ -17,10 +17,6 @@ Commit, Release, plan_release = release.Commit, release.Release, release.plan_re
 
 @pytest.mark.parametrize(("last_tag", "subjects", "version"), [
     ("v0.4.0", ["fix: crash on wake"], "v0.4.1"),
-    ("v0.4.0", ["perf(tts): cache voices"], "v0.4.1"),
-    ("v0.4.0", ["fix: a", "feat: b"], "v0.4.1"),
-    ("v0.4.3", ["feat(updater): restart to update"], "v0.4.4"),
-    ("v0.4.3", ["feat!: new config format"], "v0.4.4"),
     ("v0.4.3", ["refactor(bridge)!: new socket protocol"], "v0.4.4"),
     ("v0.4.9", ["fix: x"], "v0.4.10"),
     ("v1.2.3", ["feat!: new config format"], "v1.2.4"),

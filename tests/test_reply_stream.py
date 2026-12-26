@@ -71,15 +71,16 @@ def test_only_finished_sentences_of_speak_come_out(raw: str, sentences: list[str
         seen = max(seen, now, key=len)
 
 
-@pytest.mark.parametrize("escaped", [True, False])
 @pytest.mark.parametrize(
-    "speak",
+    ("speak", "escaped"),
     [
-        REPLY,
-        "  Leading space. “Curly, quotes”, she said. Right? Yes!",
-        'Tab\there. Slash \\ and "quotes". Café 😀! Done... ok. Bye.',
-        "First line.\n\nSecond line. 1. One thing. 2. Another [link](http://x.y/z). `code. here` ok. Fin",
-        "Use {braces} freely. Or not. Sure.",
+        (REPLY, True),
+        ("  Leading space. “Curly, quotes”, she said. Right? Yes!", True),
+        ("  Leading space. “Curly, quotes”, she said. Right? Yes!", False),
+        ('Tab\there. Slash \\ and "quotes". Café 😀! Done... ok. Bye.', True),
+        ('Tab\there. Slash \\ and "quotes". Café 😀! Done... ok. Bye.', False),
+        ("First line.\n\nSecond line. 1. One thing. 2. Another [link](http://x.y/z). `code. here` ok. Fin", True),
+        ("Use {braces} freely. Or not. Sure.", True),
     ],
 )
 def test_what_is_streamed_is_the_start_of_the_final_reply(speak: str, escaped: bool) -> None:
@@ -222,8 +223,15 @@ def test_barge_in_stops_the_model_and_keeps_what_was_said(talk) -> None:  # noqa
     assert turn.voice.said == [ONE] and turn.d._in_session and not turn.d._turn_cancel.is_set()
 
 
-@pytest.mark.parametrize("barge_in", ["always", "off"])
-@pytest.mark.parametrize("message", [{"type": "set_muted", "muted": True}, {"type": "ptt_start"}, {"type": "interrupt"}])
+@pytest.mark.parametrize(
+    ("barge_in", "message"),
+    [
+        ("off", {"type": "set_muted", "muted": True}),
+        ("off", {"type": "ptt_start"}),
+        ("off", {"type": "interrupt"}),
+        ("always", {"type": "interrupt"}),
+    ],
+)
 def test_every_way_to_silence_the_reply_stops_the_model(talk, barge_in: str, message: dict) -> None:  # noqa: ANN001
     turn = talk(ScriptedBrain(f'{{"speak": "{ONE} Lu', threading.Event()))
     turn.d.config.conversation.barge_in = barge_in

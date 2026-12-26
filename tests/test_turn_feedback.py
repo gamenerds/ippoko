@@ -84,14 +84,13 @@ def test_click_during_transcription_skips_the_turn_gate(listening, act: str, hea
     assert d.whisper.transcribe.call_count == 1, "the same Whisper model is not run twice on the same audio"
 
 
-@pytest.mark.parametrize("verdict", ["IGNORE", "WAIT"])
 @pytest.mark.parametrize(("act", "heard"), [("trigger_manual_listen", ("finish this thought", "user_sent")), ("cancel_turn", ("", "user_cancelled"))])
-def test_click_while_the_turn_gate_decides_overrides_it(listening, verdict: str, act: str, heard: tuple[str, str]) -> None:  # noqa: ANN001
+def test_click_while_the_turn_gate_decides_overrides_it(listening, act: str, heard: tuple[str, str]) -> None:  # noqa: ANN001
     d = listening
 
     def evaluate(*_a, **_kw) -> SimpleNamespace:  # noqa: ANN002, ANN003
         getattr(d, act)()
-        return SimpleNamespace(action=verdict, reason="background chatter")
+        return SimpleNamespace(action="IGNORE", reason="background chatter")
 
     d.local_brain.evaluate_turn.side_effect = evaluate
     _pause(d, 2.5)

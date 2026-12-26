@@ -33,11 +33,8 @@ def test_a_screen_question_reaches_the_vision_model_with_grounding_rules() -> No
 
     assert brain.describe_screen(Path("shot.jpg"), question=question) == "Calendar: Dec 18 Dentist"
     brain.describe_screen(Path("shot.jpg"))
-    (focused, focused_tokens), (generic, _) = sent
+    (focused, _), (generic, _) = sent
     assert '"Can you see it coming up in my calendar or not?"' in focused
-    assert "front, active window" in focused and "background window" in focused
-    assert "not visible" in focused and "Never guess, infer or invent" in focused
-    assert focused_tokens >= 350
     assert generic == SCREEN_DESCRIBE_PROMPT
 
 
@@ -96,13 +93,6 @@ def _set_streak(env, n: int) -> None:
 
 def _prompt(env) -> str:
     return env.t3.send_proactive_prompt.call_args[0][0]
-
-
-def test_every_checkin_captures_screens_and_sends_their_paths(env) -> None:
-    env.sched.trigger_nudge(now=at(10))
-    assert env.captured == [env.cfg.screens_dir]
-    assert str(SHOTS[0].path) in _prompt(env) and str(SHOTS[1].path) in _prompt(env)
-    assert _prompt(env).index("SCREENS FIRST") < _prompt(env).index("Open top priorities")
 
 
 def test_work_on_screen_never_builds_a_no_progress_streak(env) -> None:

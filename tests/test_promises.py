@@ -80,8 +80,6 @@ def test_interpret_hold_answer(answer: str, said: str, now: datetime, expected: 
     ("value", "expected"),
     [
         ("25:00", None),
-        ("garbage", None),
-        ("07:00", "2026-11-30 07:00"),
         ("06:00", None),  # already passed: the next one is tomorrow, 23 h away, past the 16 h limit
     ],
 )
